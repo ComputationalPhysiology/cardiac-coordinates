@@ -22,6 +22,14 @@ deliberate deviation of this port, is recorded here.
   with three curve vertices occur; dropping them can disconnect the curve, so this port keeps every
   EPI triangle edge whose two vertices are on the curve. As in MATLAB (`idsEpi`: class 2 only),
   BASE triangles are not used: they would close the curve across the base into a loop.
+- Split of the septal curve at the apex (consequence of no remeshing): the staircase curve is a band
+  two or more vertices wide, so removing the apex's cells (MATLAB) leaves it connected (6 of the 10
+  reference cases). This port removes the curve vertices within k·h of the apex (h the mean edge
+  length), k = 1, 1.25, ..., 6, stopping at the first k that leaves at least two connected
+  components; the two largest (by edge count) are the parts, with MATLAB's swap rule. Every other
+  vertex (in the ball, the apex included, or in a smaller component) joins the part of its nearest
+  part vertex, so `septal_curve_ant` and `septal_curve_post` together hold every curve point (MATLAB
+  leaves the apex out). k = 1 suffices on all 10 reference cases.
 - `leftRightAx` is not renormalised after orthogonalisation in MATLAB. The centre and `R` are
   computed with the unnormalised vector as MATLAB does; `HeartAxes.left_right` and `ant_post` are
   returned as unit vectors.

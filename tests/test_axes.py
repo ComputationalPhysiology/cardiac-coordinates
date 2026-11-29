@@ -12,8 +12,11 @@ from cardiac_coordinates.axes import (
     heart_axes,
     pca_surface_normal,
     septal_surface,
+    split_septal_curve,
 )
+from cardiac_coordinates.datasets import COBIVECOX_CASES
 from cardiac_coordinates.markers import boundaries_from_markers
+from cardiac_coordinates.parallel import mean_edge_length
 from cardiac_coordinates.surfaces import boundary_surface
 from cardiac_coordinates.transventricular import transventricular
 
@@ -41,6 +44,7 @@ def _run(geo, variant="cobiveco"):
         (sept.points, sept.triangles),
         epicardial_septal_curve(V, ffun, b, s),
         variant,
+        mean_edge_length=mean_edge_length(mesh),
     )
     return ax, (mesh, ffun, V, b, s)
 
@@ -100,6 +104,39 @@ def test_pca_surface_normal_disk():
     assert n[2] < -0.99
 
 
+def _band(n=21, width=3):
+    """A U-shaped band ``width`` vertices wide (a triangulated strip), apex at the bottom."""
+    t = np.linspace(-1, 1, n)
+    pts, idx = [], np.arange(n * width).reshape(n, width)
+    for i, ti in enumerate(t):
+        for j in range(width):
+            r = 1.0 + 0.05 * j
+            pts.append((r * np.sin(np.pi / 2 * ti), 0.0, -r * np.cos(np.pi / 2 * ti)))
+    edges = []
+    for i in range(n):
+        for j in range(width):
+            if j + 1 < width:
+                edges.append((idx[i, j], idx[i, j + 1]))
+            if i + 1 < n:
+                edges.append((idx[i, j], idx[i + 1, j]))
+                if j + 1 < width:
+                    edges.append((idx[i, j], idx[i + 1, j + 1]))
+    return np.array(pts), np.array(edges), int(idx[n // 2, 0])
+
+
+def test_split_septal_curve_band():
+    pts, edges, apex = _band()
+    h = np.linalg.norm(pts[edges[:, 0]] - pts[edges[:, 1]], axis=1).mean()
+    ant, post, k = split_septal_curve(pts, edges, apex, np.zeros(3), np.array([1.0, 0, 0]), h)
+    assert k == 1.0  # the smallest radius tried
+    assert np.array_equal(np.union1d(ant, post), np.arange(len(pts)))
+    assert np.intersect1d(ant, post).size == 0
+    assert np.all(pts[post, 0] >= -1e-12) and np.all(pts[ant, 0] <= 1e-12)
+    # removing the apex alone (MATLAB's rule) does not cut a band
+    with pytest.raises(ValueError, match="does not split"):
+        split_septal_curve(pts, edges, apex, np.zeros(3), np.array([1.0, 0, 0]), h, radii=(0.0,))
+
+
 # --- BiV ellipsoid -----------------------------------------------------------------------------
 
 
@@ -149,8 +186,9 @@ def test_septal_curve_split(biv_flat):
     assert len(ant) > 0 and len(post) > 0
     key = {tuple(p) for p in points}
     assert all(tuple(p) in key for p in ant) and all(tuple(p) in key for p in post)
+    # a partition of the whole curve (the apex included)
     assert not ({tuple(p) for p in ant} & {tuple(p) for p in post})
-    assert tuple(ax.apex) not in {tuple(p) for p in ant} | {tuple(p) for p in post}
+    assert len(ant) + len(post) == len(points)
     # the posterior part lies on the posterior side (MATLAB's swap rule)
     c = _center(ax)
     assert (post.mean(axis=0) - c) @ ax.ant_post >= 0
@@ -195,32 +233,68 @@ def test_axes_mpi(biv_fine, biv_fine_serial):
         assert a.shape == a1.shape and np.allclose(a, a1, atol=1e-10), name
 
 
-@pytest.mark.slow
-def test_axes_reference_case(reference_zip, tmp_path):
+@pytest.fixture(scope="module")
+def _reference_cases(reference_zip, tmp_path_factory):
     from mpi4py import MPI
 
     from cardiac_coordinates import datasets, inputs
 
     comm = MPI.COMM_WORLD
-    root = comm.bcast(str(tmp_path) if comm.rank == 0 else None, root=0)
-    if comm.rank == 0:
-        datasets.extract_case(reference_zip, "CHD0017001", root)
-    comm.barrier()
-    case_dir = os.path.join(root, "CHD0017001")
-    mesh, ffun, markers = inputs.from_cobiveco_folder(case_dir, comm, case="CHD0017001")
-    ax, (mesh, ffun, V, b, s) = _run((mesh, ffun, markers), "cobivecox")
-    valves = boundary_surface(V, ffun, [b.mv, b.tv, b.av, b.pv]).points.mean(axis=0)
-    print("long", ax.long_axis, "left-right", ax.left_right, "ant-post", ax.ant_post)
-    print("apex", ax.apex, "valves", valves)
-    print("R", ax.R)
-    # long axis points from the valves towards the apex
-    assert (ax.apex - valves) @ ax.long_axis > 0.5 * np.linalg.norm(ax.apex - valves)
-    # the authors' apex is where their ab is smallest (no axes are stored in result.vtu)
+    root = comm.bcast(str(tmp_path_factory.mktemp("axes")) if comm.rank == 0 else None, root=0)
+    cache: dict = {}
+
+    def get(case):
+        if case not in cache:
+            if comm.rank == 0:
+                datasets.extract_case(reference_zip, case, root)
+            comm.barrier()
+            case_dir = os.path.join(root, case)
+            mesh, ffun, markers = inputs.from_cobiveco_folder(case_dir, comm, case=case)
+            V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+            b = boundaries_from_markers(markers)
+            cache[case] = (case_dir, mesh, ffun, V, b, transventricular(V, ffun, b))
+        return cache[case]
+
+    return get
+
+
+def _reference_apex(case_dir):
     import meshio
 
     ref = meshio.read(os.path.join(case_dir, "result.vtu"))
-    ref_apex = ref.points[np.argmin(ref.point_data["ab"])]
     tets = ref.cells_dict["tetra"]
     h = np.linalg.norm(ref.points[tets[:, 0]] - ref.points[tets[:, 1]], axis=1).mean()
-    print("distance to the reference ab minimum", np.linalg.norm(ax.apex - ref_apex), "h", h)
-    assert np.linalg.norm(ax.apex - ref_apex) < 5 * h
+    return ref.points[np.argmin(ref.point_data["ab"])], h
+
+
+def _orthonormal(ax):
+    A = np.vstack([ax.long_axis, ax.left_right, ax.ant_post])
+    return np.allclose(A @ A.T, np.eye(3), atol=1e-10)
+
+
+# CHD3667101: cos(valves->apex) 0.979 and apex 5.6 h from the ab minimum, although the long axis
+# is the global minimum of computeLongAxis's objective (checked on 2e5 sphere directions)
+_ODD = {"CHD3667101": "valve centre off the long axis (cos 0.979), apex 5.6 h from the ab minimum"}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("variant", ["cobivecox", "cobiveco"])
+@pytest.mark.parametrize("case", COBIVECOX_CASES)
+def test_axes_reference_cases(_reference_cases, case, variant, request):
+    if variant == "cobivecox" and case in _ODD:
+        request.applymarker(pytest.mark.xfail(reason=_ODD[case], strict=True))
+    case_dir, mesh, ffun, V, b, s = _reference_cases(case)
+    ax = heart_axes(V, ffun, b, s, variant)
+    points, _ = epicardial_septal_curve(V, ffun, b, s)
+    assert _orthonormal(ax)
+    assert len(ax.septal_curve_ant) + len(ax.septal_curve_post) == len(points)
+    if variant == "cobiveco":
+        return
+    valves = boundary_surface(V, ffun, [b.mv, b.tv, b.av, b.pv]).points.mean(axis=0)
+    cos = (ax.apex - valves) @ ax.long_axis / np.linalg.norm(ax.apex - valves)
+    ref_apex, h = _reference_apex(case_dir)
+    dist = np.linalg.norm(ax.apex - ref_apex) / h
+    print(f"{case} long {ax.long_axis} cos(valves->apex) {cos:.4f} apex-to-ref-ab-min {dist:.2f} h")
+    # long axis along valves -> apex; apex near the authors' (where their ab is smallest)
+    assert cos > 0.98
+    assert dist < 5

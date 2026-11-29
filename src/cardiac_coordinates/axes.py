@@ -25,13 +25,16 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from .markers import Boundaries, Variant
 from .parallel import gather, global_dofs
+from .parallel import mean_edge_length as _mean_edge_length
 from .surfaces import Surface, boundary_surface, facets_surface
 from .transventricular import Septum
 
 __all__ = [
+    "SPLIT_RADII",
     "TRUNC_SEPT_SUR",
     "HeartAxes",
     "axes_from_surfaces",
@@ -41,6 +44,7 @@ __all__ = [
     "heart_axes",
     "pca_surface_normal",
     "septal_surface",
+    "split_septal_curve",
     "triangle_areas",
 ]
 
@@ -60,7 +64,8 @@ class HeartAxes:
     - ``R``: 4x4 rigid transform (MATLAB's ``o.R``) moving the centre to the origin, ``-long_axis``
       to +z and (up to MATLAB's unsigned angle) ``-left_right`` to +x.
     - ``septal_curve_ant``, ``septal_curve_post``: points of the anterior and posterior parts of
-      the epicardial septal curve (the apex excluded), sorted by coordinates.
+      the epicardial septal curve, sorted by coordinates; together they hold every curve point
+      (the apex included, see `split_septal_curve`).
     """
 
     long_axis: np.ndarray
@@ -260,6 +265,62 @@ def epicardial_septal_curve(
     return points, np.unique(edges, axis=0) if len(edges) else edges
 
 
+#: radii (in mean edge lengths) of the ball around the apex tried by `split_septal_curve`
+SPLIT_RADII = tuple(np.arange(4, 25) / 4)  # 1.0, 1.25, ..., 6.0
+
+
+def split_septal_curve(
+    points: np.ndarray,
+    edges: np.ndarray,
+    apex: int,
+    center: np.ndarray,
+    ant_post: np.ndarray,
+    h: float,
+    radii: Sequence[float] = SPLIT_RADII,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Split the epicardial septal curve at the apex point into anterior and posterior parts.
+
+    MATLAB removes the apex's cells and keeps the two largest connected components. On the
+    staircase the curve is a band two or more vertices wide, so removing one vertex does not cut
+    it. Instead, the curve vertices within ``k * h`` of the apex are removed, for k = 1, 1.25, ...
+    6, until the remaining edges form at least two connected components. The two largest (by edge
+    count, as MATLAB's cell count) are the parts, swapped so that the posterior one lies on the
+    ``+ant_post`` side of ``center``. Every other vertex (in the ball, the apex included, or in a
+    smaller component) joins the part of its nearest part vertex.
+
+    Returns sorted index arrays ``(ant, post)`` covering all points, and the k used.
+    """
+    points = np.asarray(points, dtype=float)
+    edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    n = len(points)
+    dist = np.linalg.norm(points - points[apex], axis=1)
+    for k in radii:
+        inside = dist <= k * h
+        kept = edges[~inside[edges].any(axis=1)]
+        graph = coo_matrix((np.ones(len(kept)), (kept[:, 0], kept[:, 1])), shape=(n, n))
+        _, label = connected_components(graph, directed=False)
+        edge_label = label[kept[:, 0]]
+        regions, counts = np.unique(edge_label, return_counts=True)
+        if len(regions) >= 2:
+            break
+    else:
+        raise ValueError(
+            "the epicardial septal curve does not split into two parts at the apex "
+            f"(fewer than 2 components after removing a ball of {radii[-1]} h around it)"
+        )
+    largest = regions[np.argsort(-counts, kind="stable")[:2]]
+    parts = [np.unique(kept[edge_label == r]) for r in largest]
+    if (points[parts[1]].mean(axis=0) - center) @ ant_post < 0:
+        parts = parts[::-1]
+    core = np.concatenate(parts)
+    side = np.concatenate([np.zeros(len(parts[0]), int), np.ones(len(parts[1]), int)])
+    _, nearest = cKDTree(points[core]).query(points)
+    which = side[nearest]
+    which[parts[0]] = 0
+    which[parts[1]] = 1
+    return np.flatnonzero(which == 0), np.flatnonzero(which == 1), float(k)
+
+
 # --- the axes ------------------------------------------------------------------------------------
 
 
@@ -271,12 +332,15 @@ def axes_from_surfaces(
     curve: tuple[np.ndarray, np.ndarray],
     variant: Variant,
     trunc_sept_sur: Sequence[float] = TRUNC_SEPT_SUR,
+    *,
+    mean_edge_length: float,
 ) -> HeartAxes:
     """``computeHeartAxesAndApex.m`` on plain arrays.
 
     ``lv_endo``, ``rv_endo`` and ``septum`` are ``(points, triangles)``, ``curve`` is
     ``(points, edges)`` and ``base_points`` the points whose mean is the base (BASE for
-    Cobiveco, MV and TV for CobivecoX). The inputs are canonicalised first.
+    Cobiveco, MV and TV for CobivecoX). ``mean_edge_length`` (h) scales the ball removed around
+    the apex to split the septal curve (`split_septal_curve`). The inputs are canonicalised first.
     """
     lv_pts, lv_tri = _canonical(*lv_endo)
     rv_pts, rv_tri = _canonical(*rv_endo)
@@ -340,23 +404,11 @@ def axes_from_surfaces(
     ind3 = int(ind1[np.argmin(np.linalg.norm(proj - center, axis=1))])
     apex = curve_pts[ind3].copy()
 
-    # split the septal curve at the apex: drop the apex's edges, keep the two largest components
-    kept = curve_edges[~np.any(curve_edges == ind3, axis=1)]
-    n = len(curve_pts)
-    graph = coo_matrix((np.ones(len(kept)), (kept[:, 0], kept[:, 1])), shape=(n, n))
-    _, label = connected_components(graph, directed=False)
-    edge_label = label[kept[:, 0]]
-    regions, counts = np.unique(edge_label, return_counts=True)
-    if len(regions) < 2:
-        raise ValueError(
-            "the epicardial septal curve does not split into two parts at the apex "
-            f"({len(regions)} component(s) after removing the apex)"
-        )
-    largest = regions[np.argsort(-counts, kind="stable")[:2]]
-    parts = [curve_pts[np.unique(kept[edge_label == r])] for r in largest]
-    ant, post = parts
-    if (post.mean(axis=0) - center) @ ant_post < 0:
-        ant, post = post, ant
+    # split the septal curve at the apex (a ball around it on the staircase band)
+    ant_idx, post_idx, _ = split_septal_curve(
+        curve_pts, curve_edges, ind3, center, ant_post, mean_edge_length
+    )
+    ant, post = curve_pts[ant_idx], curve_pts[post_idx]
 
     # R: rotation matrix aligning the heart axes with x, y, z (makehgtform composition)
     xvec = -left_right
@@ -416,4 +468,5 @@ def heart_axes(
         curve,
         variant,
         trunc_sept_sur,
+        mean_edge_length=_mean_edge_length(V.mesh),
     )
