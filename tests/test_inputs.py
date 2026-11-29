@@ -3,6 +3,7 @@ from mpi4py import MPI
 import dolfinx
 import numpy as np
 import pytest
+from scipy.spatial import cKDTree
 
 from cardiac_coordinates.inputs import from_cobiveco_folder
 
@@ -57,3 +58,38 @@ def test_unlabelled_facet_error(tmp_path):
     _write_box(tmp_path, skip=("av",))
     with pytest.raises(ValueError, match="unlabelled: 8 of 48"):
         from_cobiveco_folder(tmp_path, MPI.COMM_SELF, case="box")
+
+
+def test_vertex_class_files(tmp_path):
+    # Cobiveco's examples (geo2): each boundary vertex is in exactly one surface file and the rim
+    # triangles (vertices of two classes) are in none; they take the majority class
+    grid = pv.ImageData(dimensions=(5, 5, 5)).triangulate()
+    grid.save(tmp_path / "result.vtu")
+    surf = grid.extract_surface(algorithm=None).triangulate()
+    pts = np.asarray(surf.points)
+    tris = np.asarray(surf.regular_faces)
+    cls = np.full(len(pts), -1)
+    for k, (axis, value) in enumerate(SIDES.values()):  # first side wins
+        cls[(cls < 0) & (pts[:, axis] == 2 * value)] = k
+    for k, name in enumerate(SIDES):
+        keep = np.all(cls[tris] == k, axis=1)
+        used = np.unique(tris[keep])
+        remap = -np.ones(len(pts), dtype=int)
+        remap[used] = np.arange(len(used))
+        faces = np.hstack([np.full((keep.sum(), 1), 3), remap[tris[keep]]]).ravel()
+        assert keep.any()
+        # the file holds every vertex of the class (also those on no triangle of it)
+        extra = np.setdiff1d(np.flatnonzero(cls == k), used)
+        pv.PolyData(np.vstack([pts[used], pts[extra]]), faces).save(tmp_path / f"box_{name}.ply")
+    mesh, ffun, markers = from_cobiveco_folder(tmp_path, MPI.COMM_SELF, case="box")
+    assert mesh.comm.allreduce(len(ffun.indices)) == 192
+    tdim = mesh.topology.dim
+    names = list(markers)
+    for name, (tag, _) in markers.items():
+        facets = ffun.find(tag)
+        x = mesh.geometry.x[dolfinx.mesh.entities_to_geometry(mesh, tdim - 1, facets)]
+        # the tag is the class of most vertices of the facet (ties: the first class)
+        _, idx = cKDTree(pts).query(x.reshape(-1, 3))
+        c = cls[idx].reshape(-1, 3)
+        votes = np.stack([(c == k).sum(axis=1) for k in range(len(SIDES))], axis=1)
+        assert np.all(np.argmax(votes, axis=1) == names.index(name)), name

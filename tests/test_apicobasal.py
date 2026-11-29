@@ -79,6 +79,102 @@ def test_ab_mpi(biv_fine, biv_fine_serial):
     assert np.abs(v - v1).max() < 1e-6
 
 
+def _check_sanity(V, ffun, b, ax, ab, spearman, base_min=0.98):
+    """Finite, in [0, 1], about 0 at the apex (and >= ``base_min`` on BASE unless None), monotone
+    along the long axis."""
+    from scipy.stats import spearmanr
+
+    mesh = V.mesh
+    assert np.all(np.isfinite(ab.x.array))
+    assert ab.x.array.min() >= 0.0 and ab.x.array.max() <= 1.0
+    x, (v,) = _gathered(V, ab)
+    assert v[np.argmin(np.linalg.norm(x - ax.apex, axis=1))] <= 0.02
+    if base_min is not None:
+        base = boundary_dofs(V, ffun, [b.base])
+        lo = mesh.comm.allreduce(float(ab.x.array[base].min(initial=1.0)), op=MPI.MIN)
+        assert lo >= base_min
+    rho = spearmanr(v, -(x @ ax.long_axis)).statistic
+    assert rho > spearman, rho
+
+
+# --- the authors' flat-base examples (cobiveco-matlab/examples) ---------------------------------
+
+
+def _cobiveco_matlab_dir():
+    d = os.environ.get("COBIVECO_MATLAB_DIR", "/home/paper/third-party/cobiveco-matlab")
+    if not os.path.isdir(os.path.join(d, "examples")):
+        pytest.skip(f"Cobiveco MATLAB examples not found ({d}); set COBIVECO_MATLAB_DIR")
+    return os.path.join(d, "examples")
+
+
+def _geo1_folder(src, out):
+    """geo1 labels the boundary vertices by a point class in heart.vtp (1 base, 2 epi, 3 LV, 4 RV;
+    ``prepareMesh0`` maps them to the volume by nearest point): write one surface file per class
+    with the matching boundary points of heart.vtu, next to a copy of heart.vtu."""
+    import shutil
+
+    import pyvista as pv
+    from scipy.spatial import cKDTree
+
+    vol = pv.read(os.path.join(src, "heart.vtu"))
+    bnd = np.asarray(vol.extract_surface(algorithm=None).points)
+    sur = pv.read(os.path.join(src, "heart.vtp"))
+    pts = bnd[cKDTree(bnd).query(np.asarray(sur.points))[1]]
+    tris = np.asarray(sur.regular_faces)
+    cls = np.asarray(sur.point_data["class"])
+    for k, name in {1: "base", 2: "epi", 3: "endo_lv", 4: "endo_rv"}.items():
+        keep = np.all(cls[tris] == k, axis=1)
+        used = np.unique(tris[keep])
+        extra = np.setdiff1d(np.flatnonzero(cls == k), used)
+        remap = -np.ones(len(pts), dtype=int)
+        remap[used] = np.arange(len(used))
+        faces = np.hstack([np.full((keep.sum(), 1), 3), remap[tris[keep]]]).ravel()
+        pv.PolyData(np.vstack([pts[used], pts[extra]]), faces).save(
+            os.path.join(out, f"heart_{name}.ply")
+        )
+    shutil.copy(os.path.join(src, "heart.vtu"), os.path.join(out, "heart.vtu"))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("geo", ["geo1", "geo2"])
+def test_ab_cobiveco_examples(geo, tmp_path_factory):
+    from cardiac_coordinates import inputs
+
+    comm = MPI.COMM_WORLD
+    folder = os.path.join(_cobiveco_matlab_dir(), geo)
+    if geo == "geo1":
+        out = comm.bcast(str(tmp_path_factory.mktemp("geo1")) if comm.rank == 0 else None, root=0)
+        if comm.rank == 0:
+            _geo1_folder(folder, out)
+        comm.barrier()
+        folder = out
+    mesh, ffun, markers = inputs.from_cobiveco_folder(folder, comm, case="heart")
+    assert set(markers) == {"LV_ENDO", "RV_ENDO", "EPI", "BASE"}
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    b = boundaries_from_markers(markers)
+    s = transventricular(V, ffun, b)
+    t = transmural(V, ffun, b, s, "cobiveco")
+    ax = heart_axes(V, ffun, b, s, "cobiveco")
+    r = rotational(V, ffun, b, s, t, ax)
+    for f in (s.tv, t.tm, r.rt, r.rt_sin, r.rt_cos, r.ab_laplace):
+        assert np.all(np.isfinite(f.x.array))
+    info: dict = {}
+    tic = time.perf_counter()
+    ab = apicobasal(V, ffun, b, t, r, ax, info=info)
+    elapsed = time.perf_counter() - tic
+    _check_sanity(V, ffun, b, ax, ab, spearman=0.95)
+    lams = " ".join(f"{lam:.4g}:{m:.5f}" for lam, m in info["history"])
+    if comm.rank == 0:
+        print(
+            f"\nAB {geo} nv={V.dofmap.index_map.size_global} t={elapsed:.1f}s "
+            f"curves={info['num_curves']} lambda0={info['lambda0']:.4g} "
+            f"misfit={info['misfit']:.6f} target={info['target']} | lambda:misfit {lams}"
+        )
+    # the secant search on lambda converges to the code's misfit target
+    assert info["converged"]
+    assert abs(info["misfit"] - info["target"]) < info["tol"]
+
+
 # --- reference cases (CobivecoX data, run as Cobiveco: they have BASE) --------------------------
 
 
@@ -113,13 +209,16 @@ def test_ab_reference_cases(_reference_root, case):
     r = rotational(V, ffun, b, s, t, ax)
     comm.barrier()
     tic = time.perf_counter()
-    ab = apicobasal(V, ffun, b, t, r, ax)
+    info: dict = {}
+    ab = apicobasal(V, ffun, b, t, r, ax, info=info)
     elapsed = comm.allreduce(time.perf_counter() - tic, op=MPI.MAX)
     h = mean_edge_length(mesh)
+    # sanity only (controller ruling): the BASE value is not checked here, as lambda falls back
+    # to its initial value on these meshes (see docs/differences.md)
+    _check_sanity(V, ffun, b, ax, ab, spearman=0.9, base_min=None)
 
-    assert np.all(np.isfinite(ab.x.array))
-    assert ab.x.array.min() >= 0.0 and ab.x.array.max() <= 1.0
-
+    # information only: the reference is CobivecoX (ab measured to the valves and bridges), so
+    # it is not comparable with the flat-base Cobiveco ab; the real comparison is in Task 12
     n = V.dofmap.index_map.size_local
     xl = V.tabulate_dof_coordinates()[:n]
     x = gather(comm, xl)
@@ -138,10 +237,11 @@ def test_ab_reference_cases(_reference_root, case):
     )
     a = st["all"]
     print(
-        f"\nAB {case} nv={len(x)} t={elapsed:.1f}s n={a['n']} median={a['median']:.4f} "
-        f"p95={a['p95']:.4f} p99={a['p99']:.4f} max={a['max']:.4f} | bands median/p95 {line}"
+        f"\nAB {case} nv={len(x)} t={elapsed:.1f}s curves={info['num_curves']} "
+        f"misfit={info['misfit']:.4f} converged={info['converged']} n={a['n']} "
+        f"median={a['median']:.4f} p95={a['p95']:.4f} p99={a['p99']:.4f} max={a['max']:.4f} "
+        f"| bands median/p95 {line}"
     )
-    assert a["median"] < 0.05
 
 
 # --- pure helpers ---------------------------------------------------------------------------------

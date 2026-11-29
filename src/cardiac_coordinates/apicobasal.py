@@ -493,6 +493,7 @@ def extrapolate(
     base_dofs: np.ndarray,
     ab_extrap_smooth: float = 0.25,
     petsc_options: dict | None = None,
+    info: dict | None = None,
 ) -> np.ndarray:
     """Laplacian extrapolation of the curve values to the P1 dofs (owned and ghost values).
 
@@ -507,6 +508,10 @@ def extrapolate(
     ``(0.1 lambda, lambda)`` on ``rms(M ab - abSmoothCl) - ab_extrap_smooth/100`` with tolerance
     ``1e-2 * ab_extrap_smooth/100``, warm-started solves. If the search fails (an error, or a
     non-positive lambda), the initial lambda is used, as MATLAB's ``catch``.
+
+    ``info`` (optional dict) receives ``lambda0``, ``target`` (the misfit target), ``tol`` (the
+    secant tolerance), ``history`` (list of ``(lambda, rms misfit)``), ``lambda``, ``misfit``
+    (of the returned solution) and ``converged`` (the secant met its tolerance).
     """
     comm = V.mesh.comm
     im = V.dofmap.index_map
@@ -568,10 +573,16 @@ def extrapolate(
             raise RuntimeError(f"extrapolation solve failed (reason {reason})")
         M.mult(ab, res)
         res.axpy(-1.0, ab_cl)
-        return float(np.sqrt(res.dot(res) / ncl)) - misfit
+        rms = float(np.sqrt(res.dot(res) / ncl))
+        history.append((float(lam), rms))
+        return rms - misfit
 
+    history: list[tuple[float, float]] = []
+    tol = 1e-2 * misfit
+    converged = False
     try:
-        _, flag, it = secant(objective, 0.1 * lam0, lam0, 1e-2 * misfit)
+        _, flag, it = secant(objective, 0.1 * lam0, lam0, tol)
+        converged = flag == 0 and abs(history[-1][1] - misfit) < tol
         if flag:
             warnings.warn(f"Secant stopped at iteration {it} without converging.", stacklevel=2)
     except (ValueError, RuntimeError, PETSc.Error) as err:
@@ -579,6 +590,15 @@ def extrapolate(
             f"Optimization of lambda failed ({err}). Using default value instead.", stacklevel=2
         )
         objective(lam0)
+    if info is not None:
+        info.update(
+            lambda0=lam0,
+            target=misfit,
+            tol=tol,
+            history=list(history),
+            converged=converged,
+            **{"lambda": history[-1][0], "misfit": history[-1][1]},
+        )
 
     out = dolfinx.fem.Function(V)
     out.x.array[:n] = ab.array
@@ -602,12 +622,13 @@ def apicobasal(
     axes: HeartAxes,
     ab_extrap_smooth: float = 0.25,
     petsc_options: dict | None = None,
+    info: dict | None = None,
 ) -> dolfinx.fem.Function:
     """Apicobasal coordinate on the P1 space ``V`` (``computeApicobasal.m``). Collective.
 
     The apex point of each contour surface part is its minimum of the apicobasal Laplace
     solution, as in MATLAB; ``axes.apex`` only breaks ties. Returns ``ab`` (P1) clipped to
-    [0, 1].
+    [0, 1]. ``info``: see `extrapolate` (the lambda search), plus ``num_curves``.
     """
     if b.base is None:
         raise ValueError("the apicobasal coordinate needs BASE")
@@ -630,7 +651,11 @@ def apicobasal(
     )
     points, ab_cl, lengths = _smooth_all(comm, curves, h, spline_misfit)
 
-    values_ab = extrapolate(V, points, ab_cl, lengths, base, ab_extrap_smooth, petsc_options)
+    values_ab = extrapolate(
+        V, points, ab_cl, lengths, base, ab_extrap_smooth, petsc_options, info=info
+    )
+    if info is not None:
+        info["num_curves"] = len(curves.lines)
     ab = dolfinx.fem.Function(V, name="ab")
     ab.x.array[:] = np.clip(values_ab, 0.0, 1.0)
     return ab

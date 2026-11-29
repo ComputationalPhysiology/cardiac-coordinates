@@ -76,7 +76,8 @@ def _read_surfaces(files: dict[str, Path]) -> dict[str, tuple[np.ndarray, np.nda
 
 
 def _label_facets(coords: np.ndarray, surfaces: dict, tol: float) -> tuple[np.ndarray, dict]:
-    """Name of the surface that has a triangle on the three vertices of each facet ("" if none).
+    """Name of the surface that has a triangle on the three vertices of each facet, else (rim
+    facets between vertex classes, see below) the class of most of its vertices ("" if none).
 
     ``coords`` is (F, 3, 3); vertices match by k-d tree within ``tol``.
     """
@@ -99,6 +100,26 @@ def _label_facets(coords: np.ndarray, surfaces: dict, tol: float) -> tuple[np.nd
             raise ValueError(f"boundary facets labelled by 2 names or more: {double} ({name!r})")
         names[hit] = name
         matched[name] = int(np.sum(hit))
+    # Facets on a rim between two surfaces can be missing from every surface file: Cobiveco's own
+    # examples (e.g. geo2) split the boundary vertices into classes, one surface file per class,
+    # and ``prepareMesh0`` maps the classes per vertex. A facet whose three vertices each lie on
+    # exactly one surface takes the class of most of its vertices (three different classes: the
+    # first in MARKER_ORDER).
+    rest = np.flatnonzero(names == "")
+    if rest.size:
+        order = sorted(surfaces, key=MARKER_ORDER.index)
+        corners = coords[rest].reshape(-1, 3)
+        on = np.stack(
+            [
+                cKDTree(surfaces[n][0]).query(corners, distance_upper_bound=tol)[0] <= tol
+                for n in order
+            ],
+            axis=1,
+        ).reshape(len(rest), 3, len(order))
+        single = (on.sum(axis=2) == 1).all(axis=1)
+        votes = on.sum(axis=1)  # (facets, surfaces)
+        best = np.argmax(votes, axis=1)  # first maximum: MARKER_ORDER priority
+        names[rest[single]] = np.array(order, dtype=object)[best[single]]
     return names, matched
 
 

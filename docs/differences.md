@@ -12,6 +12,16 @@ deliberate deviation of this port, is recorded here.
 - Cobiveco gives each surface vertex one class (base 1, epi 2, LV 3, RV 4), so a rim vertex shared by
   BASE or EPI and an endocardium is epicardial; this port removes such vertices from the endocardial set.
 
+## Input surfaces (`prepareMesh0.m`)
+
+- MATLAB maps vertex classes from the surface files (or the `.vtp` point array `class`) to the volume
+  surface by nearest point. This port labels facets: a boundary facet takes the surface file with a triangle
+  on its three vertices. Cobiveco's own examples (e.g. `geo2`) split the boundary vertices into classes, one
+  file per class, so rim facets with vertices of two classes are in no file; such a facet takes the class of
+  most of its vertices (three different classes: the first in LV_ENDO, RV_ENDO, EPI, BASE order), used only
+  when each of its vertices lies on exactly one surface file. `geo1` (classes in `heart.vtp`) is read in the
+  tests by writing one surface file per class first.
+
 ## Heart axes and apex (`computeHeartAxesAndApex.m`)
 
 - Septal surface: MATLAB takes the faces of `m1` tetrahedra with exactly three septal vertices
@@ -58,9 +68,14 @@ deliberate deviation of this port, is recorded here.
   `Rotational.septal_volume_cells` is the set after this step. The search is a vertex flood fill with an
   or-reduction per step, so it does not depend on the partition.
 - Apex of the apicobasal Laplace solution: MATLAB's `idsApex` (anterior ridge vertices of cells holding
-  both an anterior and a posterior ridge vertex) is ported as is. If it is empty (possible on the staircase),
-  the ridge vertex nearest to `HeartAxes.apex` is used instead (MATLAB would solve without a zero value).
-  BASE vertices that are also apex vertices keep the apex value.
+  both an anterior and a posterior ridge vertex) is computed as in MATLAB, then BASE vertices are removed and
+  only the cluster (candidates linked through cells holding two of them) nearest `HeartAxes.apex` is kept.
+  Reason (consequence of no remeshing): on the staircase ridge, anterior and posterior ridge vertices also
+  meet far from the apex. On all ten CobivecoX cases run as Cobiveco, the raw rule gave 20 to 26 zero
+  vertices, some 78 to 105 mm from the apex at or on BASE, i.e. stray zeros of the Laplace problem at the
+  base. The clustering is done on gathered global indices, so it does not depend on the partition. If no
+  candidate remains, the ridge vertex (not on BASE) nearest to `HeartAxes.apex` is used (MATLAB would solve
+  without a zero value).
 - Flipped transmural field: MATLAB negates the nodal `tm` on the vertices of the RV cells of `m1` and
   interpolates it to `m2`. Here the nodal `tm` is negated on the vertices of `Septum.rv_cells`. The vertices
   shared by an LV and an RV cell are septal and carry `tm = 0`, so per cell this is exactly `-grad tm` in RV
@@ -127,14 +142,13 @@ deliberate deviation of this port, is recorded here.
 - When the secant cannot reach the target: if the misfit at the curve points is above
   `ab_extrap_smooth / 100` even for small lambda (the curves disagree more than that), the secant steps to a
   negative lambda and the initial lambda is used (MATLAB does the same through its `catch`). This happens on
-  the coarse BiV ellipsoids (misfit floor about 0.8 %, P1 cannot follow ten contour surfaces through a wall
-  two cells thick) and on the CobivecoX cases run as Cobiveco (misfit floor about 8 %: near the base, some
-  rtSin/rtCos lines on wall parts one cell thick run along the base, where rt varies quickly, and sorting
-  their points by abLaplace zigzags).
-- Reference cases (CobivecoX data run as Cobiveco): the contour lines filter (`abLaplaceMinThresh = min +
-  2 * (median - min)` over all runs) assumes that most runs start near the apex. On these meshes more than
-  half of the rtSin/rtCos isoline runs are short pieces within a few edge lengths of the base (e.g. 2909 of
-  4765 isolines on CHD0033401 lie within 3h of BASE, 1687 of them closed loops), so the median of the run
-  minima is about 0.98, the threshold exceeds 1 and the filter keeps every run that reaches 0.99. The port
-  keeps the MATLAB rule; the consequences (8 of 10 cases with median |ab - ab_ref| above 0.05) are reported
-  for a ruling.
+  the coarse BiV ellipsoids (misfit floor about 0.8 %: P1 cannot follow ten contour surfaces through a wall
+  two cells thick). On the authors' own flat-base examples `geo1` and `geo2` the search converges in three
+  secant steps to the target 0.25 % (slow test `test_ab_cobiveco_examples`).
+- CobivecoX cases run as Cobiveco (information only, not a difference in the code): MATLAB's contour-line
+  filter (`abLaplaceMinThresh = min + 2 * (median - min)` over all runs) assumes that most runs start near
+  the apex. On these meshes, more than half of the rtSin/rtCos isoline runs are short pieces within a few
+  edge lengths of BASE (e.g. 2909 of 4765 isolines on CHD0033401, in wall parts one cell thick), so the
+  threshold exceeds 1 and the filter keeps every run that reaches 0.99. The misfit floor is then 7 to 18 %
+  and lambda falls back to its initial value. The port keeps the MATLAB rule. The reference `ab` of these
+  cases is CobivecoX (measured to the valves and bridges), so it is compared in the CobivecoX step only.

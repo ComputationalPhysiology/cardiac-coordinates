@@ -261,3 +261,20 @@ def test_rt_reference_cases(_reference_root, case):
         f"p99={a['p99']:.4f} max={a['max']:.4f} | bands median/p95 {line}"
     )
     assert a["median"] < 0.05
+
+
+@pytest.mark.mpi
+def test_apex_dofs_near_apex(biv_fine):
+    # the apex vertices of the apicobasal Laplace problem form one cluster at the apex
+    from cardiac_coordinates.parallel import mean_edge_length
+
+    mesh, ffun, markers = biv_fine
+    V, b, s, t, ax, r = _run(mesh, ffun, markers)
+    h = mean_edge_length(mesh)
+    x = V.tabulate_dof_coordinates()
+    zero = np.flatnonzero(r.ab_laplace.x.array == 0.0)
+    assert mesh.comm.allreduce(int(zero.size)) > 0
+    d = gather(mesh.comm, np.linalg.norm(x[zero] - ax.apex, axis=1))
+    assert d.max() <= 3 * h
+    base = boundary_dofs(V, ffun, [b.base])
+    assert np.all(r.ab_laplace.x.array[base] == 1.0)

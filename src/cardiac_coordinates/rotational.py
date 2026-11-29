@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 import dolfinx
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from .axes import HeartAxes
@@ -145,26 +147,59 @@ def _gather_owned(V: dolfinx.fem.FunctionSpace, dofs: np.ndarray, x: np.ndarray,
 
 
 def _apex_dofs(
-    V: dolfinx.fem.FunctionSpace, labels: np.ndarray, x: np.ndarray, apex: np.ndarray
+    V: dolfinx.fem.FunctionSpace,
+    labels: np.ndarray,
+    x: np.ndarray,
+    apex: np.ndarray,
+    base: np.ndarray | None = None,
 ) -> np.ndarray:
     """MATLAB ``idsApex``: the anterior ridge vertices of cells holding both an anterior and a
-    posterior ridge vertex. If there is none (possible on the staircase), the ridge vertex nearest
-    to the apex point."""
-    cl = labels[V.dofmap.list]
+    posterior ridge vertex, without the ``base`` dofs, restricted to the cluster (vertices
+    connected through cells holding two of them) nearest the apex point. On the staircase,
+    anterior and posterior ridge vertices can also meet far from the apex (e.g. at the base),
+    which would put stray zeros into the apicobasal Laplace problem. If no vertex remains, the
+    ridge vertex nearest to the apex point. Partition-independent: the candidates and their
+    links are gathered by global index on every rank.
+    """
+    cd = V.dofmap.list
+    cl = labels[cd]
     both = (cl == ANT).any(axis=1) & (cl == POST).any(axis=1)
     flags = np.zeros(num_dofs(V), dtype=bool)
-    cd = V.dofmap.list[both]
-    flags[cd[cl[both] == ANT]] = True
+    flags[cd[both][cl[both] == ANT]] = True
     flags = or_reduce(V, flags)
-    if V.mesh.comm.allreduce(int(flags[: V.dofmap.index_map.size_local].sum())) > 0:
-        return np.flatnonzero(flags).astype(np.int32)
+    if base is not None:
+        flags[base] = False
+    gd = global_dofs(V).astype(np.int64)
+    cx, cg = _gather_owned(V, np.flatnonzero(flags), x)
+    if len(cg):
+        # links between candidates sharing a cell (any cell holding two of them)
+        fc = flags[cd]
+        rows, cols = [], []
+        for i in range(cd.shape[1]):
+            for j in range(i + 1, cd.shape[1]):
+                m = fc[:, i] & fc[:, j]
+                rows.append(gd[cd[m, i]])
+                cols.append(gd[cd[m, j]])
+        a = gather(V.mesh.comm, np.concatenate(rows))
+        b = gather(V.mesh.comm, np.concatenate(cols))
+        pos = {int(g): k for k, g in enumerate(cg)}
+        ia = np.array([pos[int(g)] for g in a], dtype=np.int64)
+        ib = np.array([pos[int(g)] for g in b], dtype=np.int64)
+        graph = coo_matrix((np.ones(len(ia)), (ia, ib)), shape=(len(cg), len(cg)))
+        _, comp = connected_components(graph, directed=False)
+        d = np.linalg.norm(cx - apex, axis=1)
+        nearest = np.lexsort((cg, d))[0]
+        keep = cg[comp == comp[nearest]]
+        return np.flatnonzero(np.isin(gd, keep)).astype(np.int32)
     ridge = np.flatnonzero(labels > 0)
+    if base is not None:
+        ridge = np.setdiff1d(ridge, base)
     px, pg = _gather_owned(V, ridge, x)
     if len(pg) == 0:
         raise ValueError("no ridge vertices")
     d = np.linalg.norm(px - apex, axis=1)
     best = pg[np.lexsort((pg, d))[0]]
-    return np.flatnonzero(global_dofs(V) == best).astype(np.int32)
+    return np.flatnonzero(gd == best).astype(np.int32)
 
 
 def _copy_epicardial_septal_labels(
@@ -285,8 +320,9 @@ def rotational(
             in_sept, in_free, labels = _ridge(V, x, sept_cells, axes)
 
     # apicobasal Laplace: 0 at the apex ridge vertices, 1 on BASE
-    apex = _apex_dofs(V, labels, x, axes.apex)
-    base = np.setdiff1d(boundary_dofs(V, ffun, [b.base]), apex).astype(np.int32)
+    base_all = boundary_dofs(V, ffun, [b.base])
+    apex = _apex_dofs(V, labels, x, axes.apex, base_all)
+    base = np.setdiff1d(base_all, apex).astype(np.int32)
     ab = laplace(V, [(apex, 0.0), (base, 1.0)], petsc_options=petsc_options, name="ab_laplace")
     ab.name = "abLaplace"
 
