@@ -109,3 +109,24 @@ def test_components():
     assert np.all(cid[: len(s.triangles)] == cid[0])
     assert np.all(cid[len(s.triangles) :] == cid[-1])
     assert cid[0] != cid[-1]
+
+
+def test_isolines_many_components():
+    n = 350
+    g = np.arange(n + 1.0)
+    xy = np.array(np.meshgrid(g, g)).reshape(2, -1).T
+    pts = np.c_[xy, np.zeros(len(xy))]
+    tris = Delaunay(xy).simplices
+    vals = (xy[:, 0] + xy[:, 1]) % 2  # checkerboard: a small loop around every other node
+    lines = isolines(pts, tris, vals, 0.5)
+    assert sum(len(ln) - 1 for ln in lines) >= 2e5
+    assert len(lines) > 10000
+    assert sum(np.allclose(ln[0], ln[-1]) for ln in lines) > 10000  # rest end on the boundary
+
+
+def test_isolines_non_manifold():
+    pts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1.0]])
+    tris = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]])  # three triangles share edge 0-1
+    vals = np.array([0.0, 1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="more than two segments"):
+        isolines(pts, tris, vals, 0.5)

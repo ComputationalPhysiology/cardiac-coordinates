@@ -175,30 +175,46 @@ def isolines(
     pts = (1 - t)[:, None] * points[uniq[:, 0]] + t[:, None] * points[uniq[:, 1]]
 
     nv = len(uniq)
-    nbr = -np.ones((nv, 2), dtype=np.int64)  # at most two neighbours on a manifold surface
-    deg = np.zeros(nv, dtype=np.int64)
-    for a, b in ((0, 1), (1, 0)):
-        for s_a, s_b in zip(seg[:, a], seg[:, b]):
-            if deg[s_a] < 2:
-                nbr[s_a, deg[s_a]] = s_b
-            deg[s_a] += 1
-    # components of the segment graph
+    src = np.concatenate([seg[:, 0], seg[:, 1]])
+    dst = np.concatenate([seg[:, 1], seg[:, 0]])
+    deg = np.bincount(src, minlength=nv)
+    if deg.max() > 2:
+        raise ValueError(
+            f"isolines: surface is not manifold along the level set; {int((deg > 2).sum())} "
+            f"isoline vertices have more than two segments (max degree {int(deg.max())})"
+        )
+    # neighbours: half-edges sorted by source, at most two per source
+    srt = np.argsort(src, kind="stable")
+    src_s, dst_s = src[srt], dst[srt]
+    firsts = np.searchsorted(src_s, np.arange(nv))
+    nbr = -np.ones((nv, 2), dtype=np.int64)
+    nbr[:, 0] = dst_s[firsts]
+    two = deg == 2
+    nbr[two, 1] = dst_s[firsts[two] + 1]
     g = coo_matrix((np.ones(len(seg)), (seg[:, 0], seg[:, 1])), shape=(nv, nv))
     ncomp, label = _cc(g, directed=False)
-    lines = []
-    for c in range(ncomp):
-        members = np.flatnonzero(label == c)
-        ends = members[deg[members] == 1]
-        start = ends[0] if len(ends) else members[0]
-        order = [start]
+    # start of each component: an endpoint (degree 1) if any, else its lowest vertex
+    order_v = np.lexsort((np.arange(nv), deg != 1, label))
+    grp = np.searchsorted(label[order_v], np.arange(ncomp + 1))
+    starts = order_v[grp[:-1]]
+    closed = deg[starts] == 2
+    n0, n1 = nbr[:, 0].tolist(), nbr[:, 1].tolist()
+    path = []
+    bounds = [0]
+    for start in starts.tolist():
         prev, cur = -1, start
         while True:
-            nxt = next((n for n in nbr[cur] if n >= 0 and n != prev), -1)
+            path.append(cur)
+            nxt = n0[cur] if n0[cur] != prev else n1[cur]
             if nxt < 0 or nxt == start:
                 break
-            order.append(nxt)
             prev, cur = cur, nxt
-        if len(ends) == 0:
-            order.append(start)
-        lines.append(pts[order])
+        bounds.append(len(path))
+    path_a = np.asarray(path)
+    lines = []
+    for c in range(ncomp):
+        idx = path_a[bounds[c] : bounds[c + 1]]
+        if closed[c]:
+            idx = np.append(idx, idx[0])
+        lines.append(pts[idx])
     return lines
