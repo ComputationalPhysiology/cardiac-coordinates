@@ -1,0 +1,493 @@
+# Ported from Cobiveco v1.1.1 (https://github.com/KIT-IBT/Cobiveco), createGraphandSplitMesh.m.
+# Also functions/calculateValveReferenceVector_update.m, calculatePointsAligningWithRotatedVector.m,
+# createValveCenterConnectingVectors.m, projectSurOnToPlane.m, AxelRot.m, createGraphFromStruct.m,
+# findPointInGraph.m, filterGlobalIndicesEndo.m, mapGlobalIndexToGraphIndex.m,
+# findMatchingPointinEpi.m, defineBridgesShortestPath.m and utilities/inputPreparation/SplitMesh.m.
+# Copyright 2021 Steffen Schuler, Karlsruhe Institute of Technology. Licensed under Apache-2.0.
+# Modified: ported to Python/dolfinx without remeshing.
+"""CobivecoX intervalvular bridges: the parts of the wall between the inflow and the outflow valve
+of each ventricle (LV: mitral-aortic, RV: tricuspid-pulmonary), cut off from the ventricles.
+
+Steps (``createGraphandSplitMesh.m`` at v1.1.1):
+
+1. Valve centres (centre of area) and normals (last principal component, oriented along the long
+   axis). On each valve, the reference point is the one whose vector from the centre, projected
+   onto the partner valve's plane, points most nearly at the partner's centre. Its vector in the
+   valve's own plane is rotated about the valve normal by ``ROTATIONS`` (MV, AV, PV +-70 degrees,
+   TV +75/-20); the valve points best aligned with the two rotated vectors are the start points.
+2. Shortest paths (Dijkstra, Euclidean edge lengths) on the boundary-surface graph restricted to the
+   vertices of one ventricle (rounded ``tv``) that are neither epicardial (EPI, BASE) nor inside the
+   septal volume: MV(-70) -> AV(+70) and MV(+70) -> AV(-70); TV(+75) -> PV(-70) and TV(-20) ->
+   PV(+70).
+3. Each path plus the nearest epicardial vertex of each of its points is fitted by a surface
+   ``z = f(x, y)`` (MATLAB ``fit(..., 'cubicinterp')``: here a Clough-Tocher interpolant with
+   locally estimated gradients, see `fit_surface`).
+   The mesh vertices of the ventricle within 1 mm of the surface sampled at the vertices' (x, y)
+   form a band; the cells without a band vertex fall into connected parts; everything but the
+   largest part, plus the band, is the bridge; every cell with a bridge vertex is a bridge cell
+   (the RV cut first, the LV cut overwrites).
+
+MATLAB (v1.1.1) does not remesh here: ``SplitMesh.m`` thresholds the original cells, so the
+staircase cut is the code's own. All work runs on data gathered on every rank and put in a
+canonical (coordinate-sorted) order, so every rank and every partition gives the same labels.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import dolfinx
+import numpy as np
+from scipy.interpolate import CloughTocher2DInterpolator
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.spatial import cKDTree
+
+from .axes import HeartAxes, _last_principal_component, center_of_area, pca_surface_normal
+from .markers import Boundaries
+from .parallel import gather, global_dofs, mean_edge_length
+from .rotational import septal_volume
+from .surfaces import boundary_surface
+from .transmural import ridge_laplace as _ridge_laplace
+from .transventricular import Septum, boundary_dofs
+
+__all__ = [
+    "LV_BRIDGE",
+    "MM_PER_EDGE",
+    "ROTATIONS",
+    "RV_BRIDGE",
+    "Bridges",
+    "axel_rot",
+    "cut_off",
+    "find_points_in_graph",
+    "fit_surface",
+    "shortest_path",
+    "split_bridges",
+    "valve_geometry",
+]
+
+#: ``cell_label`` values
+LV_BRIDGE = 1
+RV_BRIDGE = 2
+
+#: Rotation of each valve's reference vector about its normal (degrees): (start "80", "Min80")
+ROTATIONS: dict[str, tuple[float, float]] = {
+    "mv": (70.0, -70.0),
+    "av": (70.0, -70.0),
+    "tv": (75.0, -20.0),
+    "pv": (70.0, -70.0),
+}
+#: The valve whose plane and centre define each valve's reference point
+#: (``calculateValveReferenceVector_update(o.surMv, normalSurAv, centerAv)`` etc.)
+PARTNER = {"mv": "av", "av": "mv", "tv": "pv", "pv": "tv"}
+
+#: The code's absolute lengths (millimetres) are converted to units of the mean edge length h with
+#: the reference meshes' h (1.27 to 1.29 mm on all ten CobivecoX cases), so the port is scale-free.
+MM_PER_EDGE = 1.275
+#: ``rangesearch(..., 1.0)`` in ``defineBridgesShortestPath.m`` (mm)
+BAND_RADIUS_MM = 1.0
+#: ``findPointInGraph.m``: ``ismembertol`` tolerance 0.1, +0.2 per try, 7 tries (mm)
+FIND_TOL_MM = 0.1
+FIND_STEP_MM = 0.2
+FIND_TRIES = 7
+
+
+@dataclass(frozen=True)
+class Bridges:
+    """CobivecoX bridges.
+
+    - ``cell_label``: per local cell (owned and ghost), int8: 0 ventricles, 1 LV bridge (`LV_BRIDGE`),
+      2 RV bridge (`RV_BRIDGE`). MATLAB's ``RegionIdVentricle`` uses 2 for the LV and 1 for the RV.
+    - ``valve_centres``, ``valve_normals``: per valve (``mv``, ``av``, ``tv``, ``pv``), the centre of
+      area and the unit normal (oriented along the long axis).
+    - ``planes``: per cut (``lv_1``, ``lv_2``, ``rv_1``, ``rv_2``), the mean point and the unit
+      normal (least principal direction) of the fitted path points. Information only: the cut is the
+      fitted surface ``z = f(x, y)``, not a plane (MATLAB's normals are not used either).
+    - ``boundary_dofs``: local dofs (owned and ghost) of
+      ``lv_bridge``/``rv_bridge``: the cut-off vertices (MATLAB ``pointData.RegionIdVentricle``,
+      2/1, the LV overwriting), where CobivecoX puts the bridge values (``ab > 1``);
+      ``lv_cells``/``rv_cells``: all vertices of the LV/RV bridge cells; ``lv_interface``/
+      ``rv_interface``: vertices of LV/RV bridge cells that are also on a ventricle cell.
+    """
+
+    cell_label: np.ndarray
+    valve_centres: dict[str, np.ndarray]
+    valve_normals: dict[str, np.ndarray]
+    planes: dict[str, tuple[np.ndarray, np.ndarray]]
+    boundary_dofs: dict[str, np.ndarray]
+
+
+# --- valve geometry (pure numpy) ---------------------------------------------------------------
+
+
+def axel_rot(v: np.ndarray, deg: float, u: np.ndarray) -> np.ndarray:
+    """Rotate ``v`` by ``deg`` degrees about the axis ``u`` through the origin, right-handed
+    (``AxelRot.m``: ``v cos + (u x v) sin + (u . v)(1 - cos) u``)."""
+    u = np.asarray(u, dtype=float)
+    u = u / np.linalg.norm(u)
+    v = np.asarray(v, dtype=float)
+    c, s = np.cos(np.deg2rad(deg)), np.sin(np.deg2rad(deg))
+    return v * c + np.cross(u, v) * s + float(u @ v) * (1 - c) * u
+
+
+def _angles(vectors: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """``atan2(norm(cross(v, ref)), dot(v, ref))`` per row (0 for a zero vector)."""
+    return np.arctan2(np.linalg.norm(np.cross(vectors, ref), axis=1), vectors @ ref)
+
+
+def _reference_index(
+    points: np.ndarray, triangles: np.ndarray, normal: np.ndarray, centre: np.ndarray
+) -> int:
+    """``calculateValveReferenceVector_update.m``: the point whose vector from the surface's centre,
+    both projected onto the plane through ``centre`` with ``normal``, has the smallest angle to the
+    vector from the projected centre to ``centre``."""
+    own = center_of_area(points, triangles)
+    projected = points + ((centre - points) @ normal)[:, None] * normal
+    projected_centre = own + float((centre - own) @ normal) * normal
+    return int(np.argmin(np.abs(_angles(projected - projected_centre, centre - projected_centre))))
+
+
+def _in_plane_vectors(points: np.ndarray, triangles: np.ndarray, normal: np.ndarray) -> np.ndarray:
+    """``projectSurOnToPlane.m``: vectors from the centre to the points projected onto the plane
+    through the centre with ``normal``."""
+    centre = center_of_area(points, triangles)
+    projected = points + ((centre - points) @ normal)[:, None] * normal
+    return projected - centre
+
+
+def valve_geometry(
+    valves: Mapping[str, tuple[np.ndarray, np.ndarray]], long_axis: np.ndarray
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, tuple[np.ndarray, np.ndarray]]]:
+    """Centres, normals and the two start points of each valve.
+
+    ``valves`` maps ``mv``, ``av``, ``tv``, ``pv`` to ``(points, triangles)``. Returns
+    ``(centres, normals, starts)`` with ``starts[k] = (point for ROTATIONS[k][0], point for
+    ROTATIONS[k][1])``, points of the valve surface (``calculatePointsAligningWithRotatedVector.m``:
+    smallest angle between the in-plane vectors and the rotated reference vector).
+    """
+    surf = {k: (np.asarray(p, dtype=float), np.asarray(t)) for k, (p, t) in valves.items()}
+    centres = {k: center_of_area(p, t) for k, (p, t) in surf.items()}
+    normals = {k: pca_surface_normal(p, t, long_axis) for k, (p, t) in surf.items()}
+    starts = {}
+    for k, (p, t) in surf.items():
+        idx = _reference_index(p, t, normals[PARTNER[k]], centres[PARTNER[k]])
+        vectors = _in_plane_vectors(p, t, normals[k])
+        ref = vectors[idx]
+        pts = []
+        for deg in ROTATIONS[k]:
+            rotated = axel_rot(ref, deg, normals[k])
+            pts.append(p[int(np.argmin(np.abs(_angles(vectors, rotated))))])
+        starts[k] = (pts[0], pts[1])
+    return centres, normals, starts
+
+
+# --- graph -------------------------------------------------------------------------------------
+
+
+def find_points_in_graph(
+    points: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    excluded: np.ndarray,
+    tol: float,
+    step: float,
+    tries: int = FIND_TRIES,
+) -> tuple[int, int]:
+    """``findPointInGraph.m``: indices of the graph vertices matching ``p1`` and ``p2``.
+
+    A vertex matches when it is not ``excluded`` and lies in the box ``|x - p|_inf <= tol``
+    (``ismembertol(..., 'ByRows', true, 'DataScale', 1)``); the tolerance grows by ``step`` up to
+    ``tries`` times and is not reset between the two points (as in MATLAB). MATLAB takes the first
+    match in its vertex order; here the nearest match (then the lowest index).
+    """
+    points = np.asarray(points, dtype=float)
+    allowed = ~np.asarray(excluded, dtype=bool)
+    out = []
+    for p in (p1, p2):
+        for i in range(tries):
+            cand = np.flatnonzero(allowed & np.all(np.abs(points - p) <= tol, axis=1))
+            if cand.size:
+                d = np.linalg.norm(points[cand] - p, axis=1)
+                out.append(int(cand[np.argmin(d)]))
+                break
+            if i < tries - 1:
+                tol += step
+        else:
+            raise ValueError(
+                f"no graph vertex within {tol:g} of the start point {np.asarray(p)} "
+                f"(after {tries} tries)"
+            )
+    return out[0], out[1]
+
+
+def _edges(triangles: np.ndarray) -> np.ndarray:
+    """Unique edges (sorted pairs) of a triangle list (``vtkExtractEdges``)."""
+    t = np.asarray(triangles, dtype=np.int64)
+    e = np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    return np.unique(np.sort(e, axis=1), axis=0)
+
+
+def shortest_path(
+    points: np.ndarray, triangles: np.ndarray, nodes: np.ndarray, source: int, target: int
+) -> np.ndarray:
+    """Vertices of the shortest path from ``source`` to ``target`` along the triangle edges between
+    ``nodes`` (bool per point), weighted by Euclidean length (MATLAB ``graph``, ``subgraph``,
+    ``shortestpath``)."""
+    points = np.asarray(points, dtype=float)
+    nodes = np.asarray(nodes, dtype=bool)
+    e = _edges(triangles)
+    e = e[nodes[e[:, 0]] & nodes[e[:, 1]]]
+    w = np.linalg.norm(points[e[:, 0]] - points[e[:, 1]], axis=1)
+    n = len(points)
+    graph = coo_matrix((w, (e[:, 0], e[:, 1])), shape=(n, n)).tocsr()
+    dist, pred = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
+    if not np.isfinite(dist[target]):
+        raise ValueError(f"no path between graph vertices {source} and {target}")
+    path = [target]
+    while path[-1] != source:
+        path.append(int(pred[path[-1]]))
+    return np.asarray(path[::-1], dtype=np.int64)
+
+
+# --- cut ---------------------------------------------------------------------------------------
+
+
+def fit_surface(points: np.ndarray):
+    """``fit([x, y], z, 'cubicinterp')``: a C1 piecewise-cubic interpolant ``z = f(x, y)`` on the
+    Delaunay triangulation of the (x, y) points (NaN outside their convex hull). Points with equal
+    (x, y) are merged with the mean z, as ``fit`` does.
+
+    The element is Clough-Tocher (scipy), but with the vertex gradients estimated locally from the
+    area-weighted mean normal of the vertex's triangles (MATLAB's triangle-based cubic, after
+    Watson 1994, estimates them locally too). scipy's own global (minimum-curvature) estimate
+    overshoots on the long thin triangles of a path ribbon, and the overshoot cuts into distant
+    tissue; see docs/differences.md.
+    """
+    points = np.asarray(points, dtype=float)
+    xy, inverse = np.unique(points[:, :2], axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    z = np.bincount(inverse, weights=points[:, 2]) / np.bincount(inverse)
+    interp = CloughTocher2DInterpolator(xy, z)
+    tri = interp.tri.simplices
+    p = np.c_[xy, z]
+    normals = np.cross(p[tri[:, 1]] - p[tri[:, 0]], p[tri[:, 2]] - p[tri[:, 0]])
+    normals *= np.where(normals[:, 2:3] < 0, -1.0, 1.0)  # upwards (Delaunay: n_z > 0 anyway)
+    acc = np.zeros((len(xy), 3))
+    for k in range(3):
+        np.add.at(acc, tri[:, k], normals)
+    grad = -acc[:, :2] / acc[:, 2:3]
+    if getattr(interp, "grad", None) is None or np.shape(interp.grad) != (len(xy), 1, 2):
+        raise RuntimeError("scipy's CloughTocher2DInterpolator no longer exposes .grad")
+    interp.grad = np.ascontiguousarray(grad[:, None, :])
+
+    def f(x, y):
+        return interp(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+
+    return f
+
+
+def _band(points: np.ndarray, surface_points: np.ndarray, radius: float) -> np.ndarray:
+    """``fit`` + ``rangesearch``: vertices within ``radius`` of the fitted surface sampled at the
+    vertices' own (x, y)."""
+    f = fit_surface(surface_points)
+    z = f(points[:, 0], points[:, 1])
+    sample = np.c_[points[:, :2], z][np.isfinite(z)]
+    if sample.size == 0:
+        return np.zeros(len(points), dtype=bool)
+    d, _ = cKDTree(sample).query(points, distance_upper_bound=radius)
+    return d <= radius
+
+
+def cut_off(points: np.ndarray, cells: np.ndarray, band: np.ndarray) -> np.ndarray:
+    """The vertices cut off by ``band`` (``defineBridgesShortestPath.m``), bool per point.
+
+    The cells without a band vertex (``vtkThreshold`` of the band indicator, all points in range)
+    are split into parts connected through shared vertices (``vtkConnectivityFilter``). The largest
+    part (by vertex count) is the ventricle; the band and the vertices whose nearest vertex of the
+    kept cells lies in another part are cut off (``vtkArrayMapperNearestNeighbor``). MATLAB takes the
+    part holding the first cell as the ventricle when it is larger than the second part (the usual
+    case) and otherwise only the first part as the bridge; here the rule does not depend on the
+    numbering.
+    """
+    points = np.asarray(points, dtype=float)
+    cells = np.asarray(cells, dtype=np.int64)
+    band = np.asarray(band, dtype=bool)
+    n = len(points)
+    kept = cells[~band[cells].any(axis=1)]
+    used = np.zeros(n, dtype=bool)
+    used[kept] = True
+    k = kept.shape[1]
+    rows = np.repeat(kept[:, 0], k - 1)
+    cols = kept[:, 1:].ravel()
+    graph = coo_matrix((np.ones(rows.size), (rows, cols)), shape=(n, n))
+    _, comp = connected_components(graph, directed=False)
+    counts = np.bincount(comp[used], minlength=comp.max() + 1)
+    if np.count_nonzero(counts) < 2:
+        raise ValueError("the band does not cut the mesh into two or more parts")
+    vent = int(np.argmax(counts))
+    out = band.copy()
+    out[used] |= comp[used] != vent
+    rest = np.flatnonzero(~used)
+    if rest.size:
+        ui = np.flatnonzero(used)
+        _, j = cKDTree(points[ui]).query(points[rest])
+        out[rest] |= comp[ui[j]] != vent
+    return out
+
+
+# --- driver ------------------------------------------------------------------------------------
+
+
+def _canonical_surface(surf, canon: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """A gathered surface with points in canonical order and sorted triangles (so sums run in the
+    same order on every partition)."""
+    c = canon[surf.dofs_global]
+    order = np.argsort(c)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(order.size)
+    tri = np.sort(rank[surf.triangles], axis=1)
+    tri = tri[np.lexsort(tri.T[::-1])]
+    return x[c[order]], tri
+
+
+def split_bridges(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    septum: Septum,
+    axes: HeartAxes,
+    ridge_laplace: dolfinx.fem.Function | None = None,
+    petsc_options: dict | None = None,
+) -> Bridges:
+    """Split the intervalvular bridges off the ventricles on the P1 space ``V`` (collective).
+
+    ``ridge_laplace`` is `Transmural.ridge_laplace` (CobivecoX); it defines the septal volume whose
+    vertices the paths avoid (MATLAB ``idsSept``: the vertices inside the 0.5 level set of
+    ``m1.ridgeLaplace``). If not given it is solved here (with ``petsc_options``).
+    """
+    missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
+    if missing:
+        raise ValueError(f"split_bridges needs all four valves; missing {missing}")
+    mesh = V.mesh
+    comm = mesh.comm
+    tdim = mesh.topology.dim
+    mm = mean_edge_length(mesh) / MM_PER_EDGE  # one code millimetre in mesh units
+
+    if ridge_laplace is None:
+        ridge_laplace = _ridge_laplace(V, ffun, b, septum, "cobivecox", petsc_options)
+    # idsSept: vertices whose cells all lie in the septal volume (class 2 after cell-to-point
+    # averaging of the remeshed classes)
+    _, in_sept, in_free = septal_volume(V, ridge_laplace)
+    sept = in_sept & ~in_free
+    outer = [b.epi] + ([b.base] if b.base is not None else [])
+    epi = np.zeros_like(sept)
+    epi[boundary_dofs(V, ffun, outer)] = True  # classes 1|2
+    tv = septum.tv.x.array
+
+    # gather the owned vertices; canonical order = sorted by coordinates
+    n = V.dofmap.index_map.size_local
+    g = global_dofs(V)
+    x_all = gather(comm, V.tabulate_dof_coordinates()[:n].reshape(-1, 3))
+    g_all = gather(comm, g[:n].astype(np.int64))
+    order = np.lexsort(x_all.T[::-1])
+    x = x_all[order]
+    canon = np.empty(V.dofmap.index_map.size_global, dtype=np.int64)
+    canon[g_all[order]] = np.arange(order.size)
+    tv_c = np.empty(order.size)
+    tv_c[canon[g_all]] = gather(comm, tv[:n])
+    sept_c = np.zeros(order.size, dtype=bool)
+    sept_c[canon[g_all]] = gather(comm, sept[:n])
+    epi_c = np.zeros(order.size, dtype=bool)
+    epi_c[canon[g_all]] = gather(comm, epi[:n])
+
+    n_cells = mesh.topology.index_map(tdim).size_local
+    cells = gather(comm, canon[g[V.dofmap.list[:n_cells]]].reshape(-1, V.dofmap.list.shape[1]))
+
+    tags = [b.lv_endo, b.rv_endo, b.epi, b.base, b.mv, b.av, b.tv, b.pv]
+    surface = boundary_surface(V, ffun, [t for t in tags if t is not None])
+    surf_tri = canon[surface.dofs_global][surface.triangles]
+    on_surface = np.zeros(order.size, dtype=bool)
+    on_surface[canon[surface.dofs_global]] = True
+
+    valves = {
+        k: _canonical_surface(boundary_surface(V, ffun, [getattr(b, k)]), canon, x)
+        for k in ("mv", "av", "tv", "pv")
+    }
+    centres, normals, starts = valve_geometry(valves, axes.long_axis)
+
+    # filterGlobalIndicesEndo.m: one ventricle, without the septal volume and the epicardium
+    nodes = {
+        "lv": on_surface & (tv_c == 0) & ~sept_c & ~epi_c,
+        "rv": on_surface & (tv_c == 1) & ~sept_c & ~epi_c,
+    }
+    epi_idx = np.flatnonzero(epi_c)
+    epi_tree = cKDTree(x[epi_idx])
+
+    def start(k: str, side: str) -> tuple[int, int]:
+        return find_points_in_graph(
+            x, *starts[k], ~nodes[side], FIND_TOL_MM * mm, FIND_STEP_MM * mm
+        )
+
+    mv_p, mv_m = start("mv", "lv")
+    av_p, av_m = start("av", "lv")
+    tv_p, tv_m = start("tv", "rv")
+    pv_p, pv_m = start("pv", "rv")
+    paths = {
+        "lv_1": shortest_path(x, surf_tri, nodes["lv"], mv_m, av_p),
+        "lv_2": shortest_path(x, surf_tri, nodes["lv"], mv_p, av_m),
+        "rv_1": shortest_path(x, surf_tri, nodes["rv"], tv_p, pv_m),
+        "rv_2": shortest_path(x, surf_tri, nodes["rv"], tv_m, pv_p),
+    }
+
+    planes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    cut: dict[str, np.ndarray] = {}
+    for side, side_tv in (("rv", 1.0), ("lv", 0.0)):
+        band = np.zeros(order.size, dtype=bool)
+        for key in (f"{side}_1", f"{side}_2"):
+            path = paths[key]
+            # findMatchingPointinEpi.m: the nearest epicardial vertex of each path vertex
+            ids = np.concatenate([path, epi_idx[epi_tree.query(x[path])[1]]])
+            pts = x[ids]
+            band |= _band(x, pts, BAND_RADIUS_MM * mm)
+            normal = _last_principal_component(pts, np.ones(len(pts)))
+            planes[key] = (pts.mean(axis=0), normal)
+        band &= tv_c == side_tv
+        cut[side] = cut_off(x, cells, band)
+
+    # SplitMesh.m: cells with a cut-off vertex; the LV cut (second in MATLAB) overwrites
+    def labels(cell_canon: np.ndarray) -> np.ndarray:
+        lab = np.zeros(len(cell_canon), dtype=np.int8)
+        lab[cut["rv"][cell_canon].any(axis=1)] = RV_BRIDGE
+        lab[cut["lv"][cell_canon].any(axis=1)] = LV_BRIDGE
+        return lab
+
+    cell_label = labels(canon[g[V.dofmap.list]])
+
+    # point labels (MATLAB pointData.RegionIdVentricle, LV overwrites): where CobivecoX takes the
+    # bridge values; the other vertices of bridge cells are interface vertices of the ventricles
+    point_lv = cut["lv"]
+    point_rv = cut["rv"] & ~cut["lv"]
+    all_labels = labels(cells)
+    vertex_of = {}
+    for name, value in (("lv", LV_BRIDGE), ("rv", RV_BRIDGE), ("vent", 0)):
+        flags = np.zeros(order.size, dtype=bool)
+        flags[cells[all_labels == value]] = True
+        vertex_of[name] = flags
+    local = canon[g]
+    masks = {
+        "lv_bridge": point_lv,
+        "rv_bridge": point_rv,
+        "lv_cells": vertex_of["lv"],
+        "rv_cells": vertex_of["rv"],
+        "lv_interface": vertex_of["lv"] & vertex_of["vent"],
+        "rv_interface": vertex_of["rv"] & vertex_of["vent"],
+    }
+    bdofs = {k: np.flatnonzero(m[local]).astype(np.int32) for k, m in masks.items()}
+    return Bridges(
+        cell_label=cell_label,
+        valve_centres=centres,
+        valve_normals=normals,
+        planes=planes,
+        boundary_dofs=bdofs,
+    )

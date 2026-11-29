@@ -14,7 +14,7 @@ from .markers import Boundaries, Variant
 from .solvers import laplace, normalized_gradient, trajectory_distance
 from .transventricular import Septum, boundary_dofs
 
-__all__ = ["Transmural", "transmural"]
+__all__ = ["Transmural", "ridge_laplace", "transmural"]
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,34 @@ class Transmural:
     ridge_laplace: dolfinx.fem.Function
 
 
+def _epi_dofs(V, ffun, b: Boundaries, septum: Septum, variant: Variant) -> np.ndarray:
+    """Epicardial dofs of ``computeTransmural.m``: EPI (plus BASE for CobivecoX) minus septal."""
+    epi_tags = [b.epi]
+    if variant == "cobivecox" and b.base is not None:
+        epi_tags.append(b.base)
+    return np.setdiff1d(boundary_dofs(V, ffun, epi_tags), septum.septal_dofs).astype(np.int32)
+
+
+def ridge_laplace(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    septum: Septum,
+    variant: Variant,
+    petsc_options: dict | None = None,
+) -> dolfinx.fem.Function:
+    """The ridge Laplace solution alone (0 on the epicardial set, 1 on the septal vertices), as
+    `Transmural.ridge_laplace`."""
+    # computeTransmural.m: the CobivecoX branch comments "exclude the basal part", but
+    # idsEpiNoBase = setdiff(idsEpi, idsSept) and idsEpi already holds classes 1|2 (EPI and BASE).
+    # The code wins: the ridge zero set is the same epicardial set as for the tm Laplace.
+    epi = _epi_dofs(V, ffun, b, septum, variant)
+    return laplace(
+        V, [(epi, 0.0), (septum.septal_dofs, 1.0)], petsc_options=petsc_options,
+        name="ridge_laplace",
+    )  # fmt: skip
+
+
 def transmural(
     V: dolfinx.fem.FunctionSpace,
     ffun: dolfinx.mesh.MeshTags,
@@ -49,10 +77,7 @@ def transmural(
     endocardial sets, and the ridge Laplace uses the same epicardial set (see the comment below).
     """
     sept = septum.septal_dofs
-    epi_tags = [b.epi]
-    if variant == "cobivecox" and b.base is not None:
-        epi_tags.append(b.base)
-    epi = np.setdiff1d(boundary_dofs(V, ffun, epi_tags), sept).astype(np.int32)
+    epi = _epi_dofs(V, ffun, b, septum, variant)
     endo = np.setdiff1d(boundary_dofs(V, ffun, [b.lv_endo, b.rv_endo]), sept)
     # Cobiveco labels every surface vertex with one class and the epicardial classes (1 base,
     # 2 epi) come before the endocardial ones (3, 4), so a vertex on the rim between the base or
@@ -80,8 +105,5 @@ def transmural(
     tm.x.array[endo] = 1.0
     tm.x.scatter_forward()
 
-    # computeTransmural.m: the CobivecoX branch comments "exclude the basal part", but
-    # idsEpiNoBase = setdiff(idsEpi, idsSept) and idsEpi already holds classes 1|2 (EPI and BASE).
-    # The code wins: the ridge zero set is the same epicardial set as for the tm Laplace.
-    ridge = laplace(V, [(epi, 0.0), (sept, 1.0)], petsc_options=petsc_options, name="ridge_laplace")
+    ridge = ridge_laplace(V, ffun, b, septum, variant, petsc_options)
     return Transmural(laplace=u, d_epi=d_epi, d_endo=d_endo, tm=tm, ridge_laplace=ridge)

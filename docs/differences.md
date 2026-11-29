@@ -157,3 +157,38 @@ deliberate deviation of this port, is recorded here.
   threshold exceeds 1 and the filter keeps every run that reaches 0.99. The misfit floor is then 7 to 18 %
   and lambda falls back to its initial value. The port keeps the MATLAB rule. The reference `ab` of these
   cases is CobivecoX (measured to the valves and bridges), so it is compared in the CobivecoX step only.
+
+## CobivecoX bridges (`createGraphandSplitMesh.m`, `defineBridgesShortestPath.m`, `SplitMesh.m`)
+
+- v1.1.1 vs master: the cut is a fixed `rangesearch` radius of 1.0 (mm) around the fitted surfaces.
+  `bridgeCutDistancePercentile` (75) exists only on master (after the reference data was made) and is
+  not used here. The plan's mention of it is superseded by the v1.1.1 code.
+- No remeshing is needed: at v1.1.1, `SplitMesh.m` thresholds the original cells (`RegionIdVentricle`),
+  so the staircase cut is the code's own. The only mmg call (`m1remesh`, the 0.5 level set of
+  `ridgeLaplace`) defines `idsSept`, the vertices whose cells all lie in the septal volume. Here these
+  are the vertices whose cells all have a cell mean of `ridge_laplace` of at least 0.5 (the rotational
+  coordinate's septal-volume rule).
+- Labels: MATLAB `RegionIdVentricle` is 1 for the RV bridge and 2 for the LV bridge. `Bridges.cell_label`
+  uses 1 for the LV and 2 for the RV (as the `bridge` output field). As in MATLAB, the LV cut overwrites.
+  MATLAB's point labels (where CobivecoX takes the bridge values, `ab > 1`) are
+  `boundary_dofs["lv_bridge"/"rv_bridge"]`. The other vertices of bridge cells are interface vertices.
+- Absolute lengths (scale-free): the code's millimetre constants (cut radius 1.0, `findPointInGraph`
+  box 0.1 + 0.2 per try) are multiplied by h / 1.275. h is the mean edge length, and 1.275 mm is the h of
+  the reference meshes (1.27 to 1.29 on all ten).
+- `findPointInGraph`: MATLAB takes the first matching vertex in its surface order. Here the port takes
+  the nearest match in the box. The growing tolerance is shared between the two points, as in MATLAB.
+- `fit(..., 'cubicinterp')` (Curve Fitting Toolbox, a triangle-based cubic on scattered data) is
+  replaced by a Clough-Tocher interpolant whose vertex gradients are the area-weighted mean triangle
+  normals (local, after Watson 1994, as MATLAB's triangle-based cubic). scipy's default global gradient
+  estimate (minimum curvature) overshoots on the thin triangles of a path ribbon. On CHD0017001 the
+  surface then cuts RV tissue up to 12 mm from the path points: point Jaccard with the reference was
+  0.88 on CHD0017001 and CHD9100701, against 0.94 to 0.99 with local gradients over all ten cases. The
+  exact MATLAB gradient estimate is not documented. Duplicated (x, y) are averaged, as `fit` does.
+- Connected parts: MATLAB takes `vtkConnectivityFilter` region 0 (the part holding the first cell) as
+  the ventricle when it is larger than region 1, and otherwise only region 0 as the bridge. Here the
+  largest part is the ventricle and all others are cut off. The two rules agree when the first cell is
+  in the largest part. If the band cuts nothing, MATLAB fails on `GC(2)`; here a `ValueError` is raised.
+- Like the code, the cut surface `z = f(x, y)` depends on the orientation of the mesh coordinates (not
+  rotation invariant).
+- `planes` (mean point and least principal direction of each set of fitted points) is information only.
+  MATLAB computes plane normals (`pc1(1,:)`, a row of the coefficient matrix) but does not use them.

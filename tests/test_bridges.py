@@ -1,0 +1,309 @@
+import os
+
+from mpi4py import MPI
+
+import dolfinx
+import numpy as np
+import pytest
+
+from cardiac_coordinates.bridges import (
+    ROTATIONS,
+    axel_rot,
+    cut_off,
+    find_points_in_graph,
+    fit_surface,
+    shortest_path,
+    valve_geometry,
+)
+from cardiac_coordinates.datasets import COBIVECOX_CASES
+
+
+def _annulus(centre, normal, radius, n=360, offset_deg=0.0):
+    """Flat annulus (outer radius ``radius``, inner ``radius / 2``) around ``centre`` with normal
+    ``normal``; outer points at integer degrees from ``e1``, inner ones shifted by half a degree.
+    Returns (points, triangles, e1, e2)."""
+    normal = np.asarray(normal, float) / np.linalg.norm(normal)
+    e1 = np.cross(normal, [0.0, 0.0, 1.0])
+    if np.linalg.norm(e1) < 1e-8:
+        e1 = np.cross(normal, [1.0, 0.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(normal, e1)
+    a = np.deg2rad(np.arange(n) * 360.0 / n + offset_deg)
+    b = a + np.deg2rad(180.0 / n)
+    outer = centre + radius * (np.cos(a)[:, None] * e1 + np.sin(a)[:, None] * e2)
+    inner = centre + 0.5 * radius * (np.cos(b)[:, None] * e1 + np.sin(b)[:, None] * e2)
+    pts = np.vstack([outer, inner])
+    i = np.arange(n)
+    j = (i + 1) % n
+    tri = np.vstack([np.c_[i, j, n + i], np.c_[j, n + j, n + i]])
+    return pts, tri, e1, e2
+
+
+def test_axel_rot_right_handed():
+    # AxelRot.m: R(:, k) = v cos + cross(u, v) sin + (u.v)(1 - cos) u
+    v = axel_rot(np.array([1.0, 0.0, 0.0]), 90.0, np.array([0.0, 0.0, 2.0]))
+    assert np.allclose(v, [0.0, 1.0, 0.0], atol=1e-14)
+    v = axel_rot(np.array([1.0, 0.0, 0.0]), 90.0, np.array([0.0, 0.0, -1.0]))
+    assert np.allclose(v, [0.0, -1.0, 0.0], atol=1e-14)
+
+
+def test_valve_reference_vectors():
+    """Known annuli: centres and normals exact; start points at the rotated angles."""
+    long_axis = np.array([0.0, 0.0, -1.0])  # base to apex
+    up = np.array([0.0, 0.0, 1.0])  # valve normals as given (any sign)
+    centres = {
+        "mv": np.array([0.0, 0.0, 0.0]),
+        "av": np.array([30.0, 0.0, 0.0]),
+        "tv": np.array([0.0, 40.0, 0.0]),
+        "pv": np.array([0.0, 80.0, 0.0]),
+    }
+    valves, frames = {}, {}
+    for k, c in centres.items():
+        pts, tri, e1, e2 = _annulus(c, up, 10.0)
+        valves[k] = (pts, tri)
+        frames[k] = (e1, e2)
+
+    out_c, out_n, starts = valve_geometry(valves, long_axis)
+
+    for k in centres:
+        assert np.allclose(out_c[k], centres[k], atol=1e-10)
+        assert np.allclose(out_n[k], long_axis, atol=1e-10)  # oriented along the long axis
+
+    partner = {"mv": "av", "av": "mv", "tv": "pv", "pv": "tv"}
+    assert ROTATIONS == {"mv": (70.0, -70.0), "av": (70.0, -70.0), "tv": (75.0, -20.0),
+                         "pv": (70.0, -70.0)}  # fmt: skip
+    for k, (plus, minus) in starts.items():
+        # the reference point is the rim point towards the partner valve's centre
+        ref = centres[partner[k]] - centres[k]
+        ref /= np.linalg.norm(ref)
+        for deg, got in zip(ROTATIONS[k], (plus, minus)):
+            # rotation about the normal (= long axis, -z): +deg turns clockwise seen from +z
+            want = centres[k] + 10.0 * axel_rot(ref, deg, long_axis)
+            assert np.allclose(got, want, atol=1e-10), (k, deg, got, want)
+
+
+def test_valve_reference_vectors_tilted():
+    """Same answer for a rigidly rotated and translated configuration."""
+    rng = np.random.default_rng(1)
+    q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    if np.linalg.det(q) < 0:
+        q[:, 0] *= -1
+    shift = np.array([5.0, -3.0, 7.0])
+    long_axis = q @ np.array([0.0, 0.0, -1.0])
+    centres = {"mv": [0, 0, 0], "av": [30, 0, 0], "tv": [0, 40, 0], "pv": [0, 80, 0]}
+    valves0 = {k: _annulus(np.array(c, float), [0, 0, 1], 10.0)[:2] for k, c in centres.items()}
+    valves = {k: (p @ q.T + shift, t) for k, (p, t) in valves0.items()}
+    out_c, out_n, starts = valve_geometry(valves, long_axis)
+    _, _, starts0 = valve_geometry(valves0, np.array([0.0, 0.0, -1.0]))
+    for k in centres:
+        assert np.allclose(out_c[k], q @ np.array(centres[k], float) + shift, atol=1e-10)
+        assert np.allclose(out_n[k], long_axis, atol=1e-10)
+        for got, ref in zip(starts[k], starts0[k]):
+            assert np.allclose(got, q @ ref + shift, atol=1e-9)
+
+
+def test_find_points_in_graph_tolerance_grows():
+    pts = np.array([[0.0, 0, 0], [1.0, 0, 0], [0.25, 0, 0], [2.0, 0, 0]])
+    excluded = np.array([True, False, False, False])
+    # point 1 sits on an excluded vertex: the box grows 0.1 -> 0.3 and finds vertex 2 (0.25 away)
+    i1, i2 = find_points_in_graph(pts, pts[0], pts[3], excluded, tol=0.1, step=0.2)
+    assert (i1, i2) == (2, 3)
+    # nothing within 0.1 + 6 * 0.2 = 1.3: error
+    with pytest.raises(ValueError, match="no graph vertex"):
+        find_points_in_graph(pts, np.array([10.0, 0, 0]), pts[3], excluded, tol=0.1, step=0.2)
+
+
+def test_find_points_in_graph_nearest_in_box():
+    pts = np.array([[0.0, 0, 0], [0.2, 0, 0], [-0.15, 0, 0], [5.0, 0, 0]])
+    excluded = np.array([True, False, False, False])
+    i1, _ = find_points_in_graph(pts, pts[0], pts[3], excluded, tol=0.1, step=0.2)
+    assert i1 == 2  # both 1 and 2 lie in the 0.3 box; the nearer one
+
+
+def test_shortest_path():
+    # a square with a diagonal: 0-1-2 along the edges is longer than 0-2 directly
+    pts = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 1, 0], [0.0, 1, 0]])
+    tri = np.array([[0, 1, 2], [0, 2, 3]])
+    nodes = np.ones(4, dtype=bool)
+    assert list(shortest_path(pts, tri, nodes, 0, 2)) == [0, 2]
+    nodes[2] = False  # removing a vertex removes its edges
+    assert list(shortest_path(pts, tri, nodes, 1, 3)) == [1, 0, 3]
+    with pytest.raises(ValueError, match="no path"):
+        shortest_path(pts, np.array([[0, 1, 3]]), np.ones(4, bool), 0, 2)
+
+
+def test_fit_surface_interpolates_and_averages_duplicates():
+    rng = np.random.default_rng(0)
+    xy = rng.uniform(-1, 1, size=(60, 2))
+    z = 0.5 * xy[:, 0] - 0.25 * xy[:, 1] + 2.0
+    pts = np.c_[xy, z]
+    dup = pts[:1].copy()
+    dup[0, 2] += 1.0  # same (x, y), z differs by 1: averaged
+    f = fit_surface(np.vstack([pts, dup]))
+    assert np.isclose(f(pts[0, 0], pts[0, 1]), pts[0, 2] + 0.5)
+    assert np.allclose(f(pts[1:, 0], pts[1:, 1]), pts[1:, 2], atol=1e-12)
+    assert np.isnan(f(5.0, 5.0))  # outside the convex hull
+
+
+def test_fit_surface_local_gradients():
+    """Vertex gradients are the area-weighted mean triangle normals (local, as MATLAB's
+    triangle-based cubic), not scipy's global minimum-curvature estimate."""
+    from scipy.spatial import Delaunay
+
+    rng = np.random.default_rng(3)
+    xy = rng.uniform(-1, 1, size=(40, 2))
+    z = np.exp(xy[:, 0]) + xy[:, 1] ** 3
+    f = fit_surface(np.c_[xy, z])
+    tri = Delaunay(xy).simplices
+    p = np.c_[xy, z]
+    nrm = np.cross(p[tri[:, 1]] - p[tri[:, 0]], p[tri[:, 2]] - p[tri[:, 0]])
+    nrm *= np.sign(nrm[:, 2:3])
+    i = int(np.argmin(np.linalg.norm(xy, axis=1)))  # an interior vertex
+    acc = nrm[np.any(tri == i, axis=1)].sum(axis=0)
+    want = -acc[:2] / acc[2]
+    eps = 1e-6
+    got = [
+        (f(xy[i, 0] + eps, xy[i, 1]) - f(xy[i, 0] - eps, xy[i, 1])) / (2 * eps),
+        (f(xy[i, 0], xy[i, 1] + eps) - f(xy[i, 0], xy[i, 1] - eps)) / (2 * eps),
+    ]
+    assert np.allclose(got, want, atol=1e-5)
+
+
+def _box(n=6):
+    mesh = dolfinx.mesh.create_unit_cube(MPI.COMM_SELF, n, n, n)
+    x = mesh.geometry.x
+    cells = mesh.geometry.dofmaps[0]
+    return x, cells
+
+
+def test_cut_off_smaller_piece_is_bridge():
+    x, cells = _box()
+    band = np.abs(x[:, 0] - 2 / 6) < 0.1  # a slab of vertices cuts the cube into two parts
+    out = cut_off(x, cells, band)
+    assert np.all(out[band])  # the band itself belongs to the bridge
+    assert np.all(out[x[:, 0] < 0.3])  # the smaller side
+    assert not np.any(out[x[:, 0] > 0.4])  # the larger side is the ventricle
+
+
+def test_cut_off_requires_a_split():
+    x, cells = _box()
+    band = (x[:, 0] < 0.01) & (x[:, 1] < 0.01)  # one edge: nothing is cut off
+    with pytest.raises(ValueError, match="does not cut"):
+        cut_off(x, cells, band)
+
+
+# --- reference cases ---------------------------------------------------------------------------
+
+
+def _pipeline(mesh, ffun, markers):
+    from cardiac_coordinates.axes import heart_axes
+    from cardiac_coordinates.bridges import split_bridges
+    from cardiac_coordinates.markers import boundaries_from_markers
+    from cardiac_coordinates.transventricular import transventricular
+
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    b = boundaries_from_markers(markers)
+    s = transventricular(V, ffun, b)
+    ax = heart_axes(V, ffun, b, s, "cobivecox")
+    return V, b, s, ax, split_bridges(V, ffun, b, s, ax)
+
+
+@pytest.fixture(scope="module")
+def _reference_root(reference_zip, tmp_path_factory):
+    comm = MPI.COMM_WORLD
+    root = comm.bcast(str(tmp_path_factory.mktemp("br")) if comm.rank == 0 else None, root=0)
+    return reference_zip, root
+
+
+def _case(_reference_root, case, comm):
+    from cardiac_coordinates import datasets, inputs
+
+    zip_path, root = _reference_root
+    if comm.rank == 0 and not os.path.isdir(os.path.join(root, case)):
+        datasets.extract_case(zip_path, case, root)
+    comm.barrier()
+    case_dir = os.path.join(root, case)
+    return case_dir, inputs.from_cobiveco_folder(case_dir, comm, case=case)
+
+
+def _owned_mask(V, dofs):
+    n = V.dofmap.index_map.size_local
+    m = np.zeros(n, dtype=bool)
+    m[dofs[dofs < n]] = True
+    return m
+
+
+def _jaccard(a, b):
+    union = np.sum(a | b)
+    return float(np.sum(a & b) / union) if union else 1.0
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", COBIVECOX_CASES)
+def test_bridge_cells_match_reference(_reference_root, case):
+    """Our bridge vertices against the reference's (``ab > 1``), Jaccard >= 0.9.
+
+    The reference takes the bridge values on MATLAB's point labels (``pointData.RegionIdVentricle``,
+    `Bridges.boundary_dofs` ``lv_bridge``/``rv_bridge``) and the ventricle values elsewhere, so the
+    other vertices of bridge cells (``*_interface``) carry ``ab <= 1``. The assertion is on the
+    point labels; the Jaccard of all vertices of bridge cells (``*_cells``) is printed too.
+    """
+    from cardiac_coordinates.compare import reference_values
+    from cardiac_coordinates.parallel import gather
+
+    comm = MPI.COMM_WORLD
+    case_dir, (mesh, ffun, markers) = _case(_reference_root, case, comm)
+    V, b, s, ax, br = _pipeline(mesh, ffun, markers)
+    n = V.dofmap.index_map.size_local
+    ncells = mesh.topology.index_map(3).size_local + mesh.topology.index_map(3).num_ghosts
+    assert br.cell_label.shape == (ncells,) and br.cell_label.dtype == np.int8
+    assert set(np.unique(br.cell_label)) <= {0, 1, 2}
+
+    x = gather(comm, V.tabulate_dof_coordinates()[:n])
+    m = {k: gather(comm, _owned_mask(V, v)) for k, v in br.boundary_dofs.items()}
+    if comm.rank != 0:
+        return
+    ref = reference_values(x, os.path.join(case_dir, "result.vtu"), ["ab", "tv"])
+    theirs = ref["ab"] > 1.0
+    lv_ref, rv_ref = theirs & (ref["tv"] == 0), theirs & (ref["tv"] == 1)
+    ours = m["lv_bridge"] | m["rv_bridge"]
+    jac = _jaccard(ours, theirs)
+    jac_lv = _jaccard(m["lv_bridge"], lv_ref)
+    jac_rv = _jaccard(m["rv_bridge"], rv_ref)
+    cells_lv, cells_rv = m["lv_cells"], m["rv_cells"] & ~m["lv_cells"]
+    print(
+        f"\nBRIDGES {case} points: ours={ours.sum()} theirs={theirs.sum()} J={jac:.3f} "
+        f"J_LV={jac_lv:.3f} ({m['lv_bridge'].sum()}/{lv_ref.sum()}) "
+        f"J_RV={jac_rv:.3f} ({m['rv_bridge'].sum()}/{rv_ref.sum()}) | cell vertices: "
+        f"J={_jaccard(cells_lv | cells_rv, theirs):.3f} J_LV={_jaccard(cells_lv, lv_ref):.3f} "
+        f"J_RV={_jaccard(cells_rv, rv_ref):.3f}"
+    )
+    assert jac >= 0.9
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_bridges_mpi(_reference_root):
+    """Cell labels on any number of ranks equal the serial ones (matched by cell midpoint).
+    Only the reference meshes have valves, so this is a slow test too."""
+    from scipy.spatial import cKDTree
+
+    from cardiac_coordinates import inputs
+
+    comm = MPI.COMM_WORLD
+    case = COBIVECOX_CASES[0]
+    case_dir, (mesh, ffun, markers) = _case(_reference_root, case, comm)
+    V, *_, br = _pipeline(mesh, ffun, markers)
+    nc = mesh.topology.index_map(3).size_local
+    mid = mesh.geometry.x[mesh.geometry.dofmaps[0][:nc]].mean(axis=1)
+    mids = comm.gather(mid, root=0)
+    labs = comm.gather(br.cell_label[:nc], root=0)
+
+    mesh1, ffun1, markers1 = inputs.from_cobiveco_folder(case_dir, MPI.COMM_SELF, case=case)
+    *_, br1 = _pipeline(mesh1, ffun1, markers1)
+    if comm.rank != 0:
+        return
+    mid1 = mesh1.geometry.x[mesh1.geometry.dofmaps[0]].mean(axis=1)
+    dist, idx = cKDTree(mid1).query(np.vstack(mids))
+    assert dist.max() < 1e-8
+    assert np.array_equal(np.concatenate(labs), br1.cell_label[idx])
