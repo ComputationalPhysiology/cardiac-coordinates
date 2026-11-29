@@ -190,3 +190,22 @@ def test_trajectory_weight_is_unweighted_least_squares():
     assert max(vols) / min(vols) > 1.2
     assert np.abs(A - S.T @ S).max() < 1e-10 * np.abs(A).max()
     assert np.abs(b - S.T @ np.ones(ncell)).max() < 1e-10 * np.abs(b).max()
+
+
+def test_trajectory_regularization():
+    _, V, x = _box(2.0)
+    n = V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts
+    T = _const_field(V, [1.0, 0, 0])
+    # well posed: O(eps) change
+    z = _dofs(V, x, 0, 0.0)
+    d = trajectory_distance(V, T, z, regularization=1e-8)
+    assert np.abs(d.x.array[:n] - x[:n, 0]).max() < 1e-6
+    # singular: half of the inflow face has no value, so d = x + f(y, z) there for any f;
+    # the regularised solution is the smoothest one, d = x (the components that only eps
+    # determines converge to the solver tolerance divided by about eps: ~2e-3 here)
+    half = z[x[z, 1] <= 0.5]
+    d = trajectory_distance(V, T, half, regularization=1e-8)
+    assert np.all(np.isfinite(d.x.array))
+    assert np.abs(d.x.array[:n] - x[:n, 0]).max() < 1e-2
+    d = trajectory_distance(V, T, half, petsc_options=DIRECT, regularization=1e-8)
+    assert np.abs(d.x.array[:n] - x[:n, 0]).max() < 1e-6

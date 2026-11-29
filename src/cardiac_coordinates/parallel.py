@@ -58,13 +58,15 @@ def global_dofs(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
 class Submesh:
     """A submesh of cells with a P1 space and the P1 dof map to its parent.
 
-    ``parent_dofs[i]`` is the parent's P1 dof of submesh dof ``i`` (owned and ghost).
+    ``parent_dofs[i]`` is the parent's P1 dof of submesh dof ``i`` (owned and ghost), and
+    ``parent_cells[c]`` the parent's local cell of submesh cell ``c`` (owned and ghost).
     """
 
     mesh: dolfinx.mesh.Mesh
     V: dolfinx.fem.FunctionSpace
     cells: np.ndarray
     parent_dofs: np.ndarray
+    parent_cells: np.ndarray
 
     def from_parent(self, values_parent: np.ndarray) -> np.ndarray:
         """Values of a parent P1 field (local array) at the submesh dofs."""
@@ -93,7 +95,13 @@ def submesh(mesh: dolfinx.mesh.Mesh, cells: np.ndarray) -> Submesh:
     parent_dofs[Vs.dofmap.list[sub_cells]] = V.dofmap.list[parent_cells]
     if np.any(parent_dofs < 0):
         raise RuntimeError("submesh dof without a parent dof")
-    return Submesh(mesh=sub, V=Vs, cells=cells, parent_dofs=parent_dofs)
+    return Submesh(
+        mesh=sub,
+        V=Vs,
+        cells=cells,
+        parent_dofs=parent_dofs,
+        parent_cells=np.asarray(parent_cells, dtype=np.int32),
+    )
 
 
 def mean_edge_length(mesh: dolfinx.mesh.Mesh) -> float:

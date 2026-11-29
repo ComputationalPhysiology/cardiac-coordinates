@@ -121,8 +121,11 @@ def normalized_gradient(u: dolfinx.fem.Function, tol: float = 1e-8) -> dolfinx.f
     return out
 
 
-def _trajectory_forms(V: dolfinx.fem.FunctionSpace, T: dolfinx.fem.Function):
-    """Bilinear and linear forms of the trajectory least squares (weight 1/cell volume)."""
+def _trajectory_forms(
+    V: dolfinx.fem.FunctionSpace, T: dolfinx.fem.Function, regularization: float = 0.0
+):
+    """Bilinear and linear forms of the trajectory least squares (weight 1/cell volume), plus
+    ``regularization`` times the same-weighted Laplacian."""
     mesh = V.mesh
     W = dolfinx.fem.functionspace(mesh, ("DG", 0))
     w = dolfinx.fem.Function(W)
@@ -131,6 +134,8 @@ def _trajectory_forms(V: dolfinx.fem.FunctionSpace, T: dolfinx.fem.Function):
     w.x.scatter_forward()
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     a = w * ufl.dot(T, ufl.grad(u)) * ufl.dot(T, ufl.grad(v)) * ufl.dx
+    if regularization:
+        a += float(regularization) * w * ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
     L = w * ufl.dot(T, ufl.grad(v)) * ufl.dx
     return a, L
 
@@ -141,6 +146,7 @@ def trajectory_distance(
     zero_dofs: np.ndarray,
     petsc_options: dict | None = None,
     name: str = "trajectory",
+    regularization: float = 0.0,
 ) -> dolfinx.fem.Function:
     """Distance ``d`` along ``T``: minimise ``sum_cells (T . grad d - 1)^2``.
 
@@ -148,7 +154,13 @@ def trajectory_distance(
 
     The finite-element form weights each cell by 1/volume, which equals the MATLAB
     per-cell least-squares rows (``solveTrajectDist.m``).
+
+    ``regularization`` (eps, default 0) adds ``eps * sum_cells |grad d|^2`` (same weights, so
+    scale-free). The least-squares system is singular when a group of vertices where trajectories
+    leave the domain is touched by fewer cells than it has vertices (MATLAB's minres tolerates
+    this; CG with GAMG stops with an indefinite-matrix error). A small eps gives such vertices
+    the smooth continuation of their neighbours and changes the determined values by O(eps).
     """
-    a, L = _trajectory_forms(V, T)
+    a, L = _trajectory_forms(V, T, regularization)
     bc = dolfinx.fem.dirichletbc(0.0, np.asarray(zero_dofs, dtype=np.int32), V)
     return _solve(a, L, V, [bc], petsc_options, name)
