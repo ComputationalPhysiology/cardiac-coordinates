@@ -1,0 +1,139 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cardiac-coordinates"
+version = "0.1.0.dev0"
+description = "Biventricular cardiac coordinates (a dolfinx port of Cobiveco and CobivecoX)"
+authors = [{name = "Henrik Finsberg", email = "henriknf@simula.no"}]
+license = {text = "Apache-2.0"}
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+keywords = ["cardiac", "coordinates", "biventricular", "cobiveco"]
+urls = {Homepage = "https://github.com/finsberg/cardiac-coordinates" }
+requires-python = ">=3.12"
+dependencies = [
+    "fenics-dolfinx>=0.10.0",
+    "io4dolfinx>=2.2.0",
+    "numpy",
+    "scipy",
+]
+
+[project.readme]
+file = "README.md"
+content-type = "text/markdown"
+
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "pytest-cov",
+    "cardiac-geometriesx>=0.23.1",
+    "fenicsx-ldrb>=0.5.0",
+    "pyvista",
+    "meshio",
+    "ukb-atlas>=2.2.1",
+    "pre-commit",
+]
+docs = [
+    "jupyter-book<2.0",
+    "jupytext",
+    "jupyter",
+    "pyvista[all]>=0.49.0",
+    "cardiac-geometriesx>=0.23.1",
+    "fenicsx-ldrb>=0.5.0",
+    "ukb-atlas>=2.2.1",
+]
+dev = [
+    "bump-my-version",
+    "ipython",
+    "pre-commit",
+    "twine",
+    "wheel",
+    "mypy",
+]
+all = [
+    "cardiac-coordinates[docs]",
+    "cardiac-coordinates[test]",
+    "cardiac-coordinates[dev]",
+]
+
+[project.scripts]
+cardiac-coordinates = "cardiac_coordinates.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+package-dir = {"" = "src"}
+zip-safe = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+cardiac_coordinates = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: reference comparison against the CobivecoX data (needs --runslow)",
+    "mpi: tests that must also pass under mpirun -n 2",
+]
+
+[tool.mypy]
+files = ["src/cardiac_coordinates", "tests"]
+ignore_missing_imports = true
+exclude = ["docs"]
+
+[tool.ruff]
+exclude = [
+    ".git",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "_build",
+    "build",
+    "dist",
+]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E402", "E741", "E743", "E731"]
+fixable = ["A", "B", "C", "D", "E", "F", "I"]
+unfixable = []
+dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.isort]
+known-first-party = ["cardiac_coordinates"]
+known-third-party = ["basix", "dolfinx", "ffcx", "ufl", "numpy", "pytest"]
+section-order = [
+    "future",
+    "standard-library",
+    "mpi",
+    "third-party",
+    "first-party",
+    "local-folder",
+]
+
+[tool.ruff.lint.isort.sections]
+"mpi" = ["mpi4py", "petsc4py"]
+
+[tool.bumpversion]
+allow_dirty = false
+commit = true
+message = "Bump version: {current_version} → {new_version}"
+tag = true
+sign_tags = false
+tag_name = "v{new_version}"
+tag_message = "Bump version: {current_version} → {new_version}"
+current_version = "0.1.0.dev0"
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'

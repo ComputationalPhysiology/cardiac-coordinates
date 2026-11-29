@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+coverage.json
+coverage.xml
+htmlcov/
+
+# Build
+build/
+dist/
+
+# Docs
+_build/
+docs/_build/
+.ipynb_checkpoints/
+
+# Mesh and field outputs
+*.vtkhdf
+*.h5
+*.bp
+*.bp/
+*.xdmf
+*.vtu
+
+# Data caches
+.cache/
+data/

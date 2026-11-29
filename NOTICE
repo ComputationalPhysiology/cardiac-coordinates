@@ -1,0 +1,18 @@
+cardiac-coordinates
+Copyright 2026 Henrik Finsberg
+
+This product is a Python/dolfinx port of the Cobiveco and CobivecoX methods and includes
+translated portions of the Cobiveco MATLAB code (v1.1.1), which is
+Copyright 2021 Steffen Schuler, Karlsruhe Institute of Technology, licensed under Apache-2.0
+(https://github.com/KIT-IBT/Cobiveco).
+
+Please cite:
+
+- Schuler S, Pilia N, Potyagaylo D, Loewe A. Cobiveco: Consistent biventricular coordinates for
+  precise and intuitive description of position in the heart - with MATLAB implementation.
+  Medical Image Analysis 74:102247, 2021. doi:10.1016/j.media.2021.102247
+- Pankewitz L, et al. CobivecoX: Consistent biventricular coordinates for hearts with congenital
+  heart disease. Medical Image Analysis, 2024. doi:10.1016/j.media.2024.103091
+
+Files ported from fenicsx-ldrb or cardiac-geometriesx (MIT, Computational Physiology at Simula
+Research Laboratory) say so in a header comment.
