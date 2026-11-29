@@ -92,4 +92,6 @@ def transventricular(
 
     outer = [b.epi] + ([b.base] if b.base is not None else [])
     curve_dofs = np.intersect1d(septal_dofs, boundary_dofs(V, ffun, outer)).astype(np.int32)
-    return Septum(laplace=u, tv=tv, rv_cells=rv_cells, septal_dofs=septal_dofs, curve_dofs=curve_dofs)
+    return Septum(
+        laplace=u, tv=tv, rv_cells=rv_cells, septal_dofs=septal_dofs, curve_dofs=curve_dofs
+    )

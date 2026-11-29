@@ -56,3 +56,30 @@ def biv_flat_serial(_biv_flat_geo):
     _, outdir = _biv_flat_geo
     geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
     return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def _biv_fine_geo(tmp_path_factory):
+    from cardiac_geometries.mesh import biv_ellipsoid
+
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(tmp_path_factory.mktemp("biv_fine") if comm.rank == 0 else None, root=0)
+    geo = biv_ellipsoid(outdir, char_length=0.25, comm=comm)
+    return geo, outdir
+
+
+@pytest.fixture(scope="session")
+def biv_fine(_biv_fine_geo):
+    """Finer BiV ellipsoid with free (interior) vertices around the septal staircase."""
+    geo, _ = _biv_fine_geo
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def biv_fine_serial(_biv_fine_geo):
+    """The same mesh as `biv_fine`, whole on every rank (MPI.COMM_SELF)."""
+    from cardiac_geometries.geometry import Geometry
+
+    _, outdir = _biv_fine_geo
+    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
