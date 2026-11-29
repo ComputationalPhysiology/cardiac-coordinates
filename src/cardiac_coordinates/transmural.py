@@ -1,7 +1,7 @@
 # Ported from Cobiveco v1.1.1 (https://github.com/KIT-IBT/Cobiveco), computeTransmural.m.
 # Copyright 2021 Steffen Schuler, Karlsruhe Institute of Technology. Licensed under Apache-2.0.
 # Modified: ported to Python/dolfinx without remeshing.
-"""Transmural coordinate (0 on epicardium and septal surface, 1 on endocardium) and ridge Laplace."""
+"""Transmural coordinate (0 on epicardium and septum, 1 on endocardium) and ridge Laplace."""
 
 from __future__ import annotations
 
@@ -83,7 +83,5 @@ def transmural(
     # computeTransmural.m: the CobivecoX branch comments "exclude the basal part", but
     # idsEpiNoBase = setdiff(idsEpi, idsSept) and idsEpi already holds classes 1|2 (EPI and BASE).
     # The code wins: the ridge zero set is the same epicardial set as for the tm Laplace.
-    ridge = laplace(
-        V, [(epi, 0.0), (sept, 1.0)], petsc_options=petsc_options, name="ridge_laplace"
-    )
+    ridge = laplace(V, [(epi, 0.0), (sept, 1.0)], petsc_options=petsc_options, name="ridge_laplace")
     return Transmural(laplace=u, d_epi=d_epi, d_endo=d_endo, tm=tm, ridge_laplace=ridge)

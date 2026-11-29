@@ -83,3 +83,14 @@ def biv_fine_serial(_biv_fine_geo):
     _, outdir = _biv_fine_geo
     geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
     return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def reference_zip():
+    """Path of the CobivecoX data zip; skips when it is not available (offline, no env var)."""
+    from cardiac_coordinates import datasets
+
+    try:
+        return datasets.cobivecox_zip()
+    except Exception as e:  # no env var / cache and no network
+        pytest.skip(f"CobivecoX data not available: {e}")

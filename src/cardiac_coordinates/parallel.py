@@ -9,7 +9,15 @@ from mpi4py import MPI
 import dolfinx
 import numpy as np
 
-__all__ = ["Submesh", "gather", "global_dofs", "num_dofs", "or_reduce", "submesh"]
+__all__ = [
+    "Submesh",
+    "gather",
+    "global_dofs",
+    "mean_edge_length",
+    "num_dofs",
+    "or_reduce",
+    "submesh",
+]
 
 
 def num_dofs(V: dolfinx.fem.FunctionSpace) -> int:
@@ -86,3 +94,18 @@ def submesh(mesh: dolfinx.mesh.Mesh, cells: np.ndarray) -> Submesh:
     if np.any(parent_dofs < 0):
         raise RuntimeError("submesh dof without a parent dof")
     return Submesh(mesh=sub, V=Vs, cells=cells, parent_dofs=parent_dofs)
+
+
+def mean_edge_length(mesh: dolfinx.mesh.Mesh) -> float:
+    """Mean edge length of the whole (distributed) mesh, each edge counted once."""
+    mesh.topology.create_entities(1)
+    mesh.topology.create_connectivity(1, 0)
+    mesh.topology.create_connectivity(1, mesh.topology.dim)
+    n_owned = mesh.topology.index_map(1).size_local
+    edges = np.arange(n_owned, dtype=np.int32)
+    dofs = dolfinx.mesh.entities_to_geometry(mesh, 1, edges)
+    x = mesh.geometry.x[dofs]
+    length = np.linalg.norm(x[:, 0] - x[:, 1], axis=1)
+    total = mesh.comm.allreduce(float(length.sum()))
+    count = mesh.comm.allreduce(int(n_owned))
+    return total / count
