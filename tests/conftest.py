@@ -23,13 +23,36 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
+_RENAME = {"LV": "LV_ENDO", "RV": "RV_ENDO"}
+
+
+def _facet_markers(geo):
+    return {_RENAME.get(k, k): v for k, v in geo.markers.items() if v[1] == 2}
+
+
 @pytest.fixture(scope="session")
-def biv_flat(tmp_path_factory):
-    """Coarse BiV ellipsoid: (mesh, ffun, markers) with LV_ENDO, RV_ENDO, EPI, BASE."""
+def _biv_flat_geo(tmp_path_factory):
     from cardiac_geometries.mesh import biv_ellipsoid
 
-    outdir = tmp_path_factory.mktemp("biv_flat")
-    geo = biv_ellipsoid(outdir, char_length=0.4, comm=MPI.COMM_WORLD)
-    rename = {"LV": "LV_ENDO", "RV": "RV_ENDO"}
-    markers = {rename.get(k, k): v for k, v in geo.markers.items() if v[1] == 2}
-    return geo.mesh, geo.ffun, markers
+    # every rank must write to the same folder (mktemp differs per rank under mpirun)
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(tmp_path_factory.mktemp("biv_flat") if comm.rank == 0 else None, root=0)
+    geo = biv_ellipsoid(outdir, char_length=0.4, comm=comm)
+    return geo, outdir
+
+
+@pytest.fixture(scope="session")
+def biv_flat(_biv_flat_geo):
+    """Coarse BiV ellipsoid: (mesh, ffun, markers) with LV_ENDO, RV_ENDO, EPI, BASE."""
+    geo, _ = _biv_flat_geo
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def biv_flat_serial(_biv_flat_geo):
+    """The same mesh as `biv_flat`, whole on every rank (MPI.COMM_SELF): the serial reference."""
+    from cardiac_geometries.geometry import Geometry
+
+    _, outdir = _biv_flat_geo
+    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
