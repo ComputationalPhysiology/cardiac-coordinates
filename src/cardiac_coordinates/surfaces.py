@@ -10,7 +10,7 @@ import numpy as np
 
 from .parallel import gather, global_dofs, num_dofs
 
-__all__ = ["Surface", "boundary_surface", "vertex_to_dof"]
+__all__ = ["Surface", "boundary_surface", "facets_surface", "vertex_to_dof"]
 
 
 @dataclass(frozen=True)
@@ -48,8 +48,19 @@ def boundary_surface(
     mesh.topology.create_connectivity(fdim, 0)
     n_owned = mesh.topology.index_map(fdim).size_local
     facets = np.unique(np.concatenate([ffun.find(int(t)) for t in tags] + [np.empty(0, np.int32)]))
-    facets = facets[facets < n_owned].astype(np.int32)  # each facet once over all ranks
+    return facets_surface(V, facets[facets < n_owned])  # each facet once over all ranks
 
+
+def facets_surface(V: dolfinx.fem.FunctionSpace, facets: np.ndarray) -> Surface:
+    """The given local facets as one triangle surface, the same on every rank.
+
+    Collective. Pass owned facets only (or otherwise each facet on one rank), else triangles
+    repeat.
+    """
+    mesh = V.mesh
+    fdim = mesh.topology.dim - 1
+    mesh.topology.create_connectivity(fdim, 0)
+    facets = np.asarray(facets, dtype=np.int32)
     f2v = mesh.topology.connectivity(fdim, 0)
     if facets.size:
         verts = np.vstack([f2v.links(f) for f in facets])
