@@ -47,7 +47,6 @@ from scipy.spatial import cKDTree
 from .axes import HeartAxes, _last_principal_component, center_of_area, pca_surface_normal
 from .markers import Boundaries
 from .parallel import gather, global_dofs, mean_edge_length
-from .rotational import septal_volume
 from .surfaces import boundary_surface
 from .transmural import ridge_laplace as _ridge_laplace
 from .transventricular import Septum, boundary_dofs
@@ -97,10 +96,11 @@ FIND_TRIES = 7
 class Bridges:
     """CobivecoX bridges.
 
-    - ``cell_label``: per local cell (owned and ghost), int8: 0 ventricles, 1 LV bridge (`LV_BRIDGE`),
-      2 RV bridge (`RV_BRIDGE`). MATLAB's ``RegionIdVentricle`` uses 2 for the LV and 1 for the RV.
-    - ``valve_centres``, ``valve_normals``: per valve (``mv``, ``av``, ``tv``, ``pv``), the centre of
-      area and the unit normal (oriented along the long axis).
+    - ``cell_label``: per local cell (owned and ghost), int8: 0 ventricles, 1 LV bridge
+      (`LV_BRIDGE`), 2 RV bridge (`RV_BRIDGE`). MATLAB's ``RegionIdVentricle`` uses 2 for the LV
+      and 1 for the RV.
+    - ``valve_centres``, ``valve_normals``: per valve (``mv``, ``av``, ``tv``, ``pv``), the centre
+      of area and the unit normal (oriented along the long axis).
     - ``planes``: per cut (``lv_1``, ``lv_2``, ``rv_1``, ``rv_2``), the mean point and the unit
       normal (least principal direction) of the fitted path points. Information only: the cut is the
       fitted surface ``z = f(x, y)``, not a plane (MATLAB's normals are not used either).
@@ -305,10 +305,10 @@ def cut_off(points: np.ndarray, cells: np.ndarray, band: np.ndarray) -> np.ndarr
     The cells without a band vertex (``vtkThreshold`` of the band indicator, all points in range)
     are split into parts connected through shared vertices (``vtkConnectivityFilter``). The largest
     part (by vertex count) is the ventricle; the band and the vertices whose nearest vertex of the
-    kept cells lies in another part are cut off (``vtkArrayMapperNearestNeighbor``). MATLAB takes the
-    part holding the first cell as the ventricle when it is larger than the second part (the usual
-    case) and otherwise only the first part as the bridge; here the rule does not depend on the
-    numbering.
+    kept cells lies in another part are cut off (``vtkArrayMapperNearestNeighbor``). MATLAB takes
+    the part holding the first cell as the ventricle when it is larger than the second part (the
+    usual case) and otherwise only the first part as the bridge; here the rule does not depend on
+    the numbering.
     """
     points = np.asarray(points, dtype=float)
     cells = np.asarray(cells, dtype=np.int64)
@@ -376,10 +376,10 @@ def split_bridges(
 
     if ridge_laplace is None:
         ridge_laplace = _ridge_laplace(V, ffun, b, septum, "cobivecox", petsc_options)
-    # idsSept: vertices whose cells all lie in the septal volume (class 2 after cell-to-point
-    # averaging of the remeshed classes)
-    _, in_sept, in_free = septal_volume(V, ridge_laplace)
-    sept = in_sept & ~in_free
+    # idsSept: MATLAB remeshes the 0.5 level set of ridgeLaplace, averages the classes to points
+    # and keeps class 2. Every remeshed cell around an original vertex with ridge > 0.5 lies on the
+    # > 0.5 side, so the set is the point-wise ridge > 0.5 (no reduction over ranks needed)
+    sept = ridge_laplace.x.array > 0.5
     outer = [b.epi] + ([b.base] if b.base is not None else [])
     epi = np.zeros_like(sept)
     epi[boundary_dofs(V, ffun, outer)] = True  # classes 1|2

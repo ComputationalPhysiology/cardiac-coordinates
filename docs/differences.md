@@ -165,9 +165,11 @@ deliberate deviation of this port, is recorded here.
   not used here. The plan's mention of it is superseded by the v1.1.1 code.
 - No remeshing is needed: at v1.1.1, `SplitMesh.m` thresholds the original cells (`RegionIdVentricle`),
   so the staircase cut is the code's own. The only mmg call (`m1remesh`, the 0.5 level set of
-  `ridgeLaplace`) defines `idsSept`, the vertices whose cells all lie in the septal volume. Here these
-  are the vertices whose cells all have a cell mean of `ridge_laplace` of at least 0.5 (the rotational
-  coordinate's septal-volume rule).
+  `ridgeLaplace`) defines `idsSept`: the classes of the remeshed cells are averaged to points, and the
+  points with class 2 (ridge > 0.5) are kept. In the remeshed mesh every cell around an original vertex
+  with ridge > 0.5 lies on the > 0.5 side, so the set is the point-wise `ridge_laplace > 0.5`, which this
+  port uses. An earlier cell-mean rule (all cells of the vertex with mean ridge >= 0.5) was further from
+  MATLAB: point Jaccard on CHD0017001 was 0.978 with it and 0.981 with the point-wise rule.
 - Labels: MATLAB `RegionIdVentricle` is 1 for the RV bridge and 2 for the LV bridge. `Bridges.cell_label`
   uses 1 for the LV and 2 for the RV (as the `bridge` output field). As in MATLAB, the LV cut overwrites.
   MATLAB's point labels (where CobivecoX takes the bridge values, `ab > 1`) are
