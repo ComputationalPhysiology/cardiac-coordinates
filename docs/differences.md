@@ -83,3 +83,58 @@ deliberate deviation of this port, is recorded here.
 - `rt` on the input mesh is returned directly (P1). MATLAB computes `rt` on `m2`, interpolates `rtSin` and
   `rtCos` to `m0` and recovers `rt = atan2(rtSin, rtCos) / 2 pi`; with no remeshing there is no
   interpolation step, so `rtSin = sin(2 pi rt)` and `rtCos = cos(2 pi rt)` exactly.
+
+## Apicobasal coordinate (`computeApicobasal.m`, `secant.m`, `baryInterpMat.m`)
+
+- One mesh: MATLAB contours `tm` on `m1` and interpolates `abLaplace`, `rtSin`, `rtCos` from `m2` to the
+  contour points (`Mcs`). Here all fields live on the same P1 space and are interpolated along the cut edges
+  of the isosurface like the coordinates.
+- VTK filters: the contour, connectivity and threshold filters are replaced by `contours.isosurface` (each
+  rank contours its owned cells, merged by global edge keys), `contours.connected_components` (per tm value)
+  and `contours.isolines`. Cutting the lines within `3 * meanEdgLen` of the apex point keeps the runs of
+  consecutive kept points with at least two points (`vtkThreshold` keeps a line cell only when both end
+  points pass); a closed loop wraps around.
+- Ties: `min(abLaplace)` picks the apex point of each contour surface part. abLaplace is exactly 0 on every
+  apex vertex of the Laplace problem, and these can be spread out (on CHD0017001 two of them lie at the base,
+  see the rotational section); MATLAB takes the first index. Here ties (within 1e-6) go to the point nearest
+  `HeartAxes.apex`. Sorting the line points by abLaplace (`sortInd`) orders values within 1e-6 of each other
+  (chained) by their coordinates, so that the order does not depend on the dof numbering (two distinct points
+  can carry the same abLaplace up to solver noise, and swapping them changes the chord lengths).
+- Smoothing spline: MATLAB's `spaps(d, P', tol, w)` (Curve Fitting Toolbox) is replaced by
+  `scipy.interpolate.make_smoothing_spline` (the same cubic smoothing spline, objective
+  `sum w |P - s(d)|^2 + lam int |s''|^2`) with `lam` found by root finding (Brent, in log10 lam to 1e-6) so
+  that the error equals `tol = numel(d) * splineMisfit^2`, as `spaps` does. The error is evaluated with
+  Reinsch's banded algorithm (`apicobasal.spline_error`, equal to the scipy spline's error to round-off).
+  Lengths are normalised by the line length first, so the result is scale-free. If even the straight line
+  meets the tolerance, the limit of a very large `lam` is used. Lines with fewer than five points after
+  removing duplicates (none seen) are interpolated linearly instead (`make_smoothing_spline` needs five).
+- Point evaluation `M` (`baryInterpMat`): a curve point belongs to the lowest rank with an owned cell holding
+  it (bounding-box tree candidates, then barycentric coordinates of the P1 vertices >= -1e-10). Points in no
+  cell take the cell with the nearest centroid over all ranks and its extrapolating barycentric coordinates,
+  as MATLAB.
+- Smoothness operator: `L = massMat \ cotmatrix` with gptoolbox's Voronoi mass matrix. Here the mass is the
+  row-sum lumped P1 mass (cell volume / 4 per vertex) and the stiffness is the P1 stiffness matrix (equal to
+  `-cotmatrix`); `L'L = K diag(1/m^2) K` is formed with PETSc `matMult`.
+- Initial lambda: MATLAB `1.58 * hwhm^3.57` (an empirical fit, in millimetres) times
+  `numel(abSmoothCl)/numel(ab)`. `lambda L'L` must not change under scaling of the mesh (`L'L` scales as
+  length^-4), so this port uses `1.58 * hwhm^4`. In millimetres the two agree within the factor `hwhm^0.43`
+  (about 0.9 to 1.0 for hwhm of 0.8 to 1 mm). Only the start of the secant search changes; its root is the
+  same.
+- Solver: MATLAB `pcg` with `ichol` (tol 1e-8, maxit 3000) warm-started from the previous solution; here
+  PETSc with the package defaults (CG + GAMG, rtol 1e-10) or `petsc_options`, also warm-started. A
+  non-positive lambda from the secant raises, which (as an `ichol` failure in MATLAB would) falls back to the
+  initial lambda with a warning (MATLAB `catch`).
+- When the secant cannot reach the target: if the misfit at the curve points is above
+  `ab_extrap_smooth / 100` even for small lambda (the curves disagree more than that), the secant steps to a
+  negative lambda and the initial lambda is used (MATLAB does the same through its `catch`). This happens on
+  the coarse BiV ellipsoids (misfit floor about 0.8 %, P1 cannot follow ten contour surfaces through a wall
+  two cells thick) and on the CobivecoX cases run as Cobiveco (misfit floor about 8 %: near the base, some
+  rtSin/rtCos lines on wall parts one cell thick run along the base, where rt varies quickly, and sorting
+  their points by abLaplace zigzags).
+- Reference cases (CobivecoX data run as Cobiveco): the contour lines filter (`abLaplaceMinThresh = min +
+  2 * (median - min)` over all runs) assumes that most runs start near the apex. On these meshes more than
+  half of the rtSin/rtCos isoline runs are short pieces within a few edge lengths of the base (e.g. 2909 of
+  4765 isolines on CHD0033401 lie within 3h of BASE, 1687 of them closed loops), so the median of the run
+  minima is about 0.98, the threshold exceeds 1 and the filter keeps every run that reaches 0.99. The port
+  keeps the MATLAB rule; the consequences (8 of 10 cases with median |ab - ab_ref| above 0.05) are reported
+  for a ruling.

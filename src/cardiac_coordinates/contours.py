@@ -153,7 +153,10 @@ def isolines(
 ) -> list[np.ndarray]:
     """Marching triangles on P1 ``values``; returns one ordered polyline (k, 3) per connected
     component of the level set. A closed loop repeats its first point at the end; open lines
-    (ending on a surface boundary) do not."""
+    (ending on a surface boundary) do not.
+
+    ``points`` may carry extra columns (n, 3 + m), e.g. nodal fields: they are interpolated along
+    the cut edges like the coordinates and returned as extra columns (k, 3 + m)."""
     points = np.asarray(points, dtype=float)
     triangles = np.asarray(triangles)
     values = np.asarray(values, dtype=float)

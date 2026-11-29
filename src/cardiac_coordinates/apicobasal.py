@@ -1,0 +1,636 @@
+# Ported from Cobiveco v1.1.1 (https://github.com/KIT-IBT/Cobiveco), computeApicobasal.m,
+# functions/secant.m and functions/baryInterpMat.m.
+# Copyright 2021 Steffen Schuler, Karlsruhe Institute of Technology. Licensed under Apache-2.0.
+# Modified: ported to Python/dolfinx without remeshing.
+"""Apicobasal coordinate ``ab`` (Cobiveco): the normalised distance travelled from the apex (0) to
+the base (1).
+
+As ``computeApicobasal.m``: isosurfaces of ``tm`` at 10 values; on each of their connected parts
+the apex point (minimum of the apicobasal Laplace solution) and the contour lines of ``rtSin`` and
+``rtCos`` (48 lines through the apex, cut there into 96 halves); short lines dropped; each line
+smoothed by a cubic smoothing spline from the apex and resampled at 100 points carrying the
+normalised arc length; then the Laplacian extrapolation of these values to the mesh vertices,
+
+    minimise |M ab - ab_curves|^2 + eta |E ab - 1|^2 + lambda |L ab|^2,
+
+with ``lambda`` found by the secant method so that the rms misfit at the curve points equals
+``ab_extrap_smooth / 100``.
+
+Parallel layout: each rank contours its owned cells; the pieces are gathered and merged by their
+global edge keys, so every rank holds the same surfaces in a canonical (partition-independent)
+order. The curve processing is repeated on every rank (the splines are split over the ranks and
+gathered). The extrapolation is a distributed PETSc system.
+"""
+
+from __future__ import annotations
+
+import itertools
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from mpi4py import MPI
+from petsc4py import PETSc
+
+import dolfinx
+import dolfinx.fem.petsc
+import numpy as np
+import ufl
+from scipy.interpolate import make_smoothing_spline
+from scipy.linalg import solve_banded
+from scipy.optimize import brentq
+from scipy.spatial import cKDTree
+
+from .axes import HeartAxes
+from .contours import connected_components, isolines, isosurface, merge
+from .markers import Boundaries
+from .parallel import gather, global_dofs, mean_edge_length, num_dofs
+from .rotational import Rotational
+from .solvers import default_petsc_options
+from .transmural import Transmural
+from .transventricular import boundary_dofs
+
+__all__ = [
+    "Curves",
+    "apicobasal",
+    "contour_curves",
+    "extrapolate",
+    "rt_cos_values",
+    "rt_sin_values",
+    "secant",
+    "smooth_curve",
+    "tm_values",
+]
+
+# computeApicobasal.m parameters
+NUM_TM_VAL = 10  #: number of tm isosurfaces
+NUM_RT_VAL = 48  #: number of contour lines in rotational direction
+NUM_CL_POINTS = 100  #: points per contour line after resampling
+APEX_RADIUS = 3.0  #: points closer to the apex point are cut (times the mean edge length)
+AB_LAPLACE_MAX_THRESH = 0.99  #: a line must reach this abLaplace value
+SPLINE_MISFIT = 5e-4  #: spline misfit, relative to the distance from the mean apex to the base
+SPLINE_APEX_WEIGHT = 100.0  #: spline weight of the apex point
+DUPLICATE_TOL = 1e-4  #: points closer than this (times the mean edge length) are merged
+LAMBDA_FACTOR = 1.58  #: initial lambda = 1.58 hwhm^4 (MATLAB: 1.58 hwhm^3.57, see `extrapolate`)
+SECANT_MAXIT = 300  #: secant.m default
+BARY_TOL = 1e-10  #: a point is in a cell when all its barycentric coordinates are >= -BARY_TOL
+_counter = itertools.count()
+_SAME: Any = PETSc.Mat.Structure.SAME_NONZERO_PATTERN
+_SUBSET: Any = PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN
+TIE_TOL = 1e-6  #: abLaplace values closer than this are sorted by coordinates (see `_order`)
+
+
+def tm_values() -> np.ndarray:
+    """``linspace(0.5/numTmVal, 1-0.5/numTmVal, numTmVal)``."""
+    return np.linspace(0.5 / NUM_TM_VAL, 1 - 0.5 / NUM_TM_VAL, NUM_TM_VAL)
+
+
+def rt_sin_values() -> np.ndarray:
+    """``sin(pi*linspace(-0.25, 0.25, round(numRtVal/2)+1))``: 25 values."""
+    return np.sin(np.pi * np.linspace(-0.25, 0.25, int(np.floor(NUM_RT_VAL / 2 + 0.5)) + 1))
+
+
+def rt_cos_values() -> np.ndarray:
+    """``rtSinVal(2:end-1)``: 23 values."""
+    return rt_sin_values()[1:-1]
+
+
+@dataclass(frozen=True)
+class Curves:
+    """Contour lines kept for the spline step (identical on every rank).
+
+    ``lines[i]`` is a (k, 3) array of points sorted by ``ab_laplace`` (the MATLAB order of
+    ``sortInd``), ``ab_laplace[i]`` the values there and ``apex[i]`` the apex point of the
+    contour surface the line lies on.
+    """
+
+    lines: list[np.ndarray]
+    ab_laplace: list[np.ndarray]
+    apex: list[np.ndarray]
+    apex_points: np.ndarray
+
+
+# --- global P1 values and contour surfaces --------------------------------------------------------
+
+
+def _global_values(V: dolfinx.fem.FunctionSpace, *fields: dolfinx.fem.Function) -> np.ndarray:
+    """(N, k) array of the fields at every global dof, on every rank."""
+    n = V.dofmap.index_map.size_local
+    g = gather(V.mesh.comm, global_dofs(V)[:n].astype(np.int64))
+    out = np.empty((V.dofmap.index_map.size_global, len(fields)))
+    for j, f in enumerate(fields):
+        out[g, j] = gather(V.mesh.comm, f.x.array[:n])
+    return out
+
+
+def _canonical_triangles(triangles: np.ndarray) -> np.ndarray:
+    """Triangles in a partition-independent order (each sorted, then rows sorted)."""
+    t = np.sort(triangles, axis=1)
+    return t[np.lexsort(t.T[::-1])]
+
+
+def _contour_surfaces(V, tm, values_global):
+    """For every tm value: (points, triangles, fields at the points), the same on every rank."""
+    mesh = V.mesh
+    comm = mesh.comm
+    n_cells = mesh.topology.index_map(mesh.topology.dim).size_local
+    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    tets = V.dofmap.list[:n_cells]
+    keys = global_dofs(V).astype(np.int64)
+    out = []
+    for level in tm_values():
+        piece = isosurface(x, tets, tm.x.array[: num_dofs(V)], float(level), keys=keys)
+        cs = merge(comm.allgather(piece))
+        t = cs.t[:, None]
+        fields = (1 - t) * values_global[cs.edges[:, 0]] + t * values_global[cs.edges[:, 1]]
+        out.append((cs.points, _canonical_triangles(cs.triangles), fields))
+    return out
+
+
+# --- contour lines --------------------------------------------------------------------------------
+
+
+def _runs(keep: np.ndarray, closed: bool) -> list[np.ndarray]:
+    """Index runs of consecutive kept points with at least two points (a line segment needs both
+    end points: ``vtkThreshold`` on point data with all scalars). A closed loop wraps around."""
+    n = len(keep)
+    idx = np.arange(n)
+    if closed:
+        if keep.all():
+            return [idx]
+        idx = np.roll(idx, -int(np.flatnonzero(~keep)[0]))  # start at a cut point
+    k = keep[idx]
+    runs = []
+    for part in np.split(np.arange(n), np.flatnonzero(~k)):
+        part = part[k[part]]
+        if len(part) >= 2:
+            runs.append(idx[part])
+    return runs
+
+
+def _order(values: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Indices sorting ``values`` (MATLAB ``sort``), with near-ties ordered by the coordinates.
+
+    Values closer than `TIE_TOL` (chained) form a group sorted by x, then y, then z. Two distinct
+    points of a line can carry the same abLaplace value up to solver noise; their order then
+    depends on the dof numbering (the partition) and changes the chord lengths of the spline.
+    """
+    o = np.argsort(values, kind="stable")
+    group = np.concatenate([[0], np.cumsum(np.diff(values[o]) > TIE_TOL)])
+    p = points[o]
+    return o[np.lexsort((p[:, 2], p[:, 1], p[:, 0], group))]
+
+
+def _apex_point(points: np.ndarray, ab_laplace: np.ndarray, apex: np.ndarray) -> np.ndarray:
+    """MATLAB ``min(abLaplace)`` point of a contour surface. Ties (abLaplace is exactly 0 on
+    every apex vertex of the Laplace problem, which can be spread out, see docs/differences.md)
+    go to the point nearest the heart's apex point (`HeartAxes.apex`)."""
+    tied = np.flatnonzero(ab_laplace <= ab_laplace.min() + TIE_TOL)
+    d = np.linalg.norm(points[tied] - apex, axis=1)
+    return points[tied[_order(d, points[tied])[0]]]
+
+
+def contour_curves(
+    surfaces: list[tuple[np.ndarray, np.ndarray, np.ndarray]], h: float, apex: np.ndarray
+) -> Curves:
+    """Contour lines of rtSin and rtCos on the tm isosurfaces, cut at the apex and filtered.
+
+    ``surfaces``: per tm value (points, triangles, fields) with fields (abLaplace, rtSin, rtCos);
+    ``apex``: the heart's apex point (tie-break for the apex point of each surface part).
+    """
+    apex_points: list[np.ndarray] = []
+    pieces: list[tuple[np.ndarray, np.ndarray, int]] = []  # (points, ab_laplace, region)
+    for points, tris, fields in surfaces:
+        if len(tris) == 0:
+            continue
+        comp = connected_components(tris)
+        region = np.full(len(points), -1, dtype=np.int64)
+        region[tris] = comp[:, None]
+        offset = len(apex_points)
+        ab_l = fields[:, 0]
+        for c in range(int(comp.max()) + 1):
+            ids = np.flatnonzero(region == c)
+            apex_points.append(_apex_point(points[ids], ab_l[ids], apex))
+        data = np.column_stack([points, ab_l, region + offset])
+        for col, vals in ((1, rt_sin_values()), (2, rt_cos_values())):
+            for v in vals:
+                for line in isolines(data, tris, fields[:, col], float(v)):
+                    reg = int(np.rint(line[0, 4]))
+                    closed = len(line) > 2 and np.array_equal(line[0], line[-1])
+                    if closed:
+                        line = line[:-1]
+                    # rangesearch: within the radius (inclusive) is cut
+                    dist = np.linalg.norm(line[:, :3] - apex_points[reg], axis=1)
+                    keep = dist > APEX_RADIUS * h
+                    for run in _runs(keep, closed):
+                        pieces.append((line[run, :3], line[run, 3], reg))
+    apex_arr = np.asarray(apex_points).reshape(-1, 3)
+    if not pieces:
+        raise ValueError("no apicobasal contour lines (tm isosurfaces or rtSin/rtCos lines empty)")
+    ab_min = np.array([p[1].min() for p in pieces])
+    ab_max = np.array([p[1].max() for p in pieces])
+    min_thresh = ab_min.min() + 2 * (np.median(ab_min) - ab_min.min())
+    lines: list[np.ndarray] = []
+    abl: list[np.ndarray] = []
+    line_apex: list[np.ndarray] = []
+    for (pts, ab_l, reg), lo, hi in zip(pieces, ab_min, ab_max):
+        if lo > min_thresh or hi < AB_LAPLACE_MAX_THRESH:
+            continue
+        order = _order(ab_l, pts)
+        lines.append(pts[order])
+        abl.append(ab_l[order])
+        line_apex.append(apex_arr[reg])
+    if not lines:
+        raise ValueError("no apicobasal contour line runs from the apex to the base")
+    return Curves(lines=lines, ab_laplace=abl, apex=line_apex, apex_points=apex_arr)
+
+
+# --- smoothing splines ----------------------------------------------------------------------------
+
+
+def smooth_curve(
+    apex: np.ndarray, points: np.ndarray, h: float, spline_misfit: float
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """``spaps`` smoothing of ``[apex; points]`` against its cumulative chord length, resampled.
+
+    Returns ``NUM_CL_POINTS`` points, their normalised arc length (0 at the apex end, 1 at the
+    base end) and the curve length. As MATLAB: points closer than ``DUPLICATE_TOL * h`` to the
+    next one are removed, the apex has weight 100, and the spline error
+    ``sum w |P - s(d)|^2`` equals ``numel(d) * spline_misfit^2`` (``spaps`` tolerance). The
+    smoothing parameter of `scipy.interpolate.make_smoothing_spline` is found by root finding;
+    lengths are normalised by the curve length first, so the result is scale-free.
+    """
+    P = np.vstack([np.reshape(apex, (1, 3)), points])
+    d = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    ind = d < DUPLICATE_TOL * h
+    # MATLAB P(ind,:) = []: the logical index is one shorter than P, so P(i) goes with d(i)
+    P = P[~np.append(ind, False)]
+    d = np.concatenate([[0.0], np.cumsum(d[~ind])])
+    scale = d[-1]
+    if scale <= 0:
+        raise ValueError("degenerate contour line (zero length)")
+    x = d / scale
+    y = (P - P[0]) / scale
+    s_eval = np.linspace(0.0, 1.0, NUM_CL_POINTS)
+    if len(x) < 5:  # make_smoothing_spline needs five points; interpolate linearly
+        Q = np.column_stack([np.interp(s_eval, x, y[:, k]) for k in range(3)])
+    else:
+        w = np.ones(len(x))
+        w[0] = SPLINE_APEX_WEIGHT
+        tol = len(d) * (spline_misfit / scale) ** 2
+        Q = _spaps(x, y, w, tol)(s_eval)
+    Q = P[0] + scale * Q
+    dd = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))])
+    return Q, dd / dd[-1], float(dd[-1])
+
+
+def spline_error(x: np.ndarray, y: np.ndarray, w: np.ndarray, lam: float) -> float:
+    """``sum w |y - s(x)|^2`` of the cubic smoothing spline ``s`` minimising
+    ``sum w |y - s(x)|^2 + lam * int |s''|^2`` (the objective of `make_smoothing_spline`).
+
+    Reinsch's algorithm (Green and Silverman 1994, sec. 2.3.3): with the second derivatives
+    ``gamma`` at the interior knots, ``(R + lam Q' W^-1 Q) gamma = Q' y`` (a banded system) and
+    ``y - s(x) = lam W^-1 Q gamma``. Used for the root finding on ``lam``; `make_smoothing_spline`
+    builds the final spline.
+    """
+    hh = np.diff(x)
+    a, c = 1.0 / hh[:-1], 1.0 / hh[1:]  # column j of Q: a at row j, -(a+c) at j+1, c at j+2
+    b = -(a + c)
+    wi = 1.0 / w
+    m = len(x) - 2
+    band = np.zeros((3, m))
+    band[2] = (hh[:-1] + hh[1:]) / 3.0 + lam * (a * a * wi[:-2] + b * b * wi[1:-1] + c * c * wi[2:])
+    band[1, 1:] = hh[1:-1] / 6.0 + lam * (b[:-1] * a[1:] * wi[1:-2] + c[:-1] * b[1:] * wi[2:-1])
+    band[0, 2:] = lam * c[:-2] * a[2:] * wi[2:-2]
+    rhs = a[:, None] * y[:-2] + b[:, None] * y[1:-1] + c[:, None] * y[2:]
+    # LU (not Cholesky): for large lam the system is positive definite only up to round-off
+    full = np.zeros((5, m))
+    full[:3] = band
+    full[3, :-1] = band[1, 1:]
+    full[4, :-2] = band[0, 2:]
+    gamma = solve_banded((2, 2), full, rhs)
+    qg = np.zeros_like(y)
+    qg[:-2] += a[:, None] * gamma
+    qg[1:-1] += b[:, None] * gamma
+    qg[2:] += c[:, None] * gamma
+    return float(lam * lam * np.sum(wi[:, None] * qg * qg))
+
+
+def _spaps(x: np.ndarray, y: np.ndarray, w: np.ndarray, tol: float):
+    """Cubic smoothing spline with error ``sum w |y - s(x)|^2 = tol`` (``spaps``), or the
+    limiting straight line when even that has a smaller error."""
+
+    def f(log_lam):
+        return np.log(max(spline_error(x, y, w, 10.0**log_lam), 1e-300) / tol)
+
+    def spline(log_lam):
+        return make_smoothing_spline(x, y, w=w, lam=10.0**log_lam)
+
+    lo, hi = -14.0, 8.0
+    if tol <= 0:
+        return spline(-30.0)
+    if f(hi) <= 0:
+        return spline(hi)
+    while f(lo) > 0:
+        if lo <= -30:
+            return spline(lo)
+        lo -= 4.0
+    return spline(brentq(f, lo, hi, xtol=1e-6))
+
+
+def _smooth_all(comm: MPI.Comm, curves: Curves, h: float, spline_misfit: float):
+    """`smooth_curve` for every line, split over the ranks round-robin and gathered."""
+    n = len(curves.lines)
+    mine = {
+        i: smooth_curve(curves.apex[i], curves.lines[i], h, spline_misfit)
+        for i in range(comm.rank, n, comm.size)
+    }
+    done: dict = {}
+    for part in comm.allgather(mine):
+        done.update(part)
+    points = np.vstack([done[i][0] for i in range(n)])
+    ab = np.concatenate([done[i][1] for i in range(n)])
+    length = np.repeat([done[i][2] for i in range(n)], NUM_CL_POINTS)
+    return points, ab, length
+
+
+# --- secant ---------------------------------------------------------------------------------------
+
+
+def secant(
+    fun: Callable[[float], float], x1: float, x2: float, tol: float, maxit: int = SECANT_MAXIT
+) -> tuple[float, int, int]:
+    """``secant.m``: root of ``fun`` from ``x1``, ``x2``. Returns ``(x, flag, iter)``; flag 1 when
+    ``maxit`` was reached without ``|fun(x)| < tol`` (or the starting values already met it with
+    ``flag`` and ``iter`` unset in MATLAB: here 0 and 0)."""
+    f1 = fun(x1)
+    if abs(f1) < tol:
+        return x1, 0, 0
+    f2 = fun(x2)
+    if abs(f2) < tol:
+        return x2, 0, 0
+    flag = 1
+    x = x2
+    it = 0
+    for it in range(1, maxit + 1):
+        if abs(f1 - f2) < 1e-12:
+            flag = 0
+            break
+        x = x1 - (x1 - x2) / (f1 - f2) * f1
+        f = fun(x)
+        if abs(f) < tol:
+            flag = 0
+            break
+        x2, f2 = x1, f1
+        x1, f1 = x, f
+    return x, flag, it
+
+
+# --- extrapolation --------------------------------------------------------------------------------
+
+
+def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
+    """Owner, cell and barycentric coordinates of ``points`` (the same array on every rank).
+
+    A point belongs to the lowest rank with an owned cell containing it (``dolfinx.geometry``).
+    A point in no cell (``baryInterpMat``): the cell with the nearest centroid over all ranks
+    (ties: lowest rank), with extrapolating barycentric coordinates. Returns the indices of the
+    points owned here, their local cells and their (k, 4) barycentric coordinates with respect to
+    the P1 dofs ``V.dofmap.list[cell]``.
+    """
+    mesh = V.mesh
+    comm = mesh.comm
+    tdim = mesh.topology.dim
+    n_cells = mesh.topology.index_map(tdim).size_local
+    owned = np.arange(n_cells, dtype=np.int32)
+    npts = len(points)
+    cell = np.full(npts, -1, dtype=np.int32)
+    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    if n_cells:
+        # candidates from the bounding-box tree, then the first candidate (in the tree's order)
+        # whose P1 barycentric coordinates are all >= -BARY_TOL (vectorised; the same test as
+        # compute_colliding_cells for affine cells, much faster for many points)
+        tree = dolfinx.geometry.bb_tree(mesh, tdim, entities=owned)
+        cand = dolfinx.geometry.compute_collisions_points(tree, points)
+        counts = np.diff(cand.offsets)
+        pid = np.repeat(np.arange(npts), counts)
+        cid = cand.array.astype(np.int32)
+        inside = _barycentric(x, V.dofmap.list[cid], points[pid]).min(axis=1) >= -BARY_TOL
+        hit_p, first = np.unique(pid[inside], return_index=True)
+        cell[hit_p] = cid[inside][first]
+    big = np.iinfo(np.int32).max
+    rank_of = np.where(cell >= 0, comm.rank, big).astype(np.int32)
+    owner = np.empty_like(rank_of)
+    comm.Allreduce(rank_of, owner, op=MPI.MIN)
+
+    lost = np.flatnonzero(owner == big)
+    if lost.size:
+        dist = np.full(lost.size, np.inf)
+        near = np.full(lost.size, -1, dtype=np.int32)
+        if n_cells:
+            mid = dolfinx.mesh.compute_midpoints(mesh, tdim, owned)
+            dist, idx = cKDTree(mid).query(points[lost])
+            near = owned[idx]
+        all_dist = np.stack(comm.allgather(dist))
+        win = np.argmin(all_dist, axis=0)  # first minimum: lowest rank
+        owner[lost] = win
+        cell[lost] = np.where(win == comm.rank, near, -1)
+
+    mine = np.flatnonzero(owner == comm.rank)
+    cells = cell[mine]
+    return mine, cells, _barycentric(x, V.dofmap.list[cells], points[mine])
+
+
+def _barycentric(x: np.ndarray, cell_dofs: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """(k, 4) barycentric coordinates of ``points`` in the tetrahedra ``x[cell_dofs]``."""
+    X = x[cell_dofs]  # (k, 4, 3)
+    T = np.transpose(X[:, 1:] - X[:, :1], (0, 2, 1))  # (k, 3, 3)
+    lam = np.linalg.solve(T, (points - X[:, 0])[:, :, None])[:, :, 0]
+    return np.column_stack([1.0 - lam.sum(axis=1), lam])
+
+
+def _point_matrix(V, cells, bary, n_rows_local):
+    """PETSc AIJ matrix M (rows: the points owned here, columns: P1 dofs)."""
+    comm = V.mesh.comm
+    im = V.dofmap.index_map
+    cols = global_dofs(V)[V.dofmap.list[cells]].astype(PETSc.IntType)
+    indptr = np.arange(0, 4 * n_rows_local + 1, 4, dtype=PETSc.IntType)
+    M = PETSc.Mat().createAIJ(
+        size=((n_rows_local, PETSc.DETERMINE), (im.size_local, im.size_global)),
+        csr=(indptr, cols.ravel(), bary.ravel().astype(PETSc.ScalarType)),
+        comm=comm,
+    )
+    M.assemble()
+    return M
+
+
+def _smoothness_matrix(V: dolfinx.fem.FunctionSpace) -> tuple[PETSc.Mat, PETSc.Mat]:
+    """``L'*L`` with ``L = massMat \\ cotmatrix``: K diag(1/m^2) K with the P1 stiffness matrix K
+    and the lumped (row-sum) mass m."""
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    K = dolfinx.fem.petsc.assemble_matrix(
+        dolfinx.fem.form(ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx)
+    )
+    K.assemble()
+    m = dolfinx.fem.petsc.assemble_vector(dolfinx.fem.form(v * ufl.dx))
+    m.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)  # type: ignore[arg-type]
+    d = m.copy()
+    d.array[:] = 1.0 / m.array**2
+    DK = K.copy()
+    DK.diagonalScale(L=d)
+    B = K.matMult(DK)
+    for obj in (DK, m, d):
+        obj.destroy()
+    return B, K
+
+
+def extrapolate(
+    V: dolfinx.fem.FunctionSpace,
+    points: np.ndarray,
+    values: np.ndarray,
+    lengths: np.ndarray,
+    base_dofs: np.ndarray,
+    ab_extrap_smooth: float = 0.25,
+    petsc_options: dict | None = None,
+) -> np.ndarray:
+    """Laplacian extrapolation of the curve values to the P1 dofs (owned and ghost values).
+
+    ``points``, ``values``, ``lengths``: the resampled curve points, their ``ab`` and the length
+    of their curve, the same on every rank. ``base_dofs``: local dofs with ``ab = 1``.
+
+    As MATLAB: ``eta = (numel(abSmoothCl)/numel(baseIds))^2``, ``hwhm = mean(abLength)/100``,
+    initial ``lambda = numel(abSmoothCl)/numel(ab) * 1.58 * hwhm^4`` (MATLAB: ``hwhm^3.57``, an
+    empirical fit in millimetres; with the exponent 4, ``lambda L'L`` is invariant under scaling
+    of the mesh, and in millimetres both agree within a factor ``hwhm^0.43``, about 0.9 for the
+    usual hwhm of about 0.8 mm; only the start of the secant changes), secant from
+    ``(0.1 lambda, lambda)`` on ``rms(M ab - abSmoothCl) - ab_extrap_smooth/100`` with tolerance
+    ``1e-2 * ab_extrap_smooth/100``, warm-started solves. If the search fails (an error, or a
+    non-positive lambda), the initial lambda is used, as MATLAB's ``catch``.
+    """
+    comm = V.mesh.comm
+    im = V.dofmap.index_map
+    n = im.size_local
+    mine, cells, bary = _locate(V, points)
+    M = _point_matrix(V, cells, bary, len(mine))
+
+    nbase = comm.allreduce(int(np.sum(base_dofs < n)))
+    ncl = len(values)
+    eta = (ncl / nbase) ** 2
+
+    B, K = _smoothness_matrix(V)
+    MM = M.transposeMatMult(M)
+    A0 = B.duplicate(copy=False)  # the pattern of B holds that of M'M (dofs of a common cell)
+    A0.zeroEntries()
+    A0.axpy(1.0, MM, structure=_SUBSET)
+    diag = A0.getDiagonal()
+    owned_base = base_dofs[base_dofs < n]
+    diag.array[owned_base] += eta
+    A0.setDiagonal(diag)
+
+    ab_cl = M.createVecLeft()
+    ab_cl.array[:] = values[mine]
+    rhs = M.createVecRight()
+    M.multTranspose(ab_cl, rhs)
+    rhs.array[owned_base] += eta
+
+    # initial guess: nearest-neighbour interpolation from the curve points
+    x = V.tabulate_dof_coordinates()[:n]
+    ab = rhs.duplicate()
+    ab.array[:] = values[cKDTree(points).query(x)[1]] if len(x) else 0.0
+
+    hwhm = float(np.mean(lengths)) / 100.0
+    lam0 = ncl / im.size_global * LAMBDA_FACTOR * hwhm**4
+    misfit = ab_extrap_smooth / 100.0
+
+    opts = default_petsc_options() if petsc_options is None else dict(petsc_options)
+    prefix = f"cc_ab_extrap_{next(_counter)}_"  # the same on every rank
+    options: Any = PETSc.Options()
+    for k, v in opts.items():
+        options[prefix + k] = v
+    ksp = PETSc.KSP().create(comm)
+    ksp.setOptionsPrefix(prefix)
+    ksp.setFromOptions()
+    ksp.setInitialGuessNonzero(True)
+    res = ab_cl.duplicate()
+    A = B.duplicate(copy=True)
+
+    def objective(lam: float) -> float:
+        if not lam > 0:
+            raise ValueError(f"non-positive lambda {lam:.3e}")
+        B.copy(A, structure=_SAME)
+        A.scale(lam)
+        A.axpy(1.0, A0, structure=_SAME)
+        ksp.setOperators(A)
+        ksp.solve(rhs, ab)
+        reason: Any = ksp.getConvergedReason()
+        if reason < 0:
+            raise RuntimeError(f"extrapolation solve failed (reason {reason})")
+        M.mult(ab, res)
+        res.axpy(-1.0, ab_cl)
+        return float(np.sqrt(res.dot(res) / ncl)) - misfit
+
+    try:
+        _, flag, it = secant(objective, 0.1 * lam0, lam0, 1e-2 * misfit)
+        if flag:
+            warnings.warn(f"Secant stopped at iteration {it} without converging.", stacklevel=2)
+    except (ValueError, RuntimeError, PETSc.Error) as err:
+        warnings.warn(
+            f"Optimization of lambda failed ({err}). Using default value instead.", stacklevel=2
+        )
+        objective(lam0)
+
+    out = dolfinx.fem.Function(V)
+    out.x.array[:n] = ab.array
+    out.x.scatter_forward()
+    for k in opts:
+        del options[prefix + k]
+    for obj in (ksp, A, A0, B, K, MM, M, ab, ab_cl, res, rhs, diag):
+        obj.destroy()
+    return out.x.array.copy()
+
+
+# --- driver ---------------------------------------------------------------------------------------
+
+
+def apicobasal(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    transmural: Transmural,
+    rotational: Rotational,
+    axes: HeartAxes,
+    ab_extrap_smooth: float = 0.25,
+    petsc_options: dict | None = None,
+) -> dolfinx.fem.Function:
+    """Apicobasal coordinate on the P1 space ``V`` (``computeApicobasal.m``). Collective.
+
+    The apex point of each contour surface part is its minimum of the apicobasal Laplace
+    solution, as in MATLAB; ``axes.apex`` only breaks ties. Returns ``ab`` (P1) clipped to
+    [0, 1].
+    """
+    if b.base is None:
+        raise ValueError("the apicobasal coordinate needs BASE")
+    comm = V.mesh.comm
+    h = mean_edge_length(V.mesh)
+    values = _global_values(V, rotational.ab_laplace, rotational.rt_sin, rotational.rt_cos)
+    surfaces = _contour_surfaces(V, transmural.tm, values)
+    curves = contour_curves(surfaces, h, axes.apex)
+
+    base = boundary_dofs(V, ffun, [b.base])
+    n = V.dofmap.index_map.size_local
+    x = V.tabulate_dof_coordinates()[:n]
+    owned_base = base[base < n]
+    nbase = comm.allreduce(int(owned_base.size))
+    if nbase == 0:
+        raise ValueError("no BASE vertices")
+    base_mean = comm.allreduce(x[owned_base].sum(axis=0)) / nbase
+    spline_misfit = SPLINE_MISFIT * float(
+        np.linalg.norm(base_mean - curves.apex_points.mean(axis=0))
+    )
+    points, ab_cl, lengths = _smooth_all(comm, curves, h, spline_misfit)
+
+    values_ab = extrapolate(V, points, ab_cl, lengths, base, ab_extrap_smooth, petsc_options)
+    ab = dolfinx.fem.Function(V, name="ab")
+    ab.x.array[:] = np.clip(values_ab, 0.0, 1.0)
+    return ab
