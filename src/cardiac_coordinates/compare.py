@@ -79,6 +79,7 @@ def error_stats(
     """
     d = np.abs(np.asarray(ours, dtype=float) - np.asarray(theirs, dtype=float))
     if circular:
+        d = d % 1.0
         d = np.minimum(d, 1.0 - d)
     out: dict = {"all": _stats(d)}
     if distance is not None:
@@ -128,7 +129,8 @@ def compare_case(
     """Extract a case, compute our coordinates and compare them with the authors' ``result.vtu``.
 
     Returns the statistics (``tv_mismatch`` count; ``tm`` stats overall and by distance to the
-    septum, with h the mean edge length; ``tm_beyond_2h`` for vertices at least 2h away) on rank 0, None on the other ranks.
+    septum, with h the mean edge length; ``tm_beyond_2h`` for vertices at least 2h away) on rank 0, None on the
+    other ranks.
     """
     from scipy.spatial import cKDTree
 

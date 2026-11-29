@@ -21,3 +21,9 @@ def test_error_stats_circular_and_empty():
     assert s["all"]["max"] == pytest.approx(0.1)
     s = error_stats(np.array([0.1]), np.array([0.0]), distance=np.array([0.0]), h=1.0)
     assert s["bands"]["[4h,inf)"]["n"] == 0
+
+
+def test_error_stats_circular_beyond_one_period():
+    s = error_stats(np.array([1.45, 1.0, 0.05]), np.array([0.05, 0.0, 1.05]), circular=True)
+    assert s["all"]["max"] == pytest.approx(0.4)
+    assert s["all"]["median"] == pytest.approx(0.0, abs=1e-12)
