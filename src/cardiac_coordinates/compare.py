@@ -129,8 +129,8 @@ def compare_case(
     """Extract a case, compute our coordinates and compare them with the authors' ``result.vtu``.
 
     Returns the statistics (``tv_mismatch`` count; ``tm`` stats overall and by distance to the
-    septum, with h the mean edge length; ``tm_beyond_2h`` for vertices at least 2h away) on rank 0, None on the
-    other ranks.
+    septum, with h the mean edge length; ``tm_beyond_2h`` for vertices at least 2h away) on
+    rank 0, None on the other ranks.
     """
     from scipy.spatial import cKDTree
 
