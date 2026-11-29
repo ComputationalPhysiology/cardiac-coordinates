@@ -2,6 +2,7 @@ from mpi4py import MPI
 
 import dolfinx
 import numpy as np
+import pytest
 
 from cardiac_coordinates.solvers import (
     default_petsc_options,
@@ -81,16 +82,111 @@ def test_trajectory_matches_direct():
     assert np.abs(a.x.array - b.x.array).max() < 1e-7
 
 
-def test_normalized_gradient_zero_cells():
-    mesh, V, x = _box(n=6)
+def _warp(mesh, amp=0.03):
+    x = mesh.geometry.x
+    d = amp * np.sin(7 * x[:, 1] + 3 * x[:, 2] + 5 * x[:, 0])
+    x[:, 0] += d
+    x[:, 1] += amp * np.sin(4 * x[:, 0] + 2 * x[:, 2])
+    x[:, 2] += amp * np.cos(3 * x[:, 0] + 6 * x[:, 1])
+
+
+def _split_field(V):
+    """P1 field: x on the left, flat in a middle band, y on the right (two valid directions)."""
+    x = V.tabulate_dof_coordinates()
     u = dolfinx.fem.Function(V)
-    u.x.array[:] = np.where(x[: u.x.array.size, 0] > 0.5, x[: u.x.array.size, 0], 0.5)
+    n = u.x.array.size
+    u.x.array[:] = np.where(x[:n, 0] < 0.3, x[:n, 0], np.where(x[:n, 0] > 0.7, x[:n, 1], 0.5))
+    return u
+
+
+def _warped_box(comm, n=8):
+    mesh = dolfinx.mesh.create_box(
+        comm, [[0, 0, 0], [1, 1, 1]], [n, n, n], dolfinx.mesh.CellType.tetrahedron
+    )
+    _warp(mesh)
+    return mesh, dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+
+
+def _cell_gradients(V):
+    """Per-cell P1 gradient and centroid from vertex coordinates (serial, numpy)."""
+    X = V.tabulate_dof_coordinates()
+    ncell = V.mesh.topology.index_map(3).size_local
+    return X, V.dofmap.list[:ncell]
+
+
+def test_normalized_gradient_zero_cells():
+    mesh, V = _warped_box(MPI.COMM_SELF)
+    u = _split_field(V)
     T = normalized_gradient(u)
-    t = T.x.array.reshape(-1, 3)
-    assert np.all(np.isfinite(t))
-    ln = np.linalg.norm(t, axis=1)
-    assert np.all(np.isclose(ln, 1.0) | (ln == 0.0))
-    assert np.isclose(ln, 1.0).any()
-    # flat cells copy their nearest valid neighbour, so no zero vectors remain
-    assert np.all(np.isclose(ln, 1.0))
-    assert u.function_space.mesh is mesh
+    X, cells = _cell_gradients(V)
+    g = np.zeros((len(cells), 3))
+    mid = np.zeros((len(cells), 3))
+    for c, dofs in enumerate(cells):
+        P = X[dofs]
+        E = P[1:] - P[0]
+        h = u.x.array[dofs]
+        g[c] = np.linalg.solve(E, h[1:] - h[0])
+        mid[c] = P.mean(axis=0)
+    ln = np.linalg.norm(g, axis=1)
+    below = ln <= 1e-8 * np.median(ln)
+    assert below.any() and (~below).any()
+    expected = g / np.where(below, 1.0, ln)[:, None]
+    valid = np.flatnonzero(~below)
+    for c in np.flatnonzero(below):
+        expected[c] = expected[valid[np.argmin(np.linalg.norm(mid[valid] - mid[c], axis=1))]]
+    # at least two different valid directions
+    assert np.linalg.norm(expected[valid] - expected[valid[0]], axis=1).max() > 0.5
+    Q = T.function_space
+    got = T.x.array.reshape(-1, 3)[Q.dofmap.list[: len(cells), 0]]
+    assert np.all(np.isfinite(got))
+    assert np.abs(got - expected).max() < 1e-10
+    ln_got = np.linalg.norm(got, axis=1)
+    assert np.all(np.isclose(ln_got, 1.0))
+
+
+@pytest.mark.mpi
+def test_normalized_gradient_partition_independent():
+    mesh, V = _warped_box(MPI.COMM_WORLD)
+    T = normalized_gradient(_split_field(V))
+    n = mesh.topology.index_map(3).size_local
+    mid = dolfinx.mesh.compute_midpoints(mesh, 3, np.arange(n, dtype=np.int32))
+    vec = T.x.array.reshape(-1, 3)[T.function_space.dofmap.list[:n, 0]]
+    rows = np.hstack([mid, vec])
+    rows = np.vstack(MPI.COMM_WORLD.allgather(rows))
+
+    mesh1, V1 = _warped_box(MPI.COMM_SELF)
+    T1 = normalized_gradient(_split_field(V1))
+    n1 = mesh1.topology.index_map(3).size_local
+    mid1 = dolfinx.mesh.compute_midpoints(mesh1, 3, np.arange(n1, dtype=np.int32))
+    vec1 = T1.x.array.reshape(-1, 3)[T1.function_space.dofmap.list[:n1, 0]]
+    ref = np.hstack([mid1, vec1])
+    key = lambda a: np.lexsort(np.round(a[:, :3], 9).T)  # noqa: E731
+    assert rows.shape == ref.shape
+    assert np.abs(rows[key(rows)] - ref[key(ref)]).max() < 1e-9
+
+
+def test_trajectory_weight_is_unweighted_least_squares():
+    from cardiac_coordinates.solvers import _trajectory_forms
+
+    mesh, V = _warped_box(MPI.COMM_SELF, n=2)
+    Q = dolfinx.fem.functionspace(mesh, ("DG", 0, (3,)))
+    T = dolfinx.fem.Function(Q)
+    T.x.array[:] = np.random.default_rng(1).normal(size=T.x.array.size)
+    a, L = _trajectory_forms(V, T)
+    A = dolfinx.fem.assemble_matrix(dolfinx.fem.form(a)).to_dense()
+    b = dolfinx.fem.assemble_vector(dolfinx.fem.form(L)).array
+    X, cells = _cell_gradients(V)
+    ncell = len(cells)
+    S = np.zeros((ncell, X.shape[0]))
+    vols = []
+    for c, dofs in enumerate(cells):
+        P = X[dofs]
+        E = P[1:] - P[0]
+        vols.append(abs(np.linalg.det(E)) / 6)
+        grads = np.linalg.inv(E)  # columns: grad of phi_1..3
+        g = np.column_stack([-grads.sum(axis=1), grads])
+        tc = T.x.array.reshape(-1, 3)[Q.dofmap.list[c, 0]]
+        S[c, dofs] = tc @ g
+    assert max(vols) / min(vols) > 1.2
+    assert np.abs(A - S.T @ S).max() < 1e-10 * np.abs(A).max()
+    assert np.abs(b - S.T @ np.ones(ncell)).max() < 1e-10 * np.abs(b).max()
