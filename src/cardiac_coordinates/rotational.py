@@ -19,11 +19,19 @@ import dolfinx
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
 
 from .axes import HeartAxes
 from .markers import Boundaries
-from .parallel import Submesh, gather, global_dofs, num_dofs, or_reduce, submesh
+from .parallel import (
+    Submesh,
+    gather,
+    global_dofs,
+    nearest,
+    num_dofs,
+    or_reduce,
+    owned_to_ghosts,
+    submesh,
+)
 from .solvers import laplace, normalized_gradient, trajectory_distance
 from .transmural import Transmural
 from .transventricular import Septum, boundary_dofs
@@ -35,6 +43,7 @@ __all__ = [
     "Rotational",
     "ridge_labels",
     "rotational",
+    "rotational_on",
     "septal_volume",
 ]
 
@@ -107,11 +116,14 @@ def _reached_cells(
 
 
 def _ridge(V, x, sept_cells, axes):
-    """Dof masks of the septal volume and the free wall, and the ridge labels."""
+    """Dof masks of the septal volume and the free wall, and the ridge labels (computed for the
+    owned dofs and sent to the ghosts, see `parallel.owned_to_ghosts`)."""
     in_sept, in_free = _cell_dof_flags(V, sept_cells), _cell_dof_flags(V, ~sept_cells)
-    ridge = np.flatnonzero(in_sept & in_free)
-    labels = np.zeros(num_dofs(V), dtype=np.int8)
-    labels[ridge] = ridge_labels(x[ridge], axes.septal_curve_ant, axes.septal_curve_post)
+    n = V.dofmap.index_map.size_local
+    ridge = np.flatnonzero((in_sept & in_free)[:n])
+    owned = np.zeros(n)
+    owned[ridge] = ridge_labels(x[ridge], axes.septal_curve_ant, axes.septal_curve_post)
+    labels = np.rint(owned_to_ghosts(V, owned)).astype(np.int8)
     return in_sept, in_free, labels
 
 
@@ -125,12 +137,12 @@ def ridge_labels(points: np.ndarray, curve_ant: np.ndarray, curve_post: np.ndarr
     """`ANT` or `POST` by the nearest point of the split epicardial septal curve.
 
     MATLAB: ``knnsearch`` onto ``[septCurveAnt; septCurvePost]``, anterior when the index is in
-    the first part.
+    the first part (ties, within `parallel.TIE_RTOL`, to the first point).
     """
     curve = np.vstack([np.reshape(curve_ant, (-1, 3)), np.reshape(curve_post, (-1, 3))])
     if len(curve_ant) == 0 or len(curve_post) == 0:
         raise ValueError("the septal curve has an empty anterior or posterior part")
-    _, idx = cKDTree(curve).query(np.reshape(points, (-1, 3)))
+    idx = nearest(curve, np.reshape(points, (-1, 3)))  # ties: the first (anterior) point
     return np.where(idx < len(curve_ant), ANT, POST).astype(np.int8)
 
 
@@ -206,17 +218,20 @@ def _copy_epicardial_septal_labels(
     V: dolfinx.fem.FunctionSpace, labels: np.ndarray, sept_epi: np.ndarray, x: np.ndarray
 ) -> np.ndarray:
     """MATLAB ``idsSeptTarget``/``idsSeptSource``: the epicardial vertices of the septal volume
-    without a ridge label take the label of the nearest labelled one."""
-    labels = labels.copy()
+    without a ridge label take the label of the nearest labelled one (computed for the owned dofs
+    and sent to the ghosts; ties to the first in coordinate order)."""
+    n = V.dofmap.index_map.size_local
     source = np.flatnonzero(sept_epi & (labels > 0))
-    target = np.flatnonzero(sept_epi & (labels == 0))
+    target = np.flatnonzero((sept_epi & (labels == 0))[:n])
     sx, _, sl = _gather_owned(V, source, x, labels)
     if V.mesh.comm.allreduce(int(target.size)) == 0 or len(sx) == 0:
-        return labels
+        return labels.copy()
+    # nearest source in coordinate order (ties to the first), for the owned targets only
+    order = np.lexsort(sx.T[::-1])
+    owned = labels[:n].astype(np.float64)
     if target.size:
-        _, idx = cKDTree(sx).query(x[target])
-        labels[target] = sl[idx]
-    return labels
+        owned[target] = sl[order][nearest(sx[order], x[target])]
+    return np.rint(owned_to_ghosts(V, owned)).astype(np.int8)
 
 
 def _restrict_cells(sm: Submesh, f: dolfinx.fem.Function) -> dolfinx.fem.Function:
@@ -290,9 +305,45 @@ def rotational(
 ) -> Rotational:
     """Rotational coordinate on the P1 space ``V`` (``computeRotational.m``). Collective.
 
+    The boundary sets of `rotational_on`: BASE (apicobasal Laplace value 1) and EPI (epicardial
+    septal-volume vertices), with `Septum.rv_cells`, `Transmural.tm` and
+    `Transmural.ridge_laplace`.
+    """
+    if b.base is None:
+        raise ValueError("the rotational coordinate needs BASE (the apicobasal Laplace boundary)")
+    return rotational_on(
+        V,
+        septum.rv_cells,
+        transmural.tm,
+        transmural.ridge_laplace,
+        boundary_dofs(V, ffun, [b.base]),
+        boundary_dofs(V, ffun, [b.epi]),
+        axes,
+        petsc_options,
+    )
+
+
+def rotational_on(
+    V: dolfinx.fem.FunctionSpace,
+    rv_cells: np.ndarray,
+    tm: dolfinx.fem.Function,
+    ridge_laplace: dolfinx.fem.Function,
+    base_dofs: np.ndarray,
+    epi_dofs: np.ndarray,
+    axes: HeartAxes,
+    petsc_options: dict | None = None,
+) -> Rotational:
+    """Rotational coordinate on the P1 space ``V`` of any mesh (the whole mesh, or a submesh such
+    as the CobivecoX ventricles), given its boundary sets. Collective.
+
+    ``rv_cells``: per local cell, True in the RV (``tm`` is negated there); ``tm`` and
+    ``ridge_laplace``: P1 functions on ``V``; ``base_dofs``: local dofs (owned and ghost, the same
+    on every rank) where the apicobasal Laplace solution is 1; ``epi_dofs``: local dofs of the
+    epicardium (septal-volume vertices there without a ridge label take the nearest label).
+
     Steps (MATLAB names in brackets): septal volume and ridge vertices [m2 classes, ``idsRidge``],
     anterior/posterior split by the nearest septal-curve point [``idsAnt``, ``idsPost``], apex
-    vertices [``idsApex``] and the apicobasal Laplace solution to BASE [``abLaplace``], ridge
+    vertices [``idsApex``] and the apicobasal Laplace solution to the base [``abLaplace``], ridge
     labels copied to the unlabelled epicardial vertices of the septal volume, tangent field
     ``grad(tm_flipped) x grad(ab_laplace)`` with tm negated in the RV [``rtGrad``], and the
     trajectory distances from the posterior and anterior ridge on the septal volume and the free
@@ -300,14 +351,12 @@ def rotational(
     ``2/3 + 1/3 (1 - d_post/(d_ant + d_post))`` on the septal volume (which wins on the ridge),
     clipped to [0, 1].
     """
-    if b.base is None:
-        raise ValueError("the rotational coordinate needs BASE (the apicobasal Laplace boundary)")
     mesh = V.mesh
     tdim = mesh.topology.dim
     x = V.tabulate_dof_coordinates()[: num_dofs(V)]
 
     # septal volume, free wall and the ridge between them
-    sept_cells, _, _ = septal_volume(V, transmural.ridge_laplace)
+    sept_cells, _, _ = septal_volume(V, ridge_laplace)
     in_sept, in_free, labels = _ridge(V, x, sept_cells, axes)
     # A component of either cell set without anterior or without posterior ridge vertices would
     # leave a trajectory distance undetermined (a singular system). On the staircase, such
@@ -319,8 +368,8 @@ def rotational(
             sept_cells = sept_cells | moved if free_side else sept_cells & ~moved
             in_sept, in_free, labels = _ridge(V, x, sept_cells, axes)
 
-    # apicobasal Laplace: 0 at the apex ridge vertices, 1 on BASE
-    base_all = boundary_dofs(V, ffun, [b.base])
+    # apicobasal Laplace: 0 at the apex ridge vertices, 1 on the base
+    base_all = np.asarray(base_dofs, dtype=np.int32)
     apex = _apex_dofs(V, labels, x, axes.apex, base_all)
     base = np.setdiff1d(base_all, apex).astype(np.int32)
     ab = laplace(V, [(apex, 0.0), (base, 1.0)], petsc_options=petsc_options, name="ab_laplace")
@@ -328,14 +377,14 @@ def rotational(
 
     # epicardial septal-volume vertices without a ridge label take the nearest label
     epi = np.zeros(num_dofs(V), dtype=bool)
-    epi[boundary_dofs(V, ffun, [b.epi])] = True
+    epi[np.asarray(epi_dofs, dtype=np.int32)] = True
     sept_labels = _copy_epicardial_septal_labels(V, labels, in_sept & epi, x)
 
     # tangent field: tm negated in the RV (nodal; the septal vertices, shared by LV and RV cells,
     # have tm = 0, so per cell this is exactly -grad(tm) in RV cells and grad(tm) in LV cells)
     tm_flipped = dolfinx.fem.Function(V)
-    rv = _cell_dof_flags(V, septum.rv_cells)
-    tm_flipped.x.array[:] = np.where(rv, -1.0, 1.0) * transmural.tm.x.array
+    rv = _cell_dof_flags(V, rv_cells)
+    tm_flipped.x.array[:] = np.where(rv, -1.0, 1.0) * tm.x.array
     t_tm = normalized_gradient(tm_flipped)
     t_ab = normalized_gradient(ab)
     rt_grad = dolfinx.fem.Function(t_tm.function_space)

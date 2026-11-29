@@ -95,6 +95,13 @@ deliberate deviation of this port, is recorded here.
   above 1 in the septal volume gives `rt` slightly below 2/3 (3 vertices on the coarse BiV ellipsoid, rt
   0.660-0.666). This port clips the ratio to [0, 1] in each cell set, so the free wall stays in [0, 2/3] and
   the septal volume in [2/3, 1]. As in MATLAB, 0/0 gives `rt = 0`.
+- Nearest-point queries (the anterior/posterior split of the ridge, the labels copied to epicardial
+  septal-volume vertices) are made for the owned vertices and sent to the ghosts, and exact ties go to the
+  first point (MATLAB `knnsearch`: the first of equally near points; anterior before posterior). Ghost
+  coordinates can differ from the owner's in the last bits, and the reference meshes are nearly regular, so
+  without this an owner and a ghost could disagree on a ridge label, which makes the Dirichlet set
+  inconsistent and the parallel trajectory solve fail (found in the CobivecoX step; serial results change
+  only at exact ties).
 - `rt` on the input mesh is returned directly (P1). MATLAB computes `rt` on `m2`, interpolates `rtSin` and
   `rtCos` to `m0` and recovers `rt = atan2(rtSin, rtCos) / 2 pi`; with no remeshing there is no
   interpolation step, so `rtSin = sin(2 pi rt)` and `rtCos = cos(2 pi rt)` exactly.
@@ -194,3 +201,64 @@ deliberate deviation of this port, is recorded here.
   rotation invariant).
 - `planes` (mean point and least principal direction of each set of fitted points) is information only.
   MATLAB computes plane normals (`pc1(1,:)`, a row of the coefficient matrix) but does not use them.
+
+## CobivecoX coordinates (`computeRotationalBridges.m`, `computeApicobasalBridges.m`, `computeRotationalVentricles.m`, `computeApicobasalVentricles.m`)
+
+- No remeshing: MATLAB remeshes the ventricular cells twice (`m1Ventricles` along the 0.5 level set of a
+  transventricular Laplace solution on the ventricles, `m2Ventricles` along the ridge Laplace solution) and
+  interpolates between the meshes (`baryInterpMat`). This port solves the same problems on the ventricular
+  cells of the input mesh (a dolfinx submesh) and splits by the cell mean >= 0.5 (staircases, as for the
+  Cobiveco septum and ridge). The bridges are not remeshed in MATLAB either.
+- The core of `rotational` and `apicobasal` is exposed as `rotational.rotational_on` and
+  `apicobasal.apicobasal_on` (boundary dofs and fields on any P1 space); the Cobiveco functions call them
+  with BASE/EPI, the CobivecoX ventricles with their own sets. No change of behaviour.
+- Bridge classes: `mapSurfaceClassesOnToBridge(bridge, OT, IT, Fw, Septum)` gives class 1 to the outflow
+  valve (AV/PV), 2 to the inflow valve (MV/TV), 3 to the cut face MATLAB names `Fw` and 4 to `Septum`.
+  `computeRotationalBridges.m` then calls class 3 `idsBoundarySept` and class 1 `idsBoundaryTv` (the names
+  are swapped; the code wins): `abLaplace` is 0 on class 3 and 1 on class 4, `rtLaplace` 0 on the outflow
+  and 1 on the inflow valve, `rt = 1 + (1 - ratio)/2` is 1.5 at the outflow valve, and `ab = 1 + ratio/2`
+  is 1 on class 3. Neither is clipped; the ratio 0/0 (no such vertex seen) gives 0 here, NaN in MATLAB.
+- Bridge boundaries: MATLAB finds the cut faces by nearest-point searches between the bridge and ventricle
+  surfaces and keeps the two largest connected parts. Here the cut face of a bridge is the set of vertices
+  shared by its cells and ventricular cells (exact, no search), split into parts connected through the
+  bridge's cells; the two largest are kept, and the one further along `left_right` towards the septum
+  (`+left_right` for the LV, `-left_right` for the RV) is class 4, as in `createBoundarySurfacesAB.m`. The
+  removal of "extra triangles" near the middle of the bridge (an external Python breadth-first search,
+  `extractExtraTriangles.py`) is not ported: the staircase cut face has no such triangles. The valve
+  classes are as `createBoundarySurfacesRT.m`: the bridge-surface vertices that are the nearest one of some
+  valve vertex. One class per vertex, the lowest (MATLAB's `vtkMapPointIds` keeps one of the coinciding
+  points; we take the first appended surface).
+- Surface classes elsewhere (ventricles): a Dirichlet set is every vertex on the surface (a rim vertex
+  belongs to each surface it touches), as in the Cobiveco steps. MATLAB keeps one class per vertex, with
+  the tie order of a VTK point locator.
+- Cut-face vertices of the ventricles that are not on the input surface take the class of the nearest
+  input-surface vertex (MATLAB `vtkArrayMapperNearestNeighbor`, no tolerance), so the cut faces near the
+  epicardium join the zero set of the ventricular ridge Laplace problem and those near an endocardium the
+  transventricular one. The reference meshes are nearly regular, so equally near points are common:
+  distances within a relative 1e-9 are ties, won by the first point in coordinate order (MATLAB: the first
+  in its point order), so the result does not depend on the partition (`cobivecox.nearest`).
+- Ventricles: the transventricular Laplace solution is solved again on the ventricular cells (LV_ENDO 0,
+  RV_ENDO 1) and gives the septum used for the flipped `tm` and the ridge; the ridge Laplace solution has 0
+  on EPI only (class 2: MATLAB `computeRotationalVentricles.m` uses class 2 here, unlike
+  `computeTransmural.m`, which uses classes 1 and 2) and 1 on that septum. The apicobasal Laplace solution
+  and the extrapolation of `ab` take the value 1 on the valves and the cut faces (classes 5 to 10, not BASE);
+  the spline misfit uses the mean of BASE (class 1), as the code.
+- Result assembly: the bridge values on the bridge vertices (`Bridges.boundary_dofs`), the ventricle values
+  elsewhere, also on the cut-face vertices shared with bridge cells. MATLAB interpolates every value from
+  the remeshed or bridge mesh to the input vertices with `baryInterpMat`; here the values are at the
+  vertices already. The exception: a ventricle vertex all of whose cells are bridge cells (92 on
+  CHD0017001) takes `baryInterpMat`'s extrapolation from the ventricular cell with the nearest
+  centroid (ties to the lexicographically smallest centroid over all ranks), `rt` from the clipped
+  extrapolated sine and cosine, as MATLAB.
+- Reference values outside [1, 1.5] on the bridges: on CHD0017001, 8 of the 3711 reference bridge vertices
+  have `ab` outside [1, 1.5] (0.06 and 1.62 on the aortic ring, 1.50 to 1.52 elsewhere), all on the surface.
+  The code's scaling is `1 + ratio/2` with the ratio unclipped, so values slightly above 1.5 are possible,
+  but 0.06 and 1.62 are not; the likely cause is `baryInterpMat`, which extrapolates from the cell with the
+  nearest centroid when `pointLocation` finds no cell (its own comment: "this may also be points on the
+  boundary"). The port takes the bridge value at the vertex itself, so its bridge `ab` and `rt` stay
+  within [1, 1.5] up to the trajectory-distance error.
+- Trajectory distances on the bridges use the same small regularisation as `rotational`
+  (`TRAJECTORY_REGULARIZATION`, scale-free).
+- Parallel: ghost coordinates from `tabulate_dof_coordinates` can differ from the owner's in the last bits,
+  so every nearest-point query is done for the owned vertices and sent to the ghosts, and points are
+  identified by global index, not by coordinates.

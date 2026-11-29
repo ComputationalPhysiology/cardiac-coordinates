@@ -1,0 +1,205 @@
+import os
+
+from mpi4py import MPI
+
+import dolfinx
+import numpy as np
+import pytest
+
+from cardiac_coordinates.bridges import LV_BRIDGE, RV_BRIDGE, Bridges
+from cardiac_coordinates.datasets import COBIVECOX_CASES
+from cardiac_coordinates.parallel import num_dofs, or_reduce
+
+# --- fast tests on synthetic labels ------------------------------------------------------------
+
+
+def _cube(n=8):
+    ghost = dolfinx.mesh.GhostMode.shared_facet
+    mesh = dolfinx.mesh.create_unit_cube(MPI.COMM_WORLD, n, n, n, ghost_mode=ghost)
+    return mesh, dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+
+
+def _synthetic_bridges(V):
+    """CHD0017001-like layout on a unit cube: an LV bridge slab (x < 0.25) and an RV bridge slab
+    (x > 0.75). The RV point labels also claim a line of LV points: the LV overwrites (as
+    MATLAB's ``RegionIdVentricle``)."""
+    mesh = V.mesh
+    tdim = mesh.topology.dim
+    ncells = mesh.topology.index_map(tdim).size_local + mesh.topology.index_map(tdim).num_ghosts
+    mid = dolfinx.mesh.compute_midpoints(mesh, tdim, np.arange(ncells, dtype=np.int32))
+    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    label = np.zeros(ncells, dtype=np.int8)
+    label[mid[:, 0] > 0.75] = RV_BRIDGE
+    label[mid[:, 0] < 0.25] = LV_BRIDGE
+    lv_point = x[:, 0] < 0.25 - 1e-9
+    rv_claim = (x[:, 0] > 0.75 + 1e-9) | (np.abs(x[:, 1] - 0.5) < 1e-9) & (x[:, 0] < 0.2)
+    bdofs = {
+        "lv_bridge": np.flatnonzero(lv_point).astype(np.int32),
+        "rv_bridge": np.flatnonzero(rv_claim).astype(np.int32),
+    }
+    br = Bridges(
+        cell_label=label, valve_centres={}, valve_normals={}, planes={}, boundary_dofs=bdofs
+    )
+    return br, lv_point, rv_claim & ~lv_point
+
+
+@pytest.mark.mpi
+def test_bridge_field_values():
+    from cardiac_coordinates.cobivecox import bridge_field
+
+    _, V = _cube()
+    br, lv_point, rv_point = _synthetic_bridges(V)
+    f = bridge_field(V, br)
+    assert f.function_space is V
+    assert f.name == "bridge"
+    v = f.x.array
+    assert set(np.unique(v)) <= {0.0, 1.0, 2.0}
+    assert np.array_equal(v == 1.0, lv_point)
+    assert np.array_equal(v == 2.0, rv_point)
+    # every rank holding a dof agrees (ghosts carry the owner's value)
+    assert np.array_equal(or_reduce(V, v == 1.0), v == 1.0)
+    assert np.array_equal(or_reduce(V, v == 2.0), v == 2.0)
+
+
+@pytest.mark.mpi
+def test_flag_components_partition_independent():
+    """Two slabs of flagged vertices: two components, numbered by size (larger first)."""
+    from cardiac_coordinates.cobivecox import flag_components
+
+    mesh, V = _cube()
+    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    flags = (x[:, 0] < 0.2) | (x[:, 0] > 0.6)  # 2 layers vs 4 layers of vertices (n = 8)
+    tdim = mesh.topology.dim
+    ncells = mesh.topology.index_map(tdim).size_local + mesh.topology.index_map(tdim).num_ghosts
+    comp = flag_components(V, flags, np.ones(ncells, dtype=bool))
+    assert np.array_equal(comp >= 0, flags)
+    assert np.all(comp[x[:, 0] > 0.6] == 0)  # the larger slab first
+    assert np.all(comp[x[:, 0] < 0.2] == 1)
+
+
+@pytest.mark.mpi
+def test_extrapolate_from_submesh():
+    """Values of a linear function on a submesh, evaluated at parent vertices outside it, are
+    exact (baryInterpMat extrapolates linearly from the cell with the nearest centroid)."""
+    from cardiac_coordinates.cobivecox import extrapolate_from
+    from cardiac_coordinates.parallel import submesh
+
+    mesh, V = _cube(6)
+    tdim = mesh.topology.dim
+    ncells = mesh.topology.index_map(tdim).size_local + mesh.topology.index_map(tdim).num_ghosts
+    mid = dolfinx.mesh.compute_midpoints(mesh, tdim, np.arange(ncells, dtype=np.int32))
+    sm = submesh(mesh, np.flatnonzero(mid[:, 0] < 0.5).astype(np.int32))
+    xs = sm.V.tabulate_dof_coordinates()[: num_dofs(sm.V)]
+    vals = 1.0 + 2.0 * xs[:, 0] - xs[:, 1] + 0.5 * xs[:, 2]
+    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    target = x[:, 0] > 0.5 + 1e-9
+    (out,) = extrapolate_from(V, sm, [vals], target)
+    want = 1.0 + 2.0 * x[:, 0] - x[:, 1] + 0.5 * x[:, 2]
+    assert np.allclose(out[target], want[target], atol=1e-10)
+    assert np.all(np.isnan(out[~target]))
+
+
+def test_nearest_ties_to_lowest_index():
+    from cardiac_coordinates.parallel import nearest
+
+    pts = np.array([[1.0, 0, 0], [-1.0, 0, 0], [0, 1.0, 0], [0, 0, 5.0]])
+    # the origin is equally near to the first three points, also with last-bit noise
+    q = np.array([[0.0, 0, 0], [1e-17, -1e-17, 0], [0, 0, 4.0]])
+    assert list(nearest(pts, q)) == [0, 0, 3]
+    assert list(nearest(pts[::-1], q)) == [1, 1, 0]  # the order of the points decides
+    many = np.c_[np.cos(np.linspace(0, 2 * np.pi, 40, endpoint=False)),
+                 np.sin(np.linspace(0, 2 * np.pi, 40, endpoint=False)), np.zeros(40)]  # fmt: skip
+    assert nearest(many[::-1], np.zeros((1, 3)), k=4)[0] == 0  # more ties than k
+
+
+@pytest.mark.mpi
+def test_owned_to_ghosts():
+    from cardiac_coordinates.parallel import global_dofs, owned_to_ghosts
+
+    _, V = _cube(4)
+    n = V.dofmap.index_map.size_local
+    g = global_dofs(V).astype(float)
+    out = owned_to_ghosts(V, np.r_[g[:n], np.full(num_dofs(V) - n, -1.0)])
+    assert np.array_equal(out, g)
+
+
+# --- reference cases (slow) --------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def _reference_root(reference_zip, tmp_path_factory):
+    comm = MPI.COMM_WORLD
+    root = comm.bcast(str(tmp_path_factory.mktemp("cx")) if comm.rank == 0 else None, root=0)
+    return reference_zip, root
+
+
+def _fmt(st):
+    a = st["all"]
+    if not a["n"]:
+        return "n=0"
+    bands = " ".join(
+        f"{k}:{w['median']:.4f}/{w['p95']:.4f}" if w["n"] else f"{k}:-"
+        for k, w in st["bands"].items()
+    )
+    return (
+        f"n={a['n']} med={a['median']:.4f} p95={a['p95']:.4f} p99={a['p99']:.4f} "
+        f"max={a['max']:.4f} | bands med/p95 {bands}"
+    )
+
+
+#: With the package's default solver (CG + GAMG), the free-wall trajectory solve of the ventricles
+#: breaks down on this case (GAMG gives an indefinite preconditioner, also with regularisation up to
+#: 1e-4); CG + BoomerAMG and MUMPS solve it. Open for the author (Task 12 go/no-go).
+_GAMG_BREAKDOWN = {"CHD0033401"}
+
+
+def _cases():
+    from petsc4py import PETSc
+
+    for case in COBIVECOX_CASES:
+        marks = []
+        if case in _GAMG_BREAKDOWN:
+            reason = "CG+GAMG breaks down on the free-wall trajectory solve (open decision)"
+            marks.append(pytest.mark.xfail(raises=PETSc.Error, strict=True, reason=reason))
+        yield pytest.param(case, marks=marks)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", list(_cases()))
+def test_reference_rt_ab(_reference_root, case):
+    """CobivecoX rt and ab on all reference cases: finite everywhere and in range; the error
+    statistics against the reference are printed (thresholds are set at the go/no-go)."""
+    from cardiac_coordinates import datasets, inputs
+    from cardiac_coordinates.compare import coordinates_for_case, region_stats
+
+    comm = MPI.COMM_WORLD
+    zip_path, root = _reference_root
+    if comm.rank == 0 and not os.path.isdir(os.path.join(root, case)):
+        datasets.extract_case(zip_path, case, root)
+    comm.barrier()
+    case_dir = os.path.join(root, case)
+    mesh, ffun, markers = inputs.from_cobiveco_folder(case_dir, comm, case=case)
+    ours = coordinates_for_case(mesh, ffun, markers)
+
+    for k in ("rt", "rtSin", "rtCos", "ab", "bridge"):
+        assert np.all(np.isfinite(ours[k])), k
+    bridge = ours["bridge"]
+    assert set(np.unique(bridge)) == {0.0, 1.0, 2.0}
+    vent = bridge == 0
+    assert np.all((ours["rt"][vent] >= 0) & (ours["rt"][vent] <= 1))
+    assert np.all((ours["ab"][vent] >= 0) & (ours["ab"][vent] <= 1))
+    assert np.all(np.abs(ours["rtSin"]) <= 1) and np.all(np.abs(ours["rtCos"]) <= 1)
+    assert np.allclose(ours["rtSin"][~vent], np.sin(2 * np.pi * ours["rt"][~vent]))
+    # bridges: the code's scaling, not clipped: rt = 1 + (1 - ratio)/2, ab = 1 + ratio/2 with
+    # ratio in [0, 1] up to the trajectory-distance error near the cuts
+    for k in ("rt", "ab"):
+        v = ours[k][~vent]
+        assert np.median(v) > 1.0 and np.median(v) < 1.5, k
+        assert np.all((v > 0.5) & (v < 2.0)), (k, v.min(), v.max())
+    if comm.rank != 0:
+        return
+    stats = region_stats(ours, os.path.join(case_dir, "result.vtu"), mesh_h=ours["h"])
+    print(f"\nCX {case} nv={len(bridge)} label mismatches={stats['label_mismatch']}")
+    for region in ("ventricles", "lv_bridge", "rv_bridge"):
+        for k in ("rt", "ab"):
+            print(f"  {region:10s} {k:2s} {_fmt(stats[region][k])}")

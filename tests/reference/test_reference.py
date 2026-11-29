@@ -16,7 +16,7 @@ def stats(reference_zip):
 
     def get(case):
         if case not in cache:
-            cache[case] = compare_case(reference_zip, case, MPI.COMM_WORLD)
+            cache[case] = compare_case(reference_zip, case, MPI.COMM_WORLD, cobivecox=False)
         return cache[case]
 
     return get

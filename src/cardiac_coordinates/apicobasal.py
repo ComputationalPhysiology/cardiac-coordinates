@@ -54,6 +54,7 @@ from .transventricular import boundary_dofs
 __all__ = [
     "Curves",
     "apicobasal",
+    "apicobasal_on",
     "contour_curves",
     "extrapolate",
     "rt_cos_values",
@@ -73,6 +74,7 @@ SPLINE_MISFIT = 5e-4  #: spline misfit, relative to the distance from the mean a
 SPLINE_APEX_WEIGHT = 100.0  #: spline weight of the apex point
 DUPLICATE_TOL = 1e-4  #: points closer than this (times the mean edge length) are merged
 LAMBDA_FACTOR = 1.58  #: initial lambda = 1.58 hwhm^4 (MATLAB: 1.58 hwhm^3.57, see `extrapolate`)
+LAMBDA_EXPONENT = 4.0  #: the exponent of hwhm in the initial lambda (MATLAB: 3.57, not scale-free)
 SECANT_MAXIT = 300  #: secant.m default
 BARY_TOL = 1e-10  #: a point is in a cell when all its barycentric coordinates are >= -BARY_TOL
 _counter = itertools.count()
@@ -548,7 +550,7 @@ def extrapolate(
     ab.array[:] = values[cKDTree(points).query(x)[1]] if len(x) else 0.0
 
     hwhm = float(np.mean(lengths)) / 100.0
-    lam0 = ncl / im.size_global * LAMBDA_FACTOR * hwhm**4
+    lam0 = ncl / im.size_global * LAMBDA_FACTOR * hwhm**LAMBDA_EXPONENT
     misfit = ab_extrap_smooth / 100.0
 
     opts = default_petsc_options() if petsc_options is None else dict(petsc_options)
@@ -631,24 +633,64 @@ def apicobasal(
 
     The apex point of each contour surface part is its minimum of the apicobasal Laplace
     solution, as in MATLAB; ``axes.apex`` only breaks ties. Returns ``ab`` (P1) clipped to
-    [0, 1]. ``info``: see `extrapolate` (the lambda search), plus ``num_curves``.
+    [0, 1]. ``info``: see `extrapolate` (the lambda search), plus ``num_curves``. The base of
+    `apicobasal_on` is BASE.
     """
     if b.base is None:
         raise ValueError("the apicobasal coordinate needs BASE")
+    return apicobasal_on(
+        V,
+        transmural.tm,
+        rotational.ab_laplace,
+        rotational.rt_sin,
+        rotational.rt_cos,
+        boundary_dofs(V, ffun, [b.base]),
+        axes.apex,
+        ab_extrap_smooth=ab_extrap_smooth,
+        petsc_options=petsc_options,
+        info=info,
+    )
+
+
+def apicobasal_on(
+    V: dolfinx.fem.FunctionSpace,
+    tm: dolfinx.fem.Function,
+    ab_laplace: dolfinx.fem.Function,
+    rt_sin: dolfinx.fem.Function,
+    rt_cos: dolfinx.fem.Function,
+    base_dofs: np.ndarray,
+    apex: np.ndarray,
+    ab_extrap_smooth: float = 0.25,
+    petsc_options: dict | None = None,
+    info: dict | None = None,
+    misfit_base_dofs: np.ndarray | None = None,
+) -> dolfinx.fem.Function:
+    """Apicobasal coordinate on the P1 space ``V`` of any mesh (the whole mesh, or a submesh such
+    as the CobivecoX ventricles), given its fields and boundary sets. Collective.
+
+    ``base_dofs``: local dofs (owned and ghost, the same on every rank) where the extrapolation
+    pulls ``ab`` to 1 (MATLAB ``baseIds``). ``misfit_base_dofs`` (default ``base_dofs``): the
+    vertices whose mean, with the mean apex point, sets the spline misfit (MATLAB: surface class
+    1). ``apex``: the heart's apex point (ties of the apex point per contour surface part).
+    Returns ``ab`` (P1) clipped to [0, 1].
+    """
     comm = V.mesh.comm
     h = mean_edge_length(V.mesh)
-    values = _global_values(V, rotational.ab_laplace, rotational.rt_sin, rotational.rt_cos)
-    surfaces = _contour_surfaces(V, transmural.tm, values)
-    curves = contour_curves(surfaces, h, axes.apex)
+    values = _global_values(V, ab_laplace, rt_sin, rt_cos)
+    surfaces = _contour_surfaces(V, tm, values)
+    curves = contour_curves(surfaces, h, apex)
 
-    base = boundary_dofs(V, ffun, [b.base])
+    base = np.asarray(base_dofs, dtype=np.int32)
+    mbase = base if misfit_base_dofs is None else np.asarray(misfit_base_dofs, dtype=np.int32)
     n = V.dofmap.index_map.size_local
     x = V.tabulate_dof_coordinates()[:n]
-    owned_base = base[base < n]
-    nbase = comm.allreduce(int(owned_base.size))
-    if nbase == 0:
-        raise ValueError("no BASE vertices")
-    base_mean = comm.allreduce(x[owned_base].sum(axis=0)) / nbase
+    if comm.allreduce(int(np.sum(base < n))) == 0:
+        raise ValueError("no base vertices")
+    owned_mbase = mbase[mbase < n]
+    nmbase = comm.allreduce(int(owned_mbase.size))
+    if nmbase == 0:
+        raise ValueError("no vertices for the spline misfit (BASE)")
+    base_mean = comm.allreduce(x[owned_mbase].sum(axis=0)) / nmbase
     spline_misfit = SPLINE_MISFIT * float(
         np.linalg.norm(base_mean - curves.apex_points.mean(axis=0))
     )

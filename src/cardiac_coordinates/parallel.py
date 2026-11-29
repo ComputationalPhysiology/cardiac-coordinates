@@ -8,16 +8,23 @@ from mpi4py import MPI
 
 import dolfinx
 import numpy as np
+from scipy.spatial import cKDTree
 
 __all__ = [
+    "TIE_RTOL",
     "Submesh",
     "gather",
     "global_dofs",
     "mean_edge_length",
+    "nearest",
     "num_dofs",
     "or_reduce",
+    "owned_to_ghosts",
     "submesh",
 ]
+
+#: distances within this relative tolerance of the nearest one are ties (see `nearest`)
+TIE_RTOL = 1e-9
 
 
 def num_dofs(V: dolfinx.fem.FunctionSpace) -> int:
@@ -117,3 +124,43 @@ def mean_edge_length(mesh: dolfinx.mesh.Mesh) -> float:
     total = mesh.comm.allreduce(float(length.sum()))
     count = mesh.comm.allreduce(int(n_owned))
     return total / count
+
+
+def nearest(points: np.ndarray, queries: np.ndarray, k: int = 16) -> np.ndarray:
+    """Index of the nearest of ``points`` for each query point, ties to the lowest index.
+
+    MATLAB ``knnsearch`` returns the first of equally near points. Meshes made on a regular
+    lattice (such as the CobivecoX reference meshes) have many exact ties, and the coordinates of a
+    vertex can differ in the last bits between partitions (and between owner and ghost, see
+    `owned_to_ghosts`): distances within `TIE_RTOL` of the nearest one are ties, and ``points``
+    must be in a partition-independent order for a partition-independent result.
+    """
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    queries = np.asarray(queries, dtype=float).reshape(-1, 3)
+    if len(queries) == 0 or len(points) == 0:
+        return np.empty(0, dtype=np.int64)
+    k = min(k, len(points))
+    tree = cKDTree(points)
+    d, idx = tree.query(queries, k=k)
+    d, idx = d.reshape(len(queries), k), idx.reshape(len(queries), k)
+    radius = d[:, :1] * (1.0 + TIE_RTOL) + 1e-300
+    tied = d <= radius
+    out = np.where(tied, idx, np.iinfo(np.int64).max).min(axis=1)
+    # more ties than k (rare): every point within the tie radius
+    for q in np.flatnonzero(tied.all(axis=1) & (k < len(points))):
+        out[q] = min(tree.query_ball_point(queries[q], float(radius[q, 0])))
+    return out.astype(np.int64)
+
+
+def owned_to_ghosts(V: dolfinx.fem.FunctionSpace, owned: np.ndarray) -> np.ndarray:
+    """Values given on the owned dofs, completed on the ghosts with the owners' values.
+
+    Ghost coordinates from ``tabulate_dof_coordinates`` can differ from the owner's in the last
+    bits (most ghosts of a reference mesh on two ranks), so a geometric query (nearest point,
+    distance) must be made for the owned dofs only and sent to the ghosts.
+    """
+    im = V.dofmap.index_map
+    vec = dolfinx.la.vector(im, 1, dtype=np.float64)
+    vec.array[: im.size_local] = np.asarray(owned, dtype=np.float64)[: im.size_local]
+    vec.scatter_forward()
+    return vec.array.copy()
