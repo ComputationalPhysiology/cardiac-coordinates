@@ -1,5 +1,6 @@
 import os
 import time
+import warnings
 
 from mpi4py import MPI
 
@@ -24,7 +25,15 @@ def _run(mesh, ffun, markers, variant="cobiveco", petsc_options=None):
     t = transmural(V, ffun, b, s, variant, petsc_options)
     ax = heart_axes(V, ffun, b, s, variant)
     r = rotational(V, ffun, b, s, t, ax, petsc_options)
-    ab = apicobasal(V, ffun, b, t, r, ax, petsc_options=petsc_options)
+    # On the coarse BiV ellipsoids the lambda search cannot reach the misfit target and falls back
+    # to the initial lambda with a warning (MATLAB's catch; docs/differences.md): expected here.
+    # Any other warning is passed on.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ab = apicobasal(V, ffun, b, t, r, ax, petsc_options=petsc_options)
+    for w in caught:
+        if not str(w.message).startswith("Optimization of lambda failed"):
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
     return V, b, s, t, ax, r, ab
 
 

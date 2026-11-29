@@ -57,6 +57,7 @@ from .markers import Boundaries
 from .parallel import (
     TIE_RTOL,
     Submesh,
+    dof_coordinates,
     gather,
     global_dofs,
     nearest,
@@ -123,7 +124,7 @@ def _owned_points(V: dolfinx.fem.FunctionSpace, mask: np.ndarray, *values: np.nd
     sorted by coordinates (a partition-independent order)."""
     n = V.dofmap.index_map.size_local
     own = np.flatnonzero(mask[:n])
-    x = V.tabulate_dof_coordinates()[:n]
+    x = dof_coordinates(V)[:n]
     comm = V.mesh.comm
     pts = gather(comm, x[own]).reshape(-1, 3)
     order = np.lexsort(pts.T[::-1])
@@ -146,7 +147,7 @@ def flag_components(
     cd = V.dofmap.list
     gd = global_dofs(V).astype(np.int64)
     n = V.dofmap.index_map.size_local
-    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    x = dof_coordinates(V)[: num_dofs(V)]
     flags = np.asarray(flags, dtype=bool)
     own = np.flatnonzero(flags[:n])
     g = gather(comm, gd[own])
@@ -196,7 +197,7 @@ def extrapolate_from(
     comm = V.mesh.comm
     n = V.dofmap.index_map.size_local
     gd = global_dofs(V).astype(np.int64)
-    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    x = dof_coordinates(V)[: num_dofs(V)]
     target = np.asarray(target, dtype=bool)
     own = np.flatnonzero(target[:n])
     pts = gather(comm, x[own]).reshape(-1, 3)
@@ -231,8 +232,9 @@ def _bary_values(sm: Submesh, pts: np.ndarray, values: list[np.ndarray], k: int 
     cen = np.full((npts, 3), np.inf)
     val = np.zeros((npts, nval))
     if owned.size:
-        xs = Vs.tabulate_dof_coordinates()[: num_dofs(Vs)]
-        mid = dolfinx.mesh.compute_midpoints(mesh, tdim, owned)
+        xs = dof_coordinates(Vs)[: num_dofs(Vs)]
+        # centroids independent of the local vertex order of a cell (sorted before summing)
+        mid = np.sort(xs[Vs.dofmap.list[owned]], axis=1).sum(axis=1) / Vs.dofmap.list.shape[1]
         kk = min(k, owned.size)
         d, idx = cKDTree(mid).query(pts, k=kk)
         d, idx = d.reshape(npts, kk), idx.reshape(npts, kk)
@@ -290,7 +292,7 @@ def _nearest_class(V, surface_class: np.ndarray, query: np.ndarray) -> np.ndarra
     out = np.zeros(n)
     q = np.flatnonzero(query[:n])
     if q.size and len(pts):
-        x = V.tabulate_dof_coordinates()[:n]
+        x = dof_coordinates(V)[:n]
         out[q] = cls[nearest(pts, x[q])]
     return np.rint(owned_to_ghosts(V, out)).astype(np.int8)
 

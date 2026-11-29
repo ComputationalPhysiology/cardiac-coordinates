@@ -24,6 +24,7 @@ from .axes import HeartAxes
 from .markers import Boundaries
 from .parallel import (
     Submesh,
+    dof_coordinates,
     gather,
     global_dofs,
     nearest,
@@ -199,9 +200,10 @@ def _apex_dofs(
         ib = np.array([pos[int(g)] for g in b], dtype=np.int64)
         graph = coo_matrix((np.ones(len(ia)), (ia, ib)), shape=(len(cg), len(cg)))
         _, comp = connected_components(graph, directed=False)
+        # ties (exact on near-regular meshes) by the exact coordinates, not the global index
         d = np.linalg.norm(cx - apex, axis=1)
-        nearest = np.lexsort((cg, d))[0]
-        keep = cg[comp == comp[nearest]]
+        first = np.lexsort((cx[:, 2], cx[:, 1], cx[:, 0], d))[0]
+        keep = cg[comp == comp[first]]
         return np.flatnonzero(np.isin(gd, keep)).astype(np.int32)
     ridge = np.flatnonzero(labels > 0)
     if base is not None:
@@ -210,7 +212,7 @@ def _apex_dofs(
     if len(pg) == 0:
         raise ValueError("no ridge vertices")
     d = np.linalg.norm(px - apex, axis=1)
-    best = pg[np.lexsort((pg, d))[0]]
+    best = pg[np.lexsort((px[:, 2], px[:, 1], px[:, 0], d))[0]]
     return np.flatnonzero(gd == best).astype(np.int32)
 
 
@@ -353,7 +355,7 @@ def rotational_on(
     """
     mesh = V.mesh
     tdim = mesh.topology.dim
-    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    x = dof_coordinates(V)[: num_dofs(V)]
 
     # septal volume, free wall and the ridge between them
     sept_cells, _, _ = septal_volume(V, ridge_laplace)

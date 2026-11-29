@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import dolfinx
 import numpy as np
 
-from .parallel import gather, global_dofs, num_dofs
+from .parallel import dof_coordinates, gather, global_dofs
 
 __all__ = ["Surface", "boundary_surface", "facets_surface", "vertex_to_dof"]
 
@@ -68,7 +68,7 @@ def facets_surface(V: dolfinx.fem.FunctionSpace, facets: np.ndarray) -> Surface:
         verts = np.empty((0, 3), dtype=np.int32)
     dofs = vertex_to_dof(V)[verts]
     g = global_dofs(V)
-    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    x = dof_coordinates(V)
 
     tri_global = gather(mesh.comm, g[dofs].reshape(-1, 3).astype(np.int64))
     local = np.unique(dofs)

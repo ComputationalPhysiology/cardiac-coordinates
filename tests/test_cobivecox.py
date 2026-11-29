@@ -123,6 +123,19 @@ def test_owned_to_ghosts():
     assert np.array_equal(out, g)
 
 
+@pytest.mark.mpi
+def test_dof_coordinates_exact():
+    """Exact input coordinates: equal to the pushed-forward ones up to round-off, and the ghosts
+    carry the owner's coordinates bit for bit (tabulate_dof_coordinates does not guarantee that)."""
+    from cardiac_coordinates.parallel import dof_coordinates, owned_to_ghosts
+
+    _, V = _cube(5)
+    x = dof_coordinates(V)
+    assert np.allclose(x, V.tabulate_dof_coordinates()[: num_dofs(V)], atol=1e-14)
+    for j in range(3):
+        assert np.array_equal(owned_to_ghosts(V, x[:, j]), x[:, j])
+
+
 # --- reference cases (slow) --------------------------------------------------------------------
 
 

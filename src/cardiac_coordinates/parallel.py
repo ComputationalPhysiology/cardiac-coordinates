@@ -13,6 +13,7 @@ from scipy.spatial import cKDTree
 __all__ = [
     "TIE_RTOL",
     "Submesh",
+    "dof_coordinates",
     "gather",
     "global_dofs",
     "mean_edge_length",
@@ -164,3 +165,23 @@ def owned_to_ghosts(V: dolfinx.fem.FunctionSpace, owned: np.ndarray) -> np.ndarr
     vec.array[: im.size_local] = np.asarray(owned, dtype=np.float64)[: im.size_local]
     vec.scatter_forward()
     return vec.array.copy()
+
+
+def dof_coordinates(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
+    """Exact coordinates of the P1 dofs (owned and ghost), (n, 3).
+
+    Taken from ``mesh.geometry.x`` (the input coordinates, copied bit for bit to every rank)
+    through the cell dofmaps: a P1 cell's dofs and the first geometry nodes of the cell are its
+    vertices in the same order, also on higher-order meshes. ``tabulate_dof_coordinates`` instead
+    pushes the reference points forward, which leaves last-bit noise that depends on the cell (so
+    on the partition), and breaks exact ties differently on different numbers of ranks.
+    """
+    mesh = V.mesh
+    cd = V.dofmap.list
+    gd = mesh.geometry.dofmaps[0][:, : cd.shape[1]]
+    out = np.full((num_dofs(V), 3), np.nan)
+    gx = mesh.geometry.x
+    out[cd.ravel(), : gx.shape[1]] = gx[gd.ravel(), :3]
+    if np.isnan(out).any():
+        raise RuntimeError("a P1 dof without a cell")
+    return out
