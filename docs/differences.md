@@ -131,10 +131,15 @@ deliberate deviation of this port, is recorded here.
   row-sum lumped P1 mass (cell volume / 4 per vertex) and the stiffness is the P1 stiffness matrix (equal to
   `-cotmatrix`); `L'L = K diag(1/m^2) K` is formed with PETSc `matMult`.
 - Initial lambda: MATLAB `1.58 * hwhm^3.57` (an empirical fit, in millimetres) times
-  `numel(abSmoothCl)/numel(ab)`. `lambda L'L` must not change under scaling of the mesh (`L'L` scales as
-  length^-4), so this port uses `1.58 * hwhm^4`. In millimetres the two agree within the factor `hwhm^0.43`
-  (about 0.9 to 1.0 for hwhm of 0.8 to 1 mm). Only the start of the secant search changes; its root is the
-  same.
+  `numel(abSmoothCl)/numel(ab)`, with `hwhm = mean(abLength)/100`. `lambda L'L` must not change under
+  scaling of the mesh (`L'L` scales as length^-4), so this port uses `1.58 * hwhm^4`, which is larger by the
+  factor `hwhm^0.43` (in millimetres). When the secant search converges, only its start changes and the
+  root (the lambda meeting the misfit target) is the same: this is the case on the flat-base examples
+  `geo1`/`geo2` (hwhm 1.12 and 1.09 mm, factor 1.05 and 1.04). When it does not converge, the initial
+  lambda is the result, and the exponent changes the final `ab`. This happens on the BiV ellipsoids and on
+  all ten CobivecoX cases run as Cobiveco, where the measured hwhm is 1.98 to 4.17 mm (mean curve lengths
+  198 to 417 mm, inflated by the zigzag curves near the base, see below), so lambda is 1.34 to 1.85 times
+  MATLAB's there. The formula is kept pending the author's decision (Task 12 go/no-go).
 - Solver: MATLAB `pcg` with `ichol` (tol 1e-8, maxit 3000) warm-started from the previous solution; here
   PETSc with the package defaults (CG + GAMG, rtol 1e-10) or `petsc_options`, also warm-started. A
   non-positive lambda from the secant raises, which (as an `ichol` failure in MATLAB would) falls back to the

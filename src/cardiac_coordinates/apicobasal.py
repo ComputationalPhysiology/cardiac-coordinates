@@ -503,8 +503,11 @@ def extrapolate(
     As MATLAB: ``eta = (numel(abSmoothCl)/numel(baseIds))^2``, ``hwhm = mean(abLength)/100``,
     initial ``lambda = numel(abSmoothCl)/numel(ab) * 1.58 * hwhm^4`` (MATLAB: ``hwhm^3.57``, an
     empirical fit in millimetres; with the exponent 4, ``lambda L'L`` is invariant under scaling
-    of the mesh, and in millimetres both agree within a factor ``hwhm^0.43``, about 0.9 for the
-    usual hwhm of about 0.8 mm; only the start of the secant changes), secant from
+    of the mesh; in millimetres it is larger by the factor ``hwhm^0.43``. If the secant converges
+    (e.g. Cobiveco's geo1/geo2, factor 1.04-1.05) only its start changes; if it does not, the
+    initial lambda is the result and the exponent changes ``ab``: on the CobivecoX cases run as
+    Cobiveco, hwhm is 2.0-4.2 mm and lambda 1.34-1.85 times MATLAB's, see docs/differences.md),
+    secant from
     ``(0.1 lambda, lambda)`` on ``rms(M ab - abSmoothCl) - ab_extrap_smooth/100`` with tolerance
     ``1e-2 * ab_extrap_smooth/100``, warm-started solves. If the search fails (an error, or a
     non-positive lambda), the initial lambda is used, as MATLAB's ``catch``.
