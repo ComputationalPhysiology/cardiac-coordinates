@@ -88,6 +88,69 @@ def biv_fine_serial(_biv_fine_geo):
     return geo.mesh, geo.ffun, _facet_markers(geo)
 
 
+# biv_fine (char_length 0.25) with geometry degree 1 and 2, meshed once with gmsh 4.15.2 and
+# published as a release asset: other gmsh versions give a slightly different mesh, and
+# test_compute_p2_mesh's masks are measured on this one.
+PINNED_MESHES_URL = (
+    "https://github.com/ComputationalPhysiology/cardiac-coordinates/releases/download/"
+    "test-data-v1/biv_fine_meshes.tar.gz"
+)
+PINNED_MESHES_SIZE = 1_655_738
+PINNED_MESHES_SHA256 = "4fd1a9cbcc2a1f6b3c5bf1646cba6f0aabab4a46400c687e21bc6f61564f1a98"
+
+
+def _pinned_meshes_archive():
+    """Path of the pinned-mesh archive in ``~/.cache/cardiac-coordinates``, downloaded once and
+    checked for size and sha256. Skips when it cannot be downloaded, except on CI (``CI`` set),
+    where a missing archive is an error rather than a silently skipped test."""
+    import hashlib
+    import urllib.request
+    from pathlib import Path
+
+    def check(p):
+        data = p.read_bytes()
+        if (
+            len(data) != PINNED_MESHES_SIZE
+            or hashlib.sha256(data).hexdigest() != PINNED_MESHES_SHA256
+        ):
+            raise ValueError(f"{p}: size or sha256 differs from the pinned biv_fine meshes")
+
+    target = Path.home() / ".cache" / "cardiac-coordinates" / "biv_fine_meshes.tar.gz"
+    if not target.is_file():
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_suffix(".part")
+            urllib.request.urlretrieve(PINNED_MESHES_URL, part)  # noqa: S310 (fixed https URL)
+            check(part)
+            part.replace(target)
+        except Exception as e:
+            if os.environ.get("CI"):
+                raise
+            pytest.skip(f"pinned biv_fine meshes not available: {e}")
+    check(target)
+    return target
+
+
+@pytest.fixture(scope="session")
+def biv_fine_pinned_pair(tmp_path_factory):
+    """The pinned biv_fine meshes, serial: ((mesh, ffun, markers) for degree 1, the same for
+    degree 2)."""
+    import tarfile
+
+    from cardiac_geometries import utils
+
+    if MPI.COMM_WORLD.size > 1:
+        pytest.skip("serial comparison")
+    outdir = tmp_path_factory.mktemp("biv_fine_pinned")
+    with tarfile.open(_pinned_meshes_archive()) as t:
+        t.extractall(outdir, filter="data")
+    out = []
+    for name in ("biv_fine.msh", "biv_fine_p2.msh"):
+        geo = utils.gmsh2dolfin(comm=MPI.COMM_SELF, msh_file=outdir / name)
+        out.append((geo.mesh, geo.ffun, _facet_markers(geo)))
+    return tuple(out)
+
+
 @pytest.fixture(scope="session")
 def biv_fine_p2(_biv_fine_geo, tmp_path_factory):
     """The `biv_fine` BiV with geometry degree 2 (the same vertices plus mid-edge nodes)."""
