@@ -106,6 +106,7 @@ print(loaded.variant, loaded.version, loaded.regions[0].name)
 # mpirun -n 4 cardiac-coordinates cobivecox_data/CHD4918401 -o CHD4918401.vtkhdf --regions
 # ```
 #
-# Options that take values (`--names`, `--fiber-methods`, `--petsc-option`, ...) accept one or
-# more `KEY=VALUE` items, so put them after the input. PETSc option keys are written without the
-# leading dash, e.g. `--petsc-option ksp_type=cg pc_type=hypre`. See `cardiac-coordinates --help`.
+# The options `--names`, `--fiber-methods`, `--petsc-option` and `--trajectory-petsc-option` take
+# one item each and can be repeated, before or after the input. PETSc options are `KEY=VALUE`
+# without the leading dash, e.g. `--petsc-option ksp_type=cg --petsc-option pc_type=hypre`. See
+# `cardiac-coordinates --help`.

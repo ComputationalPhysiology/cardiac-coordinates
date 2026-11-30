@@ -69,10 +69,13 @@ def test_cli_flat_file(biv_flat, shared_tmp):
     markers["RV"] = markers.pop("RV_ENDO")
     mfile = _write_json(shared_tmp / "m.json", markers)
     out = shared_tmp / "out.vtkhdf"
-    argv = [str(path), "-o", str(out), "--markers", str(mfile)]
-    argv += ["--names", "lv_endo=LV", "rv_endo=RV", "--fiber-methods", "bayer"]
-    argv += ["--petsc-option", "ksp_rtol=1e-12", "ksp_type=cg", "pc_type=gamg"]
-    argv += ["--trajectory-petsc-option", "ksp_type=preonly", "pc_type=lu"]
+    # the repeatable options before INPUT, one item per flag
+    argv = ["--names", "lv_endo=LV", "--names", "rv_endo=RV", "--fiber-methods", "bayer"]
+    argv += ["--petsc-option", "ksp_rtol=1e-12", "--petsc-option", "ksp_type=cg"]
+    argv += ["--petsc-option", "pc_type=gamg"]
+    argv += ["--trajectory-petsc-option", "ksp_type=preonly"]
+    argv += ["--trajectory-petsc-option", "pc_type=lu"]
+    argv += [str(path), "-o", str(out), "--markers", str(mfile)]
     assert main(argv) == 0
 
     mesh, ffun, m = read(path, comm, markers=mfile)
@@ -307,3 +310,60 @@ def test_cli_regions_bad_arguments(biv_flat, shared_tmp, capsys):
         main(base + ["--regions", "--levels", "long-axis"])
     assert e.value.code == 2
     capsys.readouterr()
+
+
+LIST_OPTIONS = [
+    "--names", "lv_endo=LV", "--names", "rv_endo=RV",
+    "--fiber-methods", "bayer", "--fiber-methods", "doste",
+    "--petsc-option", "ksp_type=cg", "--petsc-option", "pc_type=gamg",
+    "--trajectory-petsc-option", "ksp_type=preonly",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("where", ["before", "after"])
+def test_list_options_before_or_after_input(where):
+    """The repeatable options work before and after INPUT (they do not take INPUT as an item)."""
+    from cardiac_coordinates.cli import build_parser
+
+    io = ["heart.vtkhdf", "-o", "out.vtkhdf"]
+    argv = LIST_OPTIONS + io if where == "before" else io + LIST_OPTIONS
+    args = build_parser().parse_args(argv)
+    assert str(args.input) == "heart.vtkhdf" and str(args.output) == "out.vtkhdf"
+    assert args.names == ["lv_endo=LV", "rv_endo=RV"]
+    assert args.fiber_methods == ["bayer", "doste"]
+    assert args.petsc_option == ["ksp_type=cg", "pc_type=gamg"]
+    assert args.trajectory_petsc_option == ["ksp_type=preonly"]
+
+
+def test_list_options_defaults():
+    from cardiac_coordinates.cli import build_parser
+
+    args = build_parser().parse_args(["heart.vtkhdf", "-o", "out.vtkhdf"])
+    assert args.names is None and args.fiber_methods == []
+    assert args.petsc_option is None and args.trajectory_petsc_option is None
+
+
+def test_fiber_methods_from_result():
+    from cardiac_coordinates import cli, result
+
+    assert cli.FIBER_METHODS is result.FIBER_METHODS
+
+
+@pytest.mark.mpi
+def test_cli_bridge_path_error(biv_flat, shared_tmp, capsys, monkeypatch):
+    """A failed bridge path search ends with exit code 2 and its actionable message."""
+    import cardiac_coordinates.cli as cli
+    from cardiac_coordinates.bridges import BridgePathError
+
+    message = "LV bridge: no graph vertex ...; refine or re-mesh"
+
+    def fail(*args, **kwargs):
+        raise BridgePathError(message)
+
+    monkeypatch.setattr(cli, "compute", fail)
+    path = _write(shared_tmp, biv_flat)
+    mfile = str(_write_json(shared_tmp / "m.json", _markers_json(biv_flat)))
+    code, err = _bad([str(path), "-o", str(shared_tmp / "o.vtkhdf"), "--markers", mfile], capsys)
+    assert code == 2
+    if MPI.COMM_WORLD.rank == 0:
+        assert message in err and "Traceback" not in err

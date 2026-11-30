@@ -3,9 +3,14 @@
 ::
 
     cardiac-coordinates INPUT -o OUTPUT [--backend vtkhdf] [--variant cobiveco|cobivecox]
-        [--markers FILE] [--names KEY=NAME ...] [--fiber-methods bayer doste]
+        [--markers FILE] [--names KEY=NAME] [--fiber-methods bayer|doste]
         [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
-        [--petsc-option KEY=VALUE ...] [--trajectory-petsc-option KEY=VALUE ...]
+        [--petsc-option KEY=VALUE] [--trajectory-petsc-option KEY=VALUE]
+
+``--names``, ``--fiber-methods``, ``--petsc-option`` and ``--trajectory-petsc-option`` take one
+item each and can be repeated, before or after INPUT. PETSc options are ``KEY=VALUE`` without the
+leading dash (``--petsc-option ksp_type=cg``; argparse reads ``-ksp_type=cg`` as an option of its
+own, while ``--petsc-option=-ksp_type=cg`` works).
 
 INPUT is a file io4dolfinx reads (`inputs.read`) or a folder in the authors' Cobiveco/CobivecoX
 layout (`inputs.from_cobiveco_folder`). Runs under ``mpirun``; only rank 0 prints. Bad input
@@ -30,7 +35,7 @@ from . import __version__
 from .inputs import SUFFIX_BACKENDS, from_cobiveco_folder, infer_backend, read
 from .io import BACKENDS, save
 from .regions import regions
-from .result import compute
+from .result import FIBER_METHODS, compute
 
 __all__ = ["build_parser", "main", "parse_option"]
 
@@ -38,7 +43,6 @@ __all__ = ["build_parser", "main", "parse_option"]
 OUTPUT_BACKENDS = BACKENDS + tuple(f"{b}-serial" for b in BACKENDS)
 #: output backend by suffix when ``--backend`` is not given (else VTKHDF)
 OUTPUT_SUFFIXES = {".bp": "adios2", ".h5": "h5py"}
-FIBER_METHODS = ("bayer", "doste")
 
 
 class InputError(ValueError):
@@ -140,10 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
     inp.add_argument("--case", help="case name in an authors' folder (default: from the files)")
     inp.add_argument(
         "--names",
-        nargs="+",
+        action="append",
         metavar="KEY=NAME",
-        help="remap marker names, e.g. lv_endo=LV rv_endo=RV (keys: lv_endo, rv_endo, epi, "
-        "base, mv, av, tv, pv)",
+        help="remap a marker name, e.g. --names lv_endo=LV --names rv_endo=RV (repeatable; keys: "
+        "lv_endo, rv_endo, epi, base, mv, av, tv, pv)",
     )
 
     comp = p.add_argument_group("computation")
@@ -154,10 +158,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     comp.add_argument(
         "--fiber-methods",
-        nargs="+",
+        action="append",
         choices=FIBER_METHODS,
         default=[],
-        help="also solve the Laplace problems of these rule-based fiber methods",
+        help="also solve the Laplace problems of this rule-based fiber method (repeatable)",
     )
     comp.add_argument(
         "--regions",
@@ -179,16 +183,18 @@ def build_parser() -> argparse.ArgumentParser:
     solver = p.add_argument_group("solvers")
     solver.add_argument(
         "--petsc-option",
-        nargs="+",
+        action="append",
         metavar="KEY=VALUE",
-        help="PETSc options of the Laplace and extrapolation solves (replace the defaults); "
-        "values true/false, ints and floats are converted, others are strings",
+        help="a PETSc option of the Laplace and extrapolation solves, without the leading dash, "
+        "e.g. --petsc-option ksp_type=cg (repeatable; replace the defaults); values true/false, "
+        "ints and floats are converted, others are strings",
     )
     solver.add_argument(
         "--trajectory-petsc-option",
-        nargs="+",
+        action="append",
         metavar="KEY=VALUE",
-        help="PETSc options of the trajectory-distance solves (replace the defaults)",
+        help="a PETSc option of the trajectory-distance solves, without the leading dash "
+        "(repeatable; replace the defaults)",
     )
     return p
 
