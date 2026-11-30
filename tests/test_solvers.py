@@ -6,6 +6,7 @@ import pytest
 
 from cardiac_coordinates.solvers import (
     default_petsc_options,
+    default_trajectory_petsc_options,
     laplace,
     normalized_gradient,
     trajectory_distance,
@@ -47,6 +48,12 @@ def test_default_options():
     o = default_petsc_options()
     assert o["ksp_type"] == "cg" and o["pc_type"] == "gamg"
     assert o["ksp_rtol"] == 1e-10 and o["ksp_error_if_not_converged"] is True
+
+
+def test_default_trajectory_options():
+    o = default_trajectory_petsc_options()
+    assert o["ksp_type"] == "preonly" and o["pc_type"] == "lu"
+    assert o["pc_factor_mat_solver_type"] == "mumps" and o["ksp_error_if_not_converged"] is True
 
 
 def test_laplace_slab():
@@ -209,3 +216,33 @@ def test_trajectory_regularization():
     assert np.abs(d.x.array[:n] - x[:n, 0]).max() < 1e-2
     d = trajectory_distance(V, T, half, petsc_options=DIRECT, regularization=1e-8)
     assert np.abs(d.x.array[:n] - x[:n, 0]).max() < 1e-6
+
+
+def _rotated_distance(comm):
+    """Trajectory distance (package defaults) along a rotating, partly degenerate field on the
+    warped box, from the x = 0 face, with the rotational regularisation; (coordinates, values)
+    of the owned vertices gathered on every rank."""
+    from cardiac_coordinates.parallel import dof_coordinates, gather
+    from cardiac_coordinates.rotational import TRAJECTORY_REGULARIZATION
+
+    mesh, V = _warped_box(comm)
+    T = normalized_gradient(_split_field(V))
+    x = dof_coordinates(V)
+    n = V.dofmap.index_map.size_local
+    zero = np.flatnonzero(np.isclose(x[:, 0], 0.0)).astype(np.int32)
+    d = trajectory_distance(V, T, zero, regularization=TRAJECTORY_REGULARIZATION)
+    return gather(comm, x[:n]), gather(comm, d.x.array[:n])
+
+
+@pytest.mark.mpi
+def test_trajectory_distance_partition_independent():
+    """With the default (direct) trajectory solve, 1 and N ranks agree to round-off (measured
+    7e-13 on 2 and 4 ranks). The bound 1e-10 (stricter than the 1e-8 asked for) also catches a
+    return to CG + GAMG, which differs by 2.5e-9 here."""
+    from scipy.spatial import cKDTree
+
+    x, d = _rotated_distance(MPI.COMM_WORLD)
+    x1, d1 = _rotated_distance(MPI.COMM_SELF)
+    dist, idx = cKDTree(x1).query(x)
+    assert dist.max() < 1e-12
+    assert np.abs(d - d1[idx]).max() < 1e-10

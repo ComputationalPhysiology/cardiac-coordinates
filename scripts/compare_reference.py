@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 from mpi4py import MPI
@@ -21,12 +22,28 @@ from mpi4py import MPI
 from cardiac_coordinates import datasets
 from cardiac_coordinates.compare import compare_case
 
-#: ``--solver``: PETSc options for every solve (``default``: the package defaults)
-SOLVERS: dict[str, dict | None] = {
-    "default": None,
-    "hypre": {"ksp_type": "cg", "pc_type": "hypre", "ksp_rtol": 1e-10,
-              "ksp_error_if_not_converged": True},
-    "mumps": {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"},
+#: ``--solver``: (petsc_options, trajectory_petsc_options) for the solves; ``default`` is the
+#: package defaults (CG + GAMG, trajectories MUMPS LU), ``gamg`` the earlier all-iterative setup
+_GAMG = {"ksp_type": "cg", "pc_type": "gamg", "ksp_rtol": 1e-10, "ksp_error_if_not_converged": True}
+_HYPRE = {
+    "ksp_type": "cg",
+    "pc_type": "hypre",
+    "ksp_rtol": 1e-10,
+    "ksp_error_if_not_converged": True,
+}
+# GMRES, not preonly: the ab extrapolation warm-starts from a nonzero guess (one iteration with LU)
+_MUMPS = {
+    "ksp_type": "gmres",
+    "pc_type": "lu",
+    "pc_factor_mat_solver_type": "mumps",
+    "ksp_rtol": 1e-12,
+    "ksp_error_if_not_converged": True,
+}
+SOLVERS: dict[str, tuple[dict | None, dict | None]] = {
+    "default": (None, None),
+    "gamg": (_GAMG, _GAMG),
+    "hypre": (_HYPRE, _HYPRE),
+    "mumps": (_MUMPS, _MUMPS),
 }  # fmt: skip
 
 
@@ -43,8 +60,12 @@ def main(argv: list[str] | None = None) -> None:
     zip_path = comm.bcast(datasets.cobivecox_zip() if comm.rank == 0 else None, root=0)
     results = []
     for case in cases:
+        tic = time.perf_counter()
         try:
-            stats = compare_case(zip_path, case, comm, petsc_options=SOLVERS[args.solver])
+            opts, traj = SOLVERS[args.solver]
+            stats = compare_case(
+                zip_path, case, comm, petsc_options=opts, trajectory_petsc_options=traj
+            )
         except Exception as e:  # record and go on (a solver failure is raised on every rank)
             if comm.rank == 0:
                 print(f"{case}: FAILED {type(e).__name__}: {str(e)[-200:]}", flush=True)
@@ -73,6 +94,8 @@ def main(argv: list[str] | None = None) -> None:
                                 flush=True,
                             )
             stats["solver"] = args.solver
+            stats["seconds"] = time.perf_counter() - tic
+            print(f"  time {stats['seconds']:.1f} s ({comm.size} ranks)", flush=True)
             results.append(stats)
             args.out.write_text(json.dumps(results, indent=2))
 

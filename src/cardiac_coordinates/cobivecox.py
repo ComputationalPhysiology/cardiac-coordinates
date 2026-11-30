@@ -323,7 +323,9 @@ class _Bridge:
     rt_laplace: np.ndarray
 
 
-def _bridge(V, sm: Submesh, tm, classes: dict[str, np.ndarray], petsc_options, name) -> _Bridge:
+def _bridge(
+    V, sm: Submesh, tm, classes: dict[str, np.ndarray], petsc_options, trajectory_options, name
+) -> _Bridge:
     """rt and ab on one bridge (``computeRotationalBridges.m``, ``computeApicobasalBridges.m``).
     ``classes``: dof masks of the bridge's P1 space for ``ot``, ``it``, ``fw``, ``sept``."""
     Vs = sm.V
@@ -343,9 +345,9 @@ def _bridge(V, sm: Submesh, tm, classes: dict[str, np.ndarray], petsc_options, n
         t_o = normalized_gradient(other)
         T = dolfinx.fem.Function(t_tm.function_space)
         T.x.array[:] = np.cross(t_tm.x.array.reshape(-1, 3), t_o.x.array.reshape(-1, 3)).ravel()
-        d1 = trajectory_distance(Vs, T, start, petsc_options, f"{label}_{name}_1", eps)
+        d1 = trajectory_distance(Vs, T, start, trajectory_options, f"{label}_{name}_1", eps)
         T.x.array[:] = -T.x.array
-        d2 = trajectory_distance(Vs, T, end, petsc_options, f"{label}_{name}_2", eps)
+        d2 = trajectory_distance(Vs, T, end, trajectory_options, f"{label}_{name}_2", eps)
         a, b = d1.x.array, d2.x.array
         total = a + b
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -376,6 +378,7 @@ def cobivecox_coordinates(
     axes: HeartAxes,
     bridges: Bridges,
     petsc_options: dict | None = None,
+    trajectory_petsc_options: dict | None = None,
     info: dict | None = None,
 ) -> dict[str, dolfinx.fem.Function]:
     """CobivecoX ``rt``, ``rtSin``, ``rtCos``, ``ab`` and ``bridge`` on the P1 space ``V``.
@@ -388,6 +391,8 @@ def cobivecox_coordinates(
     Conventions as the code: ventricles ``rt`` in [0, 1] (free wall [0, 2/3], septum [2/3, 1]) and
     ``ab`` in [0, 1]; bridges ``rt = 1 + (1 - ratio)/2`` (1.5 at the outflow valve, 1 at the inflow
     valve) and ``ab = 1 + ratio/2`` (1 at the cut face away from the septum), not clipped.
+    ``trajectory_petsc_options`` governs the trajectory-distance solves (default
+    `solvers.default_trajectory_petsc_options`, a direct solve), ``petsc_options`` all others.
 
     ``info`` (optional dict) receives ``ab_extrapolation`` (see `apicobasal.extrapolate`) and the
     internal boundaries as local dof arrays: ``septal_dofs`` (the ventricles' septum),
@@ -445,7 +450,9 @@ def cobivecox_coordinates(
         sm = submesh(mesh, cells[label == lab])
         pd = sm.parent_dofs
         classes = {"ot": ot[pd], "it": it[pd], "fw": fw[pd], "sept": sept[pd]}
-        results[name] = _bridge(V, sm, transmural.tm, classes, petsc_options, name)
+        results[name] = _bridge(
+            V, sm, transmural.tm, classes, petsc_options, trajectory_petsc_options, name
+        )
 
     # --- ventricles: classes of the cut-face vertices (nearest input-surface vertex)
     # vertices of the ventricles' cut faces (all parts) that are not on the input surface
@@ -487,7 +494,17 @@ def cobivecox_coordinates(
     tm_v.x.array[:] = transmural.tm.x.array[pd]
     base_v = _dofs(base_ab[pd])
     _require(comm, "ventricular base (valves and cut faces)", base_v, nv_owned)
-    rot = rotational_on(Vv, rv_cells, tm_v, ridge, base_v, _dofs(epi[pd]), axes, petsc_options)
+    rot = rotational_on(
+        Vv,
+        rv_cells,
+        tm_v,
+        ridge,
+        base_v,
+        _dofs(epi[pd]),
+        axes,
+        petsc_options,
+        trajectory_petsc_options,
+    )
     ab_info: dict = {}
     ab_v = apicobasal_on(
         Vv,

@@ -103,6 +103,7 @@ def coordinates_for_case(
     petsc_options: dict | None = None,
     info: dict | None = None,
     cobivecox: bool = True,
+    trajectory_petsc_options: dict | None = None,
 ) -> dict[str, Any]:
     """Our coordinates of a case, gathered on every rank over the owned vertices.
 
@@ -110,7 +111,9 @@ def coordinates_for_case(
     ``septal_x`` (m, 3), the septal vertices. For CobivecoX (all four valves) also ``rt``,
     ``rtSin``, ``rtCos``, ``ab``, ``bridge`` and the internal boundaries ``ridge_x`` (the
     ventricles' ridge) and ``cut_x`` (the bridges' cut faces). ``info`` receives the
-    `cobivecox.cobivecox_coordinates` info. ``cobivecox=False`` stops after ``tm``. This is the
+    `cobivecox.cobivecox_coordinates` info. ``cobivecox=False`` stops after ``tm``.
+    ``trajectory_petsc_options`` is for the trajectory distances, ``petsc_options`` for the
+    other solves (see `solvers`). This is the
     one place to switch to the full ``compute()`` (Task 13).
     """
     from .axes import heart_axes
@@ -126,7 +129,7 @@ def coordinates_for_case(
     variant = detect_variant(b)
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
     septum = transventricular(V, ffun, b, petsc_options)
-    tr = transmural(V, ffun, b, septum, variant, petsc_options)
+    tr = transmural(V, ffun, b, septum, variant, petsc_options, trajectory_petsc_options)
     n = V.dofmap.index_map.size_local
     x = V.tabulate_dof_coordinates()[:n]
 
@@ -145,7 +148,9 @@ def coordinates_for_case(
     axes = heart_axes(V, ffun, b, septum, variant)
     br = split_bridges(V, ffun, b, septum, axes, tr.ridge_laplace, petsc_options)
     cinfo: dict = {} if info is None else info
-    coords = cobivecox_coordinates(V, ffun, b, septum, tr, axes, br, petsc_options, info=cinfo)
+    coords = cobivecox_coordinates(
+        V, ffun, b, septum, tr, axes, br, petsc_options, trajectory_petsc_options, info=cinfo
+    )
     for k in ("rt", "rtSin", "rtCos", "ab", "bridge"):
         out[k] = gather(comm, coords[k].x.array[:n])
     out["ridge_x"] = owned_x(cinfo["ridge_dofs"])
@@ -211,13 +216,15 @@ def compare_case(
     folder: Path | None = None,
     petsc_options: dict | None = None,
     cobivecox: bool = True,
+    trajectory_petsc_options: dict | None = None,
 ) -> dict | None:
     """Extract a case, compute our coordinates and compare them with the authors' ``result.vtu``.
 
     Returns the statistics (``tv_mismatch`` count; ``tm`` stats overall and by distance to the
     septum, with h the mean edge length; ``tm_beyond_2h`` for vertices at least 2h away; for
     CobivecoX ``cobivecox``, see `region_stats`) on rank 0, None on the other ranks.
-    ``petsc_options`` is passed to every solve; ``cobivecox=False`` compares ``tv`` and ``tm`` only.
+    ``petsc_options`` and ``trajectory_petsc_options`` as `coordinates_for_case`;
+    ``cobivecox=False`` compares ``tv`` and ``tm`` only.
     """
     from scipy.spatial import cKDTree
 
@@ -233,7 +240,14 @@ def compare_case(
         case_folder = Path(tmp) / case
         mesh, ffun, markers = from_cobiveco_folder(case_folder, comm)
         h = mean_edge_length(mesh)
-        ours = coordinates_for_case(mesh, ffun, markers, petsc_options, cobivecox=cobivecox)
+        ours = coordinates_for_case(
+            mesh,
+            ffun,
+            markers,
+            petsc_options,
+            cobivecox=cobivecox,
+            trajectory_petsc_options=trajectory_petsc_options,
+        )
         stats = None
         if comm.rank == 0:
             ref = reference_values(ours["x"], case_folder / "result.vtu", ["tv", "tm"])

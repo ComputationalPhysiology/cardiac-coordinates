@@ -160,10 +160,20 @@ def _fmt(st):
     )
 
 
-#: With the package's default solver (CG + GAMG), the free-wall trajectory solve of the ventricles
-#: breaks down on this case (GAMG gives an indefinite preconditioner, also with regularisation up to
-#: 1e-4); CG + BoomerAMG and MUMPS solve it. Open for the author (Task 12 go/no-go).
-_GAMG_BREAKDOWN = {"CHD0033401"}
+#: Thresholds (author's go/no-go decision, Task 12): |Δ| against the reference per region
+VENTRICLE_RT = {"median": 0.005, "p95": 0.025}  # circular
+VENTRICLE_AB = {"median": 0.01, "p95": 0.06}
+BRIDGE_MEDIAN = {"rt": 0.005, "ab": 0.025}  # each bridge
+#: bridges: rt, ab in [1, 1.5] up to the trajectory-distance error near the cuts
+BRIDGE_MARGIN = 0.03  # observed: ab down to 0.973 (CHD3667101)
+
+
+#: Serially, CG + GAMG (the Laplace default, kept by the author) breaks down on the ventricles'
+#: ridge Laplace of this case after 8 iterations (true relative residual 3e-4, "indefinite
+#: preconditioner"); the matrix is SPD and connected, GAMG with SOR smoothing and hypre solve it,
+#: and on 4 ranks the default works. Pending the author's decision (Task 12b report); not strict,
+#: as it passes in parallel.
+_SERIAL_GAMG_BREAKDOWN = {"CHD0033401"}
 
 
 def _cases():
@@ -171,17 +181,17 @@ def _cases():
 
     for case in COBIVECOX_CASES:
         marks = []
-        if case in _GAMG_BREAKDOWN:
-            reason = "CG+GAMG breaks down on the free-wall trajectory solve (open decision)"
-            marks.append(pytest.mark.xfail(raises=PETSc.Error, strict=True, reason=reason))
+        if case in _SERIAL_GAMG_BREAKDOWN:
+            reason = "serial CG+GAMG breakdown on the ventricles' ridge Laplace (pending decision)"
+            marks.append(pytest.mark.xfail(raises=PETSc.Error, strict=False, reason=reason))
         yield pytest.param(case, marks=marks)
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("case", list(_cases()))
 def test_reference_rt_ab(_reference_root, case):
-    """CobivecoX rt and ab on all reference cases: finite everywhere and in range; the error
-    statistics against the reference are printed (thresholds are set at the go/no-go)."""
+    """CobivecoX rt and ab on all reference cases with the package defaults: finite everywhere,
+    in range, and within the go/no-go thresholds against the reference (statistics printed)."""
     from cardiac_coordinates import datasets, inputs
     from cardiac_coordinates.compare import coordinates_for_case, region_stats
 
@@ -207,8 +217,8 @@ def test_reference_rt_ab(_reference_root, case):
     # ratio in [0, 1] up to the trajectory-distance error near the cuts
     for k in ("rt", "ab"):
         v = ours[k][~vent]
-        assert np.median(v) > 1.0 and np.median(v) < 1.5, k
-        assert np.all((v > 0.5) & (v < 2.0)), (k, v.min(), v.max())
+        lo, hi = 1.0 - BRIDGE_MARGIN, 1.5 + BRIDGE_MARGIN
+        assert np.all((v >= lo) & (v <= hi)), (k, v.min(), v.max())
     if comm.rank != 0:
         return
     stats = region_stats(ours, os.path.join(case_dir, "result.vtu"), mesh_h=ours["h"])
@@ -216,3 +226,12 @@ def test_reference_rt_ab(_reference_root, case):
     for region in ("ventricles", "lv_bridge", "rv_bridge"):
         for k in ("rt", "ab"):
             print(f"  {region:10s} {k:2s} {_fmt(stats[region][k])}")
+    print(f"  bridge range rt [{ours['rt'][~vent].min():.4f}, {ours['rt'][~vent].max():.4f}] "
+          f"ab [{ours['ab'][~vent].min():.4f}, {ours['ab'][~vent].max():.4f}]")  # fmt: skip
+    for k, lim in (("rt", VENTRICLE_RT), ("ab", VENTRICLE_AB)):
+        a = stats["ventricles"][k]["all"]
+        assert a["median"] < lim["median"] and a["p95"] < lim["p95"], ("ventricles", k, a)
+    for region in ("lv_bridge", "rv_bridge"):
+        for k, lim in BRIDGE_MEDIAN.items():
+            a = stats[region][k]["all"]
+            assert a["median"] < lim, (region, k, a["median"])

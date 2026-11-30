@@ -3,7 +3,17 @@
 # Copyright 2021 Steffen Schuler, Karlsruhe Institute of Technology. Licensed under Apache-2.0.
 # Modified: ported to Python/dolfinx without remeshing.
 # The PETSc defaults and the exact-Dirichlet step follow fenicsx-ldrb (MIT, same author).
-"""Laplace, normalised-gradient and trajectory-distance solvers."""
+"""Laplace, normalised-gradient and trajectory-distance solvers.
+
+Two sets of PETSc defaults: `default_petsc_options` (CG + GAMG, as fenicsx-ldrb) for the Laplace
+problems and the apicobasal extrapolation, and `default_trajectory_petsc_options` (a direct solve,
+MUMPS LU) for the trajectory distances. The trajectory least-squares systems are nearly singular
+at outflow vertices on staircase boundaries (the cut faces of the CobivecoX ventricles): with
+CG + GAMG the solve broke down on the CobivecoX reference case CHD0033401 (indefinite
+preconditioner, also with regularisation up to 1e-4), and where it converged the result depended
+on the partition by up to 1e-2 in ``rt`` (CHD0017001, 1 vs 2 and 4 ranks); with MUMPS the same
+comparison agrees to round-off (1e-9).
+"""
 
 from __future__ import annotations
 
@@ -17,7 +27,13 @@ import numpy as np
 import ufl
 from scipy.spatial import cKDTree
 
-__all__ = ["default_petsc_options", "laplace", "normalized_gradient", "trajectory_distance"]
+__all__ = [
+    "default_petsc_options",
+    "default_trajectory_petsc_options",
+    "laplace",
+    "normalized_gradient",
+    "trajectory_distance",
+]
 
 _counter = itertools.count()
 
@@ -28,6 +44,17 @@ def default_petsc_options() -> dict[str, Any]:
         "ksp_type": "cg",
         "pc_type": "gamg",
         "ksp_rtol": 1e-10,
+        "ksp_error_if_not_converged": True,
+    }
+
+
+def default_trajectory_petsc_options() -> dict[str, Any]:
+    """PETSc options for the trajectory-distance solves: a direct solve (MUMPS LU), see the
+    module docstring."""
+    return {
+        "ksp_type": "preonly",
+        "pc_type": "lu",
+        "pc_factor_mat_solver_type": "mumps",
         "ksp_error_if_not_converged": True,
     }
 
@@ -150,7 +177,8 @@ def trajectory_distance(
 ) -> dolfinx.fem.Function:
     """Distance ``d`` along ``T``: minimise ``sum_cells (T . grad d - 1)^2``.
 
-    ``d = 0`` on ``zero_dofs``.
+    ``d = 0`` on ``zero_dofs``. ``petsc_options`` defaults to `default_trajectory_petsc_options`
+    (a direct solve).
 
     The finite-element form weights each cell by 1/volume, which equals the MATLAB
     per-cell least-squares rows (``solveTrajectDist.m``).
@@ -163,4 +191,5 @@ def trajectory_distance(
     """
     a, L = _trajectory_forms(V, T, regularization)
     bc = dolfinx.fem.dirichletbc(0.0, np.asarray(zero_dofs, dtype=np.int32), V)
-    return _solve(a, L, V, [bc], petsc_options, name)
+    opts = default_trajectory_petsc_options() if petsc_options is None else petsc_options
+    return _solve(a, L, V, [bc], opts, name)

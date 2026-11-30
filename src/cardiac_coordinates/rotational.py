@@ -304,12 +304,15 @@ def rotational(
     transmural: Transmural,
     axes: HeartAxes,
     petsc_options: dict | None = None,
+    trajectory_petsc_options: dict | None = None,
 ) -> Rotational:
     """Rotational coordinate on the P1 space ``V`` (``computeRotational.m``). Collective.
 
     The boundary sets of `rotational_on`: BASE (apicobasal Laplace value 1) and EPI (epicardial
     septal-volume vertices), with `Septum.rv_cells`, `Transmural.tm` and
-    `Transmural.ridge_laplace`.
+    `Transmural.ridge_laplace`. ``trajectory_petsc_options`` governs the trajectory-distance
+    solves (default `solvers.default_trajectory_petsc_options`, a direct solve),
+    ``petsc_options`` all others.
     """
     if b.base is None:
         raise ValueError("the rotational coordinate needs BASE (the apicobasal Laplace boundary)")
@@ -322,6 +325,7 @@ def rotational(
         boundary_dofs(V, ffun, [b.epi]),
         axes,
         petsc_options,
+        trajectory_petsc_options,
     )
 
 
@@ -334,6 +338,7 @@ def rotational_on(
     epi_dofs: np.ndarray,
     axes: HeartAxes,
     petsc_options: dict | None = None,
+    trajectory_petsc_options: dict | None = None,
 ) -> Rotational:
     """Rotational coordinate on the P1 space ``V`` of any mesh (the whole mesh, or a submesh such
     as the CobivecoX ventricles), given its boundary sets. Collective.
@@ -351,7 +356,8 @@ def rotational_on(
     trajectory distances from the posterior and anterior ridge on the septal volume and the free
     wall separately. ``rt = 2/3 d_post/(d_ant + d_post)`` on the free wall and
     ``2/3 + 1/3 (1 - d_post/(d_ant + d_post))`` on the septal volume (which wins on the ridge),
-    clipped to [0, 1].
+    clipped to [0, 1]. ``trajectory_petsc_options`` governs the trajectory-distance solves (default
+    `solvers.default_trajectory_petsc_options`, a direct solve), ``petsc_options`` all others.
     """
     mesh = V.mesh
     tdim = mesh.topology.dim
@@ -397,8 +403,8 @@ def rotational_on(
     cells = np.arange(n_cells, dtype=np.int32)
     sm_sept = submesh(mesh, cells[sept_cells])
     sm_free = submesh(mesh, cells[~sept_cells])
-    ratio_sept = _rt_on(sm_sept, sept_labels, rt_grad, petsc_options, "septum")
-    ratio_free = _rt_on(sm_free, labels, rt_grad, petsc_options, "free_wall")
+    ratio_sept = _rt_on(sm_sept, sept_labels, rt_grad, trajectory_petsc_options, "septum")
+    ratio_free = _rt_on(sm_free, labels, rt_grad, trajectory_petsc_options, "free_wall")
     rt_sept, has_sept = _to_parent(V, sm_sept, 2.0 / 3.0 + 1.0 / 3.0 * (1.0 - ratio_sept))
     rt_free, has_free = _to_parent(V, sm_free, 2.0 / 3.0 * ratio_free)
     if not np.all(has_sept | has_free):

@@ -69,12 +69,15 @@ def transmural(
     septum: Septum,
     variant: Variant,
     petsc_options: dict | None = None,
+    trajectory_petsc_options: dict | None = None,
 ) -> Transmural:
     """Transmural coordinate and ridge Laplace on the P1 space ``V``.
 
     As in ``computeTransmural.m``: the epicardial set is EPI (plus BASE for CobivecoX; the flat
     Cobiveco base is not part of it), the septal vertices are removed from the epicardial and
     endocardial sets, and the ridge Laplace uses the same epicardial set (see the comment below).
+    ``trajectory_petsc_options`` governs the trajectory-distance solves (default
+    `solvers.default_trajectory_petsc_options`, a direct solve), ``petsc_options`` all others.
     """
     sept = septum.septal_dofs
     epi = _epi_dofs(V, ffun, b, septum, variant)
@@ -89,10 +92,10 @@ def transmural(
 
     u = laplace(V, [(zero, 0.0), (endo, 1.0)], petsc_options=petsc_options, name="tm_laplace")
     T = normalized_gradient(u)
-    d_epi = trajectory_distance(V, T, zero, petsc_options=petsc_options, name="d_epi")
+    d_epi = trajectory_distance(V, T, zero, trajectory_petsc_options, name="d_epi")
     T_neg = dolfinx.fem.Function(T.function_space)
     T_neg.x.array[:] = -T.x.array
-    d_endo = trajectory_distance(V, T_neg, endo, petsc_options=petsc_options, name="d_endo")
+    d_endo = trajectory_distance(V, T_neg, endo, trajectory_petsc_options, name="d_endo")
 
     tm = dolfinx.fem.Function(V, name="tm")
     a, c = d_epi.x.array, d_endo.x.array
