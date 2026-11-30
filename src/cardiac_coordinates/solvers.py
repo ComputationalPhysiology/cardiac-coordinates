@@ -51,6 +51,8 @@ __all__ = [
 
 logger = logging.getLogger("cardiac_coordinates")
 _T = TypeVar("_T")
+#: `normalized_gradient`: valid cells searched per query for equally near ones
+_TIE_CANDIDATES = 8
 
 _counter = itertools.count()
 
@@ -172,8 +174,9 @@ def normalized_gradient(u: dolfinx.fem.Function, tol: float = 1e-8) -> dolfinx.f
 
     A cell whose gradient is not longer than ``tol`` times the median gradient length (over all
     ranks) takes the vector of the geometrically nearest valid cell by centroid, else zero. The
-    search is over the valid owned cells of all ranks (ties: lowest global cell index), so the
-    result does not depend on the partition.
+    search is over the valid owned cells of all ranks (ties: the lexicographically smallest
+    centroid, from the exact geometry), so the result does not depend on the partition or on the
+    cell numbering.
     """
     mesh = u.function_space.mesh
     comm = mesh.comm
@@ -202,16 +205,28 @@ def normalized_gradient(u: dolfinx.fem.Function, tol: float = 1e-8) -> dolfinx.f
         valid = np.flatnonzero(~below[:n_owned])
         nq = queries.shape[0]
         dist = np.full(nq, np.inf)
-        gidx = np.full(nq, np.iinfo(np.int64).max, dtype=np.int64)
+        cen = np.full((nq, 3), np.inf)
         vec = np.zeros((nq, gdim))
         if valid.size:
-            dist, idx = cKDTree(mid[valid]).query(queries)
-            gidx = valid[idx].astype(np.int64) + cell_map.local_range[0]
-            vec = t[valid[idx]]
+            # the k nearest, then among the equally near ones the smallest centroid
+            k = min(_TIE_CANDIDATES, valid.size)
+            d, idx = cKDTree(mid[valid]).query(queries, k=k)
+            d, idx = d.reshape(nq, k), idx.reshape(nq, k)
+            c = mid[valid[idx]]  # (nq, k, 3)
+            masked = np.where((d == d[:, :1])[:, :, None], c, np.inf)
+            j = np.array([np.lexsort(masked[q].T[::-1])[0] for q in range(nq)], dtype=np.int64)
+            dist = d[np.arange(nq), j]
+            cen = c[np.arange(nq), j]
+            vec = t[valid[idx[np.arange(nq), j]]]
         d_all = np.stack(comm.allgather(dist))
-        g_all = np.stack(comm.allgather(gidx))
+        c_all = np.stack(comm.allgather(cen))  # (ranks, nq, 3)
         v_all = np.stack(comm.allgather(vec))
-        best = np.array([np.lexsort((g_all[:, q], d_all[:, q]))[0] for q in range(nq)])
+        best = np.array(
+            [
+                np.lexsort((c_all[:, q, 2], c_all[:, q, 1], c_all[:, q, 0], d_all[:, q]))[0]
+                for q in range(nq)
+            ]
+        )
         win = np.where(
             np.isfinite(d_all[best, np.arange(nq)])[:, None], v_all[best, np.arange(nq)], 0.0
         )

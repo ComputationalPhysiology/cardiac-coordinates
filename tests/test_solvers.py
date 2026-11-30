@@ -337,3 +337,37 @@ def test_solve_with_retry_empty_message(caplog):
     assert len(logged) == (1 if comm.rank == 0 else 0)
     if comm.rank == 0:
         assert "RuntimeError" in logged[0].getMessage()
+
+
+def _tie_mesh(order):
+    """Three tetrahedra: a middle one with zero gradient between two mirror images (centroids
+    exactly equally far from its centroid), listed in ``order``."""
+    import basix.ufl
+    import ufl
+
+    x = np.array(
+        [[-1, 0, 0], [1, 0, 0], [0, 1, 1], [0, -1, 1], [-2, 0, 1], [2, 0, 1]], dtype=np.float64
+    )
+    cells = {"middle": [0, 1, 2, 3], "left": [0, 2, 3, 4], "right": [1, 2, 3, 5]}
+    topo = np.array([cells[k] for k in order], dtype=np.int64)
+    element = basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,))
+    mesh = dolfinx.mesh.create_mesh(MPI.COMM_SELF, topo, ufl.Mesh(element), x)
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    u = dolfinx.fem.Function(V)
+    X = V.tabulate_dof_coordinates()
+    u.x.array[:] = np.isclose(np.abs(X[:, 0]), 2.0)  # 1 at the two outer vertices
+    return mesh, u
+
+
+@pytest.mark.parametrize("order", [("middle", "left", "right"), ("middle", "right", "left")])
+def test_normalized_gradient_tie_by_centroid(order):
+    """Equally near valid cells: the one with the lexicographically smallest centroid wins (exact
+    geometry), whatever the cell numbering."""
+    mesh, u = _tie_mesh(order)
+    T = normalized_gradient(u)
+    mid = dolfinx.mesh.compute_midpoints(mesh, 3, np.arange(3, dtype=np.int32))
+    vec = T.x.array.reshape(-1, 3)[T.function_space.dofmap.list[:, 0]]
+    middle = int(np.argmin(np.abs(mid[:, 0])))
+    left = int(np.argmin(mid[:, 0]))
+    assert np.linalg.norm(vec[left]) > 0.99 and vec[left][0] < 0  # towards x = -2
+    assert np.allclose(vec[middle], vec[left], atol=1e-12)
