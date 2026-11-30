@@ -273,9 +273,10 @@ def test_default_solve_retries_direct(monkeypatch, caplog):
             warnings.simplefilter("error")
             u = laplace(V, [(_dofs(V, x, 0, 0.0), 0.0), (_dofs(V, x, 0, 1.0), 1.0)], name="slab")
     assert np.abs(u.x.array[:n] - x[:n, 0]).max() < 1e-10
-    assert any(
+    logged = any(
         "solve slab" in r.getMessage() and "direct" in r.getMessage() for r in caplog.records
     )
+    assert logged == (MPI.COMM_WORLD.rank == 0)  # logged on rank 0 only
 
 
 def test_user_options_never_retried():
@@ -314,3 +315,25 @@ def test_solve_with_retry_collective():
         == 1
     )
     assert calls == ["x"]
+
+
+@pytest.mark.mpi
+def test_solve_with_retry_empty_message(caplog):
+    """A failure with an empty message is retried and logged (no IndexError), on rank 0 only."""
+    import logging
+
+    from cardiac_coordinates.solvers import solve_with_retry
+
+    comm = MPI.COMM_WORLD
+
+    def run(opts):
+        if opts["pc_type"] == "gamg":
+            raise RuntimeError("")
+        return opts["pc_type"]
+
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        assert solve_with_retry(comm, run, None, "empty") == "lu"
+    logged = [r for r in caplog.records if "solve empty" in r.getMessage()]
+    assert len(logged) == (1 if comm.rank == 0 else 0)
+    if comm.rank == 0:
+        assert "RuntimeError" in logged[0].getMessage()

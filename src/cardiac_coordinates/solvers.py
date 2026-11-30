@@ -16,10 +16,11 @@ comparison agrees to round-off (1e-9).
 
 Retry: when the caller passes no options and a default CG + GAMG solve fails (a PETSc error or a
 diverged solve), the same system is solved once more with a direct solve (`retry_petsc_options`)
-and the retry is logged (logger ``cardiac_coordinates``, WARNING). On the CobivecoX reference
-case CHD0033401 run serially, CG + GAMG stopped on the ventricles' ridge Laplace problem (an SPD
-system) after 8 iterations at a relative residual of 3e-4 ("indefinite preconditioner"). The
-decision to retry is taken on all ranks together. Options passed by the caller are never retried.
+and the retry is logged once, on rank 0 (logger ``cardiac_coordinates``, WARNING). On the
+CobivecoX reference case CHD0033401 run serially, CG + GAMG stopped on the ventricles' ridge
+Laplace problem (an SPD system) after 8 iterations at a relative residual of 3e-4 ("indefinite
+preconditioner"). The decision to retry is taken on all ranks together. Options passed by the
+caller are never retried.
 """
 
 from __future__ import annotations
@@ -108,12 +109,18 @@ def solve_with_retry(
         error = err
     if not comm.allreduce(error is not None, op=MPI.LOR):
         return out
-    logger.warning(
-        "solve %s: the default solver (CG + GAMG) failed (%s); retrying with a direct solve "
-        "(MUMPS LU)",
-        name,
-        "on another rank" if error is None else str(error).strip().splitlines()[-1],
-    )
+    # the reason from the lowest failing rank, logged once (rank 0); never raises here, so no
+    # rank can be left behind in the collective retry
+    reason = None if error is None else (str(error).strip().splitlines() or [repr(error)])[-1]
+    reasons = comm.gather(reason, root=0)
+    if comm.rank == 0:
+        failed = [r for r in (reasons or []) if r is not None]
+        logger.warning(
+            "solve %s: the default solver (CG + GAMG) failed (%s); retrying with a direct solve "
+            "(MUMPS LU)",
+            name,
+            failed[0] if failed else "unknown",
+        )
     return run(retry_petsc_options(nonzero_initial_guess))
 
 
@@ -220,12 +227,19 @@ def normalized_gradient(u: dolfinx.fem.Function, tol: float = 1e-8) -> dolfinx.f
 def _trajectory_forms(
     V: dolfinx.fem.FunctionSpace, T: dolfinx.fem.Function, regularization: float = 0.0
 ):
-    """Bilinear and linear forms of the trajectory least squares (weight 1/cell volume), plus
-    ``regularization`` times the same-weighted Laplacian."""
+    """Bilinear and linear forms of the trajectory least squares (weight 1/cell volume, the
+    integrated volume on a curved mesh), plus ``regularization`` times the same-weighted
+    Laplacian."""
     mesh = V.mesh
     W = dolfinx.fem.functionspace(mesh, ("DG", 0))
     w = dolfinx.fem.Function(W)
-    w.interpolate(dolfinx.fem.Expression(ufl.CellVolume(mesh), W.element.interpolation_points))
+    if mesh.geometry.cmaps[0].degree == 1:
+        w.interpolate(dolfinx.fem.Expression(ufl.CellVolume(mesh), W.element.interpolation_points))
+    else:
+        # curved cells: ufl.CellVolume is the affine (vertex) volume, with a warning; integrate
+        vol = dolfinx.fem.assemble_vector(dolfinx.fem.form(ufl.TestFunction(W) * ufl.dx))
+        w.x.array[:] = vol.array
+        w.x.scatter_forward()  # ghost cells are not integrated locally
     w.x.array[:] = 1.0 / w.x.array
     w.x.scatter_forward()
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)

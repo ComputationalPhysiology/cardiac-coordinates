@@ -1,0 +1,212 @@
+import os
+
+from mpi4py import MPI
+
+import dolfinx
+import numpy as np
+import pytest
+
+import cardiac_coordinates
+from cardiac_coordinates import Coordinates, compute
+from cardiac_coordinates.parallel import dof_coordinates, gather
+
+# On the coarse BiV ellipsoids the lambda search of the apicobasal extrapolation falls back to the
+# initial lambda with this warning (MATLAB's catch; docs/differences.md): expected there.
+LAMBDA = "ignore:Optimization of lambda failed"
+NAMES = ("tv", "tm", "ab", "rt", "rtSin", "rtCos")
+
+
+def _gathered(coords: Coordinates):
+    """Exact vertex coordinates and every field and Laplace solution over the owned vertices,
+    gathered on every rank and sorted by coordinates."""
+    V = coords.tv.function_space
+    n = V.dofmap.index_map.size_local
+    x = gather(V.mesh.comm, dof_coordinates(V)[:n])
+    funcs = {**coords.fields(), **{f"laplace/{k}": f for k, f in coords.laplace.items()}}
+    vals = {k: gather(V.mesh.comm, f.x.array[:n]) for k, f in funcs.items()}
+    o = np.lexsort(x.T)
+    return x[o], {k: v[o] for k, v in vals.items()}
+
+
+def _circ(a, b):
+    d = np.abs(np.asarray(a) - np.asarray(b)) % 1.0
+    return np.minimum(d, 1.0 - d)
+
+
+@pytest.fixture(scope="module")
+def flat(biv_flat):
+    mesh, ffun, markers = biv_flat
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Optimization of lambda failed")
+        return compute(mesh, ffun, markers)
+
+
+def test_compute_flat(flat, biv_flat):
+    mesh, ffun, markers = biv_flat
+    c = flat
+    assert isinstance(c, Coordinates)
+    assert c.variant == "cobiveco"
+    assert c.bridge is None
+    assert c.mesh is mesh and c.ffun is ffun
+    assert c.markers == {k: tuple(v) for k, v in markers.items()}
+    assert c.version == cardiac_coordinates.__version__
+    assert c.valve_centres == {}
+    assert set(c.fields()) == set(NAMES)
+    for name, f in c.fields().items():
+        assert f.name == name
+        assert f.function_space.element.basix_element.degree == 1
+        assert np.all(np.isfinite(f.x.array)), name
+    assert set(np.unique(c.tv.x.array)) <= {0.0, 1.0}
+    for f in (c.tm, c.ab, c.rt):
+        assert f.x.array.min() >= 0.0 and f.x.array.max() <= 1.0
+    for f in (c.rt_sin, c.rt_cos):
+        assert np.abs(f.x.array).max() <= 1.0
+    assert np.allclose(c.rt_sin.x.array, np.sin(2 * np.pi * c.rt.x.array), atol=1e-12)
+    assert {"tv", "tm", "ridge", "ab"} <= set(c.laplace)
+    for k, f in c.laplace.items():
+        assert np.all(np.isfinite(f.x.array)), k
+    assert np.isclose(np.linalg.norm(c.axes.long_axis), 1.0)
+    for key in ("variant", "names", "petsc_options", "trajectory_petsc_options", "fiber_methods"):
+        assert key in c.options
+    assert c.options["variant"] == "cobiveco"
+
+
+@pytest.mark.filterwarnings(LAMBDA)
+def test_compute_options_recorded(biv_flat):
+    mesh, ffun, markers = biv_flat
+    # the apicobasal extrapolation is warm-started, so not "preonly"
+    popts = {"ksp_type": "gmres", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+    topts = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+    renamed = {{"LV_ENDO": "L", "RV_ENDO": "R"}.get(k, k): v for k, v in markers.items()}
+    names = {"lv_endo": "L", "rv_endo": "R"}
+    c = compute(
+        mesh,
+        ffun,
+        renamed,
+        names=names,
+        variant="cobiveco",
+        petsc_options=popts,
+        trajectory_petsc_options=topts,
+    )
+    assert c.options["petsc_options"] == popts
+    assert c.options["trajectory_petsc_options"] == topts
+    assert c.options["names"] == names
+    assert c.options["fiber_methods"] == []
+    assert np.all(np.isfinite(c.ab.x.array))
+
+
+def test_compute_rejects_bad_markers(biv_flat):
+    mesh, ffun, markers = biv_flat
+    no_epi = {k: v for k, v in markers.items() if k != "EPI"}
+    with pytest.raises(ValueError, match="EPI"):
+        compute(mesh, ffun, no_epi)
+    with pytest.raises(ValueError, match="Partial valve set"):
+        compute(mesh, ffun, {**markers, "MV": (11, 2), "AV": (12, 2)})
+    with pytest.raises(ValueError, match="four valves"):
+        compute(mesh, ffun, markers, variant="cobivecox")
+    no_base = {k: v for k, v in markers.items() if k != "BASE"}
+    with pytest.raises(ValueError, match="BASE"):
+        compute(mesh, ffun, no_base)
+
+
+def test_compute_fiber_methods_not_implemented(biv_flat):
+    mesh, ffun, markers = biv_flat
+    with pytest.raises(NotImplementedError):
+        compute(mesh, ffun, markers, fiber_methods=["bayer"])
+
+
+@pytest.mark.mpi
+@pytest.mark.filterwarnings(LAMBDA)
+def test_compute_mpi_equal(biv_fine, biv_fine_serial):
+    # biv_fine, as test_rt_mpi: on biv_flat (one cell across the wall) tm differs by ~1e-4
+    # between two dof orderings of the same mesh
+    x, v = _gathered(compute(*biv_fine))
+    x1, v1 = _gathered(compute(*biv_fine_serial))
+    assert np.array_equal(x, x1)
+    assert set(v) == set(v1)
+    for k in v:
+        d = _circ(v[k], v1[k]) if k == "rt" else np.abs(v[k] - v1[k])
+        assert d.max() < 1e-6, (k, d.max())
+
+
+@pytest.fixture(scope="module")
+def biv_flat_p2(tmp_path_factory):
+    from cardiac_geometries.mesh import biv_ellipsoid
+
+    from conftest import _facet_markers
+
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(tmp_path_factory.mktemp("biv_p2") if comm.rank == 0 else None, root=0)
+    geo = biv_ellipsoid(outdir, char_length=0.4, order=2, comm=comm)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.mark.filterwarnings(LAMBDA)
+def test_compute_p2_mesh(biv_flat_p2, flat):
+    mesh, ffun, markers = biv_flat_p2
+    assert mesh.geometry.cmaps[0].degree == 2
+    c = compute(mesh, ffun, markers)
+    for name, f in c.fields().items():
+        assert f.function_space.element.basix_element.degree == 1, name
+        assert np.all(np.isfinite(f.x.array)), name
+    x2, v2 = _gathered(c)
+    x1, v1 = _gathered(flat)
+    # same vertices (the P2 mesh adds mid-edge nodes only)
+    assert x2.shape == x1.shape and np.allclose(x2, x1, atol=1e-10)
+    # Within 0.05 at 95% of the vertices (median below 0.01). The curved cells change the
+    # gradients, and on this coarse mesh (one cell across the wall) a few vertices differ more
+    # (measured, of 1590): tm up to 1 at 28 rim vertices of BASE and an endocardium (trajectory
+    # distances of either sign there, on both meshes), rt 0.07 at the apex (where rt is
+    # singular), ab up to 0.09 at 12 surface vertices.
+    for k in NAMES:
+        d = _circ(v2[k], v1[k]) if k == "rt" else np.abs(v2[k] - v1[k])
+        assert np.median(d) < 0.01, (k, np.median(d))
+        assert np.percentile(d, 95) < 0.05, (k, np.percentile(d, 95))
+
+
+# --- reference case (slow) ------------------------------------------------------------------------
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings(LAMBDA)  # falls back on the reference meshes (docs/differences.md)
+def test_compute_cobivecox_case(reference_zip, tmp_path_factory):
+    from cardiac_coordinates import datasets, from_cobiveco_folder
+
+    comm = MPI.COMM_WORLD
+    case = "CHD0017001"
+    root = comm.bcast(str(tmp_path_factory.mktemp("compute")) if comm.rank == 0 else None, root=0)
+    if comm.rank == 0:
+        datasets.extract_case(reference_zip, case, root)
+    comm.barrier()
+    mesh, ffun, markers = from_cobiveco_folder(os.path.join(root, case), comm, case=case)
+    c = compute(mesh, ffun, markers)
+    assert c.variant == "cobivecox"
+    assert c.bridge is not None
+    assert set(c.fields()) == {*NAMES, "bridge"}
+    assert set(c.valve_centres) == {"mv", "av", "tv", "pv"}
+    for f in c.fields().values():
+        assert np.all(np.isfinite(f.x.array))
+    assert {"tv", "tm", "ridge", "ab", "tv_ventricles", "ab_lv_bridge", "rt_rv_bridge"} <= set(
+        c.laplace
+    )
+    vent = c.bridge.x.array == 0
+    for f in (c.rt, c.ab):
+        assert f.x.array[vent].min() >= 0.0 and f.x.array[vent].max() <= 1.0
+    # against the authors' result: ventricles within the go/no-go thresholds (Task 12)
+    from cardiac_coordinates.compare import reference_values
+
+    V = c.tv.function_space
+    n = V.dofmap.index_map.size_local
+    x = gather(comm, V.tabulate_dof_coordinates()[:n])
+    ours = {k: gather(comm, f.x.array[:n]) for k, f in c.fields().items()}
+    assert set(np.unique(ours["bridge"])) == {0.0, 1.0, 2.0}
+    if comm.rank != 0:
+        return
+    ref = reference_values(x, os.path.join(root, case, "result.vtu"), ["tv", "rt", "ab"])
+    assert np.mean(ours["tv"] != ref["tv"]) < 0.01
+    vent_all = ours["bridge"] == 0
+    sel = vent_all & (ref["ab"] <= 1.0) & (ref["rt"] <= 1.0)
+    assert np.median(_circ(ours["rt"][sel], ref["rt"][sel])) < 0.005
+    assert np.median(np.abs(ours["ab"][sel] - ref["ab"][sel])) < 0.01

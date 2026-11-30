@@ -110,26 +110,39 @@ def coordinates_for_case(
     Returns ``x`` (n, 3), ``h`` (mean edge length), the coordinates ``tv`` and ``tm`` and
     ``septal_x`` (m, 3), the septal vertices. For CobivecoX (all four valves) also ``rt``,
     ``rtSin``, ``rtCos``, ``ab``, ``bridge`` and the internal boundaries ``ridge_x`` (the
-    ventricles' ridge) and ``cut_x`` (the bridges' cut faces). ``info`` receives the
-    `cobivecox.cobivecox_coordinates` info. ``cobivecox=False`` stops after ``tm``.
-    ``trajectory_petsc_options`` is for the trajectory distances, ``petsc_options`` for the
-    other solves (see `solvers`). This is the
-    one place to switch to the full ``compute()`` (Task 13).
+    ventricles' ridge) and ``cut_x`` (the bridges' cut faces), computed by `result.compute`.
+    ``info`` receives the `cobivecox.cobivecox_coordinates` info. ``cobivecox=False`` stops after
+    ``tm``. ``trajectory_petsc_options`` is for the trajectory distances, ``petsc_options`` for
+    the other solves (see `solvers`).
     """
-    from .axes import heart_axes
-    from .bridges import split_bridges
-    from .cobivecox import cobivecox_coordinates
     from .markers import boundaries_from_markers, detect_variant
     from .parallel import gather, mean_edge_length
+    from .result import _compute
     from .transmural import transmural
     from .transventricular import transventricular
 
     comm = mesh.comm
     b = boundaries_from_markers(markers)
     variant = detect_variant(b)
-    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
-    septum = transventricular(V, ffun, b, petsc_options)
-    tr = transmural(V, ffun, b, septum, variant, petsc_options, trajectory_petsc_options)
+    full = variant == "cobivecox" and cobivecox
+    steps: dict = {}
+    coords = None
+    if full:
+        coords = _compute(
+            mesh,
+            ffun,
+            markers,
+            variant=variant,
+            petsc_options=petsc_options,
+            trajectory_petsc_options=trajectory_petsc_options,
+            info=steps,
+        )
+        septum, tr = steps["septum"], steps["transmural"]
+        V = coords.tv.function_space
+    else:
+        V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+        septum = transventricular(V, ffun, b, petsc_options)
+        tr = transmural(V, ffun, b, septum, variant, petsc_options, trajectory_petsc_options)
     n = V.dofmap.index_map.size_local
     x = V.tabulate_dof_coordinates()[:n]
 
@@ -143,16 +156,14 @@ def coordinates_for_case(
         "tm": gather(comm, tr.tm.x.array[:n]),
         "septal_x": owned_x(septum.septal_dofs),
     }
-    if variant != "cobivecox" or not cobivecox:
+    if coords is None:
         return out
-    axes = heart_axes(V, ffun, b, septum, variant)
-    br = split_bridges(V, ffun, b, septum, axes, tr.ridge_laplace, petsc_options)
-    cinfo: dict = {} if info is None else info
-    coords = cobivecox_coordinates(
-        V, ffun, b, septum, tr, axes, br, petsc_options, trajectory_petsc_options, info=cinfo
-    )
-    for k in ("rt", "rtSin", "rtCos", "ab", "bridge"):
-        out[k] = gather(comm, coords[k].x.array[:n])
+    cinfo = steps["cobivecox"]
+    if info is not None:
+        info.update(cinfo)
+    for k, f in coords.fields().items():
+        if k not in ("tv", "tm"):
+            out[k] = gather(comm, f.x.array[:n])
     out["ridge_x"] = owned_x(cinfo["ridge_dofs"])
     out["cut_x"] = owned_x(cinfo["cut_dofs"])
     out["n_extrapolated"] = len(owned_x(cinfo["extrapolated_dofs"]))

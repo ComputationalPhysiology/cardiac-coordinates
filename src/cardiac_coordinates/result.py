@@ -1,0 +1,240 @@
+# Ported from Cobiveco v1.1.1 (https://github.com/KIT-IBT/Cobiveco), @cobiveco/cobiveco.m.
+# Copyright 2021 Steffen Schuler, Karlsruhe Institute of Technology. Licensed under Apache-2.0.
+# Modified: ported to Python/dolfinx without remeshing.
+"""`compute`: all coordinates of a biventricular mesh in one call, and the `Coordinates` result.
+
+The call order is MATLAB's ``computeAllCobiveco`` (flat base) and ``computeAllCobivecoX`` (four
+valves), without the remeshing steps (``prepareMesh1``, ``prepareMesh2``):
+
+- both: `transventricular.transventricular`, `transmural.transmural`, `axes.heart_axes`;
+- Cobiveco: `rotational.rotational`, `apicobasal.apicobasal`;
+- CobivecoX: `bridges.split_bridges` (``createGraphandSplitMesh``), then
+  `cobivecox.cobivecox_coordinates` (bridges, then ventricles).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import dolfinx
+import numpy as np
+
+from .axes import HeartAxes
+from .markers import Variant
+
+__all__ = ["Coordinates", "compute"]
+
+
+@dataclass
+class Coordinates:
+    """The coordinates of a biventricular mesh and everything they were computed from.
+
+    - ``mesh``, ``ffun``, ``markers``: the input (``markers`` as ``name -> tuple`` of ints).
+    - ``variant``: ``"cobiveco"`` (flat base) or ``"cobivecox"`` (four valves).
+    - ``tv``, ``tm``, ``ab``, ``rt``, ``rt_sin``, ``rt_cos``: the coordinates, P1 functions on the
+      mesh vertices (also on a higher-order mesh), with the names and conventions of the authors'
+      ``result.vtu`` (``tv`` 0 LV, 1 RV; ``tm`` 0 epicardium and septum, 1 endocardium; ``ab`` 0
+      apex, 1 base; ``rt`` in [0, 1] on the ventricles; for CobivecoX ``rt`` and ``ab`` in
+      [1, 1.5] on the bridges, see `cobivecox.cobivecox_coordinates`).
+    - ``bridge``: CobivecoX only (else None): 0 ventricles, 1 LV bridge, 2 RV bridge.
+    - ``laplace``: the raw Laplace solutions (P1): ``tv`` (0 LV_ENDO, 1 RV_ENDO), ``tm``
+      (0 epicardium and septum, 1 endocardium), ``ridge`` (0 epicardium, 1 septum) on the whole
+      mesh, and ``ab`` (the apicobasal Laplace solution, 0 near the apex, 1 on the base). For
+      CobivecoX also the solutions on the parts (0 outside their part): ``tv_ventricles``,
+      ``ridge_ventricles``, ``ab_ventricles`` (the same function as ``ab``), ``ab_lv_bridge``,
+      ``rt_lv_bridge``, ``ab_rv_bridge``, ``rt_rv_bridge``.
+    - ``axes``: the heart axes and the apex.
+    - ``valve_centres``: CobivecoX only (else empty): centre of each valve (``mv``, ``av``, ``tv``,
+      ``pv``).
+    - ``options``: the options of the call (``variant`` as resolved, ``names``,
+      ``petsc_options``, ``trajectory_petsc_options``, ``fiber_methods``; None means the package
+      defaults, see `solvers`).
+    - ``version``: the package version.
+    """
+
+    mesh: dolfinx.mesh.Mesh
+    ffun: dolfinx.mesh.MeshTags
+    markers: dict[str, tuple[int, ...]]
+    variant: Variant
+    tv: dolfinx.fem.Function
+    tm: dolfinx.fem.Function
+    ab: dolfinx.fem.Function
+    rt: dolfinx.fem.Function
+    rt_sin: dolfinx.fem.Function
+    rt_cos: dolfinx.fem.Function
+    bridge: dolfinx.fem.Function | None
+    laplace: dict[str, dolfinx.fem.Function]
+    axes: HeartAxes
+    valve_centres: dict[str, np.ndarray]
+    options: dict[str, Any]
+    version: str
+
+    def fields(self) -> dict[str, dolfinx.fem.Function]:
+        """The coordinates under their output names: ``tv``, ``tm``, ``ab``, ``rt``, ``rtSin``,
+        ``rtCos`` and, for CobivecoX, ``bridge``."""
+        out = {
+            "tv": self.tv,
+            "tm": self.tm,
+            "ab": self.ab,
+            "rt": self.rt,
+            "rtSin": self.rt_sin,
+            "rtCos": self.rt_cos,
+        }
+        if self.bridge is not None:
+            out["bridge"] = self.bridge
+        return out
+
+
+def _named(f: dolfinx.fem.Function, name: str) -> dolfinx.fem.Function:
+    f.name = name
+    return f
+
+
+def compute(
+    mesh: dolfinx.mesh.Mesh,
+    ffun: dolfinx.mesh.MeshTags,
+    markers: Mapping[str, tuple[int, int] | Sequence[int]],
+    *,
+    names: Mapping[str, str] | None = None,
+    variant: Variant | None = None,
+    fiber_methods: Sequence[str] = (),
+    petsc_options: dict | None = None,
+    trajectory_petsc_options: dict | None = None,
+) -> Coordinates:
+    """Compute the Cobiveco or CobivecoX coordinates of a biventricular mesh. Collective.
+
+    Parameters
+    ----------
+    mesh
+        Tetrahedral mesh, of any geometry degree; any unit (all tolerances are relative to the
+        mean edge length).
+    ffun
+        Facet tags of the boundary surfaces.
+    markers
+        ``name -> (tag, dim)`` (cardiac-geometriesx) or ``name -> [tag]`` (fenicsx-ldrb), with
+        LV_ENDO, RV_ENDO, EPI and BASE, plus MV, AV, TV and PV for CobivecoX (default names, see
+        `markers.DEFAULT_NAMES`).
+    names
+        Remaps marker names per key, e.g. ``{"lv_endo": "LV", "rv_endo": "RV"}``.
+    variant
+        ``"cobiveco"`` or ``"cobivecox"``; by default CobivecoX when all four valves are present,
+        else Cobiveco.
+    fiber_methods
+        Not available yet: a non-empty value raises `NotImplementedError`.
+    petsc_options
+        PETSc options for the Laplace and extrapolation solves (default
+        `solvers.default_petsc_options`, retried once with a direct solve on failure).
+    trajectory_petsc_options
+        PETSc options for the trajectory-distance solves (default
+        `solvers.default_trajectory_petsc_options`, a direct solve).
+
+    Raises
+    ------
+    ValueError
+        If markers are missing, misnamed or partial (three of four valves), or do not fit
+        ``variant``; checked before any solve.
+    """
+    return _compute(
+        mesh,
+        ffun,
+        markers,
+        names=names,
+        variant=variant,
+        fiber_methods=fiber_methods,
+        petsc_options=petsc_options,
+        trajectory_petsc_options=trajectory_petsc_options,
+    )
+
+
+def _compute(
+    mesh: dolfinx.mesh.Mesh,
+    ffun: dolfinx.mesh.MeshTags,
+    markers: Mapping[str, tuple[int, int] | Sequence[int]],
+    *,
+    names: Mapping[str, str] | None = None,
+    variant: Variant | None = None,
+    fiber_methods: Sequence[str] = (),
+    petsc_options: dict | None = None,
+    trajectory_petsc_options: dict | None = None,
+    info: dict | None = None,
+) -> Coordinates:
+    """`compute`; ``info`` (optional dict) receives the intermediate results ``septum``
+    (`transventricular.Septum`), ``transmural`` (`transmural.Transmural`) and, for CobivecoX,
+    ``cobivecox`` (the info of `cobivecox.cobivecox_coordinates`)."""
+    from . import __version__
+    from .apicobasal import apicobasal
+    from .axes import heart_axes
+    from .bridges import split_bridges
+    from .cobivecox import cobivecox_coordinates
+    from .markers import boundaries_from_markers, detect_variant
+    from .rotational import rotational
+    from .transmural import transmural
+    from .transventricular import transventricular
+
+    fiber_methods = list(fiber_methods)
+    if fiber_methods:
+        raise NotImplementedError(
+            f"fiber_methods {fiber_methods}: the fiber-method Laplace problems are not "
+            "available yet"
+        )
+    b = boundaries_from_markers(markers, names)
+    variant = detect_variant(b, variant)
+    if variant == "cobivecox" and b.base is None:
+        raise ValueError("Variant 'cobivecox' requires a BASE marker")
+
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    septum = transventricular(V, ffun, b, petsc_options)
+    tr = transmural(V, ffun, b, septum, variant, petsc_options, trajectory_petsc_options)
+    axes = heart_axes(V, ffun, b, septum, variant)
+    laplace = {"tv": septum.laplace, "tm": tr.laplace, "ridge": tr.ridge_laplace}
+    bridge: dolfinx.fem.Function | None = None
+    valve_centres: dict[str, np.ndarray] = {}
+    if variant == "cobiveco":
+        rot = rotational(V, ffun, b, septum, tr, axes, petsc_options, trajectory_petsc_options)
+        ab = apicobasal(V, ffun, b, tr, rot, axes, petsc_options=petsc_options)
+        rt, rt_sin, rt_cos = rot.rt, rot.rt_sin, rot.rt_cos
+        laplace["ab"] = rot.ab_laplace
+    else:
+        br = split_bridges(V, ffun, b, septum, axes, tr.ridge_laplace, petsc_options)
+        cinfo: dict = {}
+        cx = cobivecox_coordinates(
+            V, ffun, b, septum, tr, axes, br, petsc_options, trajectory_petsc_options, info=cinfo
+        )
+        rt, rt_sin, rt_cos, ab, bridge = (cx[k] for k in ("rt", "rtSin", "rtCos", "ab", "bridge"))
+        extra = {k.removeprefix("laplace/"): f for k, f in cx.items() if k.startswith("laplace/")}
+        laplace["ab"] = extra["ab_ventricles"]
+        laplace.update(extra)
+        valve_centres = {k: np.asarray(v, dtype=float).copy() for k, v in br.valve_centres.items()}
+        if info is not None:
+            info["cobivecox"] = cinfo
+    if info is not None:
+        info.update(septum=septum, transmural=tr)
+
+    return Coordinates(
+        mesh=mesh,
+        ffun=ffun,
+        markers={k: tuple(int(t) for t in v) for k, v in markers.items()},
+        variant=variant,
+        tv=_named(septum.tv, "tv"),
+        tm=_named(tr.tm, "tm"),
+        ab=_named(ab, "ab"),
+        rt=_named(rt, "rt"),
+        rt_sin=_named(rt_sin, "rtSin"),
+        rt_cos=_named(rt_cos, "rtCos"),
+        bridge=None if bridge is None else _named(bridge, "bridge"),
+        laplace=laplace,
+        axes=axes,
+        valve_centres=valve_centres,
+        options={
+            "variant": variant,
+            "names": dict(names or {}),
+            "petsc_options": None if petsc_options is None else dict(petsc_options),
+            "trajectory_petsc_options": (
+                None if trajectory_petsc_options is None else dict(trajectory_petsc_options)
+            ),
+            "fiber_methods": fiber_methods,
+        },
+        version=__version__,
+    )
