@@ -184,7 +184,9 @@ def save(coords: Coordinates, filename: Path | str, backend: str = "vtkhdf") -> 
         "version": coords.version,
         "markers": {k: [int(t) for t in v] for k, v in coords.markers.items()},
         "options": coords.options,
-        "axes": {fl.name: _array(getattr(coords.axes, fl.name)) for fl in dataclass_fields(HeartAxes)},
+        "axes": {
+            fl.name: _array(getattr(coords.axes, fl.name)) for fl in dataclass_fields(HeartAxes)
+        },
         "valve_centres": {k: _array(v) for k, v in coords.valve_centres.items()},
         "functions": layout,
     }

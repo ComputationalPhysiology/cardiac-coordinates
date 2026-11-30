@@ -1,4 +1,5 @@
-"""Read meshes: a Cobiveco/CobivecoX folder (volume mesh plus labelled surface files).
+"""Read meshes: a file io4dolfinx reads (`read`), or a Cobiveco/CobivecoX folder (volume mesh plus
+labelled surface files, `from_cobiveco_folder`).
 
 The facet labelling is ported from cardiac-geometriesx 0.23.1 (``labelled.py``: ``label_facets``
 and ``check_labels``; ``mesh.from_volume``), MIT licence, same author. Not imported at runtime.
@@ -6,16 +7,25 @@ and ``check_labels``; ``mesh.from_volume``), MIT licence, same author. Not impor
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from mpi4py import MPI
 
 import dolfinx
 import numpy as np
 
+from .io import ATTRIBUTES, _decode
 from .parallel import mean_edge_length
 
-__all__ = ["from_cobiveco_folder"]
+__all__ = ["SUFFIX_BACKENDS", "from_cobiveco_folder", "infer_backend", "read"]
+
+#: io4dolfinx backend of an input file by its suffix (`read`; other backends must be named)
+SUFFIX_BACKENDS: dict[str, str] = {".vtkhdf": "vtkhdf", ".bp": "adios2", ".h5": "h5py"}
+#: facet tags names tried after the default ``facet_tags`` (`save`): cardiac-geometriesx's
+FALLBACK_TAG_NAMES = ("Facet tags",)
 
 # Surface file suffix (``<case>_<suffix>.ply``) to marker name, CobivecoX and Cobiveco
 SURFACE_FILES: dict[str, str] = {
@@ -140,6 +150,13 @@ def from_cobiveco_folder(
     ValueError
         If boundary facets are unlabelled, labelled twice, or surface triangles match no facet.
     """
+    try:
+        import pyvista  # noqa: F401
+    except ImportError as e:
+        raise ImportError(
+            "Reading a Cobiveco/CobivecoX folder (.vtu and .ply files) needs pyvista: "
+            "pip install cardiac-coordinates[cobiveco-files]"
+        ) from e
     import io4dolfinx
 
     folder = Path(folder)
@@ -194,3 +211,179 @@ def from_cobiveco_folder(
     ffun = dolfinx.mesh.meshtags(mesh, tdim - 1, facets[order], values[order])
     ffun.name = "Facet tags"
     return mesh, ffun, markers
+
+
+def infer_backend(filename: Path | str) -> str:
+    """The io4dolfinx backend of ``filename`` from its suffix (`SUFFIX_BACKENDS`).
+
+    Raises
+    ------
+    ValueError
+        For another suffix: name the backend then.
+    """
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUFFIX_BACKENDS:
+        raise ValueError(
+            f"Cannot tell the io4dolfinx backend of {filename} from its suffix "
+            f"({', '.join(f'{k} {v}' for k, v in SUFFIX_BACKENDS.items())}); name it"
+        )
+    return SUFFIX_BACKENDS[suffix]
+
+
+def _normalise(markers: Mapping[str, Any], source: str) -> dict[str, tuple[int, int]]:
+    """``name -> (tag, dim)``: ``[tag, dim]`` as cardiac-geometriesx, ``[tag]`` a facet marker."""
+    if not isinstance(markers, Mapping):
+        raise ValueError(f"markers from {source} must map names to [tag, dim], got {markers!r}")
+    out: dict[str, tuple[int, int]] = {}
+    for name, value in markers.items():
+        try:
+            vals = [int(v) for v in np.ravel(np.asarray(value))]
+        except (TypeError, ValueError):
+            vals = []
+        if len(vals) == 1:
+            vals.append(2)
+        if len(vals) != 2:
+            raise ValueError(
+                f"marker {name!r} from {source} must be [tag, dim] or [tag], got {value!r}"
+            )
+        out[str(name)] = (vals[0], vals[1])
+    return out
+
+
+def _on_root(comm: MPI.Comm, f: Any) -> Any:
+    """``f()`` on rank 0, its result (or its exception, raised) on every rank."""
+    result = error = None
+    if comm.rank == 0:
+        try:
+            result = f()
+        except Exception as e:
+            error = e
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise error
+    return comm.bcast(result, root=0)
+
+
+def _json_markers(path: Path, comm: MPI.Comm) -> dict[str, tuple[int, int]]:
+    def load() -> Any:
+        if not path.is_file():
+            raise FileNotFoundError(f"markers file {path} does not exist")
+        try:
+            return json.loads(path.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"markers file {path} is not JSON: {e}") from e
+
+    return _normalise(_on_root(comm, load), str(path))
+
+
+def _attribute_markers(
+    filename: Path, comm: MPI.Comm, backend: str
+) -> dict[str, tuple[int, int]] | None:
+    """Markers stored in the file: the attribute group ``markers`` (``name -> [tag, dim]``, as
+    ``io4dolfinx.write_attributes`` writes it) or the ``markers`` of a file written by `save`."""
+    import io4dolfinx
+
+    base = backend.removesuffix("-serial")
+    if base not in ("vtkhdf", "adios2", "h5py"):
+        return None  # no attributes
+    # the VTKHDF backend has no attributes; `save` writes them with the h5py backend
+    abackend = backend.replace("vtkhdf", "h5py")
+    for group in ("markers", ATTRIBUTES):
+        try:
+            attrs = io4dolfinx.read_attributes(filename, comm, group, backend=abackend)
+        except (KeyError, NotImplementedError):
+            continue
+        if group == ATTRIBUTES:
+            attrs = _decode(attrs["markers"]) if "markers" in attrs else {}
+        if attrs:
+            return _normalise(attrs, f"the {group!r} attributes of {filename}")
+    return None
+
+
+def read(
+    filename: Path | str,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    markers: Mapping[str, Sequence[int]] | Path | str | None = None,
+    backend: str | None = None,
+    meshtags_name: str = "facet_tags",
+) -> tuple[dolfinx.mesh.Mesh, dolfinx.mesh.MeshTags, dict[str, tuple[int, int]]]:
+    """Read a mesh with facet tags from a file io4dolfinx reads: ``(mesh, ffun, markers)``.
+    Collective on ``comm``.
+
+    Parameters
+    ----------
+    filename
+        The file, e.g. written by `save`, by cardiac-geometriesx (``geometry.bp``,
+        ``geometry.h5``) or by io4dolfinx's ``write_mesh`` and ``write_meshtags``.
+    comm
+        The mesh is distributed over this communicator.
+    markers
+        ``name -> [tag, dim]`` (or ``[tag]``, a facet marker), or a JSON file holding it. By
+        default, the first of: the file's attribute group ``markers`` (as
+        ``io4dolfinx.write_attributes`` writes it), the markers of a file written by `save`,
+        ``markers_<stem>.json`` next to the file (cardiac-geometriesx's ``save_geometry``) and
+        ``markers.json`` next to it (cardiac-geometriesx's ``save_folder``).
+    backend
+        The io4dolfinx backend; by default from the suffix (`SUFFIX_BACKENDS`: ``.vtkhdf``
+        VTKHDF, ``.bp`` ADIOS2, ``.h5`` h5py).
+    meshtags_name
+        Name of the facet tags in the file. When the default ``facet_tags`` (what `save` writes)
+        is not there, ``Facet tags`` (cardiac-geometriesx) is tried.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the file or the markers file does not exist.
+    ValueError
+        If the backend cannot be told from the suffix, the file has no facet tags of that name,
+        or no markers are found or they are malformed.
+    """
+    import io4dolfinx
+
+    filename = Path(filename)
+    _on_root(comm, lambda: _exists(filename))
+    backend = backend or infer_backend(filename)
+
+    # markers first: a bad markers argument fails before reading the mesh
+    found: dict[str, tuple[int, int]] | None
+    if isinstance(markers, str | Path):
+        found = _json_markers(Path(markers), comm)
+    elif markers is not None:
+        found = _normalise(markers, "the markers argument")
+    else:
+        found = _attribute_markers(filename, comm, backend)
+        if found is None:
+            beside = [filename.parent / f"markers_{filename.stem}.json"]
+            beside.append(filename.parent / "markers.json")
+            first = _on_root(comm, lambda: next((p for p in beside if p.is_file()), None))
+            if first is None:
+                raise ValueError(
+                    f"no markers for {filename}: none in its attributes, no "
+                    f"{' or '.join(p.name for p in beside)} next to it; give a markers file"
+                )
+            found = _json_markers(first, comm)
+
+    mesh = io4dolfinx.read_mesh(filename, comm, backend=backend)
+    names = [meshtags_name]
+    if meshtags_name == "facet_tags":
+        names += FALLBACK_TAG_NAMES
+    ffun = None
+    for name in names:
+        try:
+            ffun = io4dolfinx.read_meshtags(filename, mesh, name, backend=backend)
+            break
+        except (KeyError, RuntimeError, ValueError):
+            continue
+    if ffun is None:
+        raise ValueError(f"no facet tags named {' or '.join(map(repr, names))} in {filename}")
+    if ffun.dim != mesh.topology.dim - 1:
+        raise ValueError(
+            f"the tags {name!r} in {filename} have dimension {ffun.dim}, not facets "
+            f"({mesh.topology.dim - 1})"
+        )
+    return mesh, ffun, found
+
+
+def _exists(filename: Path) -> None:
+    if not filename.exists():
+        raise FileNotFoundError(f"{filename} does not exist")
