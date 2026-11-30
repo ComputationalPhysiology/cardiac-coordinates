@@ -216,3 +216,41 @@ def test_reference_rt_ab(_reference_root, case):
         for k, lim in BRIDGE_MEDIAN.items():
             a = stats[region][k]["all"]
             assert a["median"] < lim, (region, k, a["median"])
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+@pytest.mark.filterwarnings("ignore:Optimization of lambda failed")  # see docs/differences.md
+def test_cobivecox_without_base(ukb_mean):
+    """CobivecoX on the UKB mean shape (LV_ENDO, RV_ENDO, EPI and the four valves, no BASE): runs,
+    every output finite and in range, ``tv`` binary, both bridges present."""
+    from cardiac_coordinates import compute
+    from cardiac_coordinates.markers import boundaries_from_markers
+
+    mesh, ffun, markers = ukb_mean
+    assert boundaries_from_markers(markers).base is None
+    c = compute(mesh, ffun, markers)
+    assert c.variant == "cobivecox"
+    n = c.tv.function_space.dofmap.index_map.size_local
+    v = {k: getattr(c, k).x.array[:n] for k in ("tv", "tm", "ab", "rt", "rt_sin", "rt_cos")}
+    bridge = c.bridge.x.array[:n]
+    for k, a in v.items():
+        assert np.all(np.isfinite(a)), k
+    assert np.all(np.isin(v["tv"], (0.0, 1.0)))
+    assert np.all((v["tm"] >= 0) & (v["tm"] <= 1))
+    comm = mesh.comm
+    labels = set().union(*comm.allgather(set(np.unique(bridge).tolist())))
+    assert labels == {0.0, 1.0, 2.0}
+    vent = bridge == 0
+    assert np.all((v["rt"][vent] >= 0) & (v["rt"][vent] <= 1))
+    assert np.all((v["ab"][vent] >= 0) & (v["ab"][vent] <= 1))
+    assert np.all(np.abs(v["rt_sin"]) <= 1) and np.all(np.abs(v["rt_cos"]) <= 1)
+    for k in ("rt", "ab"):
+        assert np.all((v[k][~vent] >= 1 - BRIDGE_MARGIN) & (v[k][~vent] <= 1.5 + BRIDGE_MARGIN)), k
+    # ab: 0 at the apex, 1 at the valves, increasing from the apex towards the base
+    x = c.tv.function_space.tabulate_dof_coordinates()[:n]
+    s = (x - c.axes.apex) @ -c.axes.long_axis
+    s_all = np.concatenate(comm.allgather(s[vent]))
+    ab_all = np.concatenate(comm.allgather(v["ab"][vent]))
+    rho = np.corrcoef(np.argsort(np.argsort(s_all)), np.argsort(np.argsort(ab_all)))[0, 1]
+    assert rho > 0.9, rho

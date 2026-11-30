@@ -127,7 +127,8 @@ def compute(
     markers
         ``name -> (tag, dim)`` (cardiac-geometriesx) or ``name -> [tag]`` (fenicsx-ldrb), with
         LV_ENDO, RV_ENDO, EPI and BASE, plus MV, AV, TV and PV for CobivecoX (default names, see
-        `markers.DEFAULT_NAMES`).
+        `markers.DEFAULT_NAMES`). CobivecoX does not need BASE (UKB meshes have none; EPI then
+        covers the whole epicardium, see docs/differences.md).
     names
         Remaps marker names per key, e.g. ``{"lv_endo": "LV", "rv_endo": "RV"}``.
     variant
@@ -202,8 +203,6 @@ def _compute(
         raise ValueError(f"unknown fiber methods {unknown}; choose from {list(FIBER_METHODS)}")
     b = boundaries_from_markers(markers, names)
     variant = detect_variant(b, variant)
-    if variant == "cobivecox" and b.base is None:
-        raise ValueError("Variant 'cobivecox' requires a BASE marker")
     fiber_markers = {"bayer": bayer_markers(b)}
     if "doste" in fiber_methods:
         if variant != "cobivecox":

@@ -385,7 +385,10 @@ def cobivecox_coordinates(
     """CobivecoX ``rt``, ``rtSin``, ``rtCos``, ``ab`` and ``bridge`` on the P1 space ``V``.
     Collective.
 
-    ``transmural`` must be the CobivecoX one (``tm`` with BASE epicardial). Returns P1 functions
+    ``transmural`` must be the CobivecoX one (``tm`` with BASE epicardial). BASE is optional:
+    without it EPI is the whole epicardium (the ridge's zero set as with BASE) and the spline
+    misfit of ``ab`` is measured from the ventricles' base (valves and cut faces) instead of from
+    BASE. Returns P1 functions
     under ``rt``, ``rtSin``, ``rtCos``, ``ab``, ``bridge`` and the Laplace solutions under
     ``laplace/<name>`` (``tv_ventricles``, ``ridge_ventricles``, ``ab_ventricles``,
     ``ab_lv_bridge``, ``rt_lv_bridge``, ``ab_rv_bridge``, ``rt_rv_bridge``; 0 outside their part).
@@ -404,8 +407,6 @@ def cobivecox_coordinates(
     missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
     if missing:
         raise ValueError(f"CobivecoX coordinates need all four valves; missing {missing}")
-    if b.base is None:
-        raise ValueError("CobivecoX coordinates need BASE")
     mesh = V.mesh
     comm = mesh.comm
     tdim = mesh.topology.dim
@@ -467,7 +468,9 @@ def cobivecox_coordinates(
         return _mask(V, boundary_dofs(V, ffun, [tag])) | (near == c)
 
     epi = cls("epi")
-    base_class1 = cls("base")
+    # the spline misfit's base: BASE (class 1) as the code; without BASE (UKB meshes) the
+    # ventricles' base itself (valves and cut faces, ``base_v``)
+    base_class1 = cls("base") if b.base is not None else None
     lv_endo, rv_endo = cls("lv_endo"), cls("rv_endo")
     base_ab = valve["mv"] | valve["av"] | valve["tv"] | valve["pv"] | cut
 
@@ -517,7 +520,7 @@ def cobivecox_coordinates(
         axes.apex,
         petsc_options=petsc_options,
         info=ab_info,
-        misfit_base_dofs=_dofs(base_class1[pd]),
+        misfit_base_dofs=None if base_class1 is None else _dofs(base_class1[pd]),
     )
 
     # --- result on the input mesh

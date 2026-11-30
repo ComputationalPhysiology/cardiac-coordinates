@@ -244,15 +244,25 @@ def septal_surface(V: dolfinx.fem.FunctionSpace, septum: Septum) -> Surface:
 
 
 def epicardial_septal_curve(
-    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: Boundaries, septum: Septum
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    septum: Septum,
+    *,
+    tags: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The epicardial septal curve, the same on every rank: ``(points (n, 3), edges (k, 2))``.
 
     Points are the septal vertices on EPI (MATLAB ``intersect(idsEpi, idsSeptSur)``; BASE is not
     part of ``idsEpi``, class 2 only), sorted by coordinates; edges are the edges of EPI triangles
-    with both vertices on the curve, each once, as sorted index pairs. Collective.
+    with both vertices on the curve, each once, as sorted index pairs. ``tags`` replaces EPI by
+    other facet tags (default ``[b.epi]``). Collective.
+
+    With BASE the curve is open at the base (two ends on the BASE rim). Without BASE (UKB meshes,
+    where EPI also covers the base between the valves) it closes over the base into a loop; see
+    `split_septal_curve`'s ``base``.
     """
-    epi = boundary_surface(V, ffun, [b.epi])
+    epi = boundary_surface(V, ffun, [b.epi] if tags is None else list(tags))
     g = global_dofs(V)
     curve_g = np.unique(gather(V.mesh.comm, g[septum.curve_dofs].astype(np.int64)))
     on = np.isin(epi.dofs_global, curve_g)
@@ -277,6 +287,7 @@ def split_septal_curve(
     ant_post: np.ndarray,
     h: float,
     radii: Sequence[float] = SPLIT_RADII,
+    base: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Split the epicardial septal curve at the apex point into anterior and posterior parts.
 
@@ -288,12 +299,17 @@ def split_septal_curve(
     ``+ant_post`` side of ``center``. Every other vertex (in the ball, the apex included, or in a
     smaller component) joins the part of its nearest part vertex.
 
+    ``base`` (index of a curve point, or None): a curve closed over the base (no BASE marker) is
+    also cut there, by a ball of the same radius around that point.
+
     Returns sorted index arrays ``(ant, post)`` covering all points, and the k used.
     """
     points = np.asarray(points, dtype=float)
     edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
     n = len(points)
     dist = np.linalg.norm(points - points[apex], axis=1)
+    if base is not None:
+        dist = np.minimum(dist, np.linalg.norm(points - points[base], axis=1))
     for k in radii:
         inside = dist <= k * h
         kept = edges[~inside[edges].any(axis=1)]
@@ -306,7 +322,8 @@ def split_septal_curve(
     else:
         raise ValueError(
             "the epicardial septal curve does not split into two parts at the apex "
-            f"(fewer than 2 components after removing a ball of {radii[-1]} h around it)"
+            f"(fewer than 2 components after removing a ball of {radii[-1]} h around it"
+            + (" and the base point)" if base is not None else ")")
         )
     largest = regions[np.argsort(-counts, kind="stable")[:2]]
     parts = [np.unique(kept[edge_label == r]) for r in largest]
@@ -334,6 +351,7 @@ def axes_from_surfaces(
     trunc_sept_sur: Sequence[float] = TRUNC_SEPT_SUR,
     *,
     mean_edge_length: float,
+    cut_at_base: bool = False,
 ) -> HeartAxes:
     """``computeHeartAxesAndApex.m`` on plain arrays.
 
@@ -341,6 +359,10 @@ def axes_from_surfaces(
     ``(points, edges)`` and ``base_points`` the points whose mean is the base (BASE for
     Cobiveco, MV and TV for CobivecoX). ``mean_edge_length`` (h) scales the ball removed around
     the apex to split the septal curve (`split_septal_curve`). The inputs are canonicalised first.
+
+    ``cut_at_base`` (meshes without BASE, where the curve closes over the base): the curve is also
+    cut at its base point, the mirror of the apex rule: the curve point above the centre whose
+    projection onto the long axis line is nearest the centre.
     """
     lv_pts, lv_tri = _canonical(*lv_endo)
     rv_pts, rv_tri = _canonical(*rv_endo)
@@ -404,9 +426,20 @@ def axes_from_surfaces(
     ind3 = int(ind1[np.argmin(np.linalg.norm(proj - center, axis=1))])
     apex = curve_pts[ind3].copy()
 
+    # base point of a curve closed over the base (no BASE): the mirror of the apex rule
+    base_idx = None
+    if cut_at_base:
+        d = (curve_pts - center) @ long_ax
+        ind1 = np.flatnonzero(d < 0)
+        if ind1.size == 0:
+            raise ValueError("no epicardial septal curve point above the heart centre")
+        p_base_curve = curve_pts[ind1]
+        proj = p_base_curve + ((center - p_base_curve) @ long_ax)[:, None] * long_ax
+        base_idx = int(ind1[np.argmin(np.linalg.norm(proj - center, axis=1))])
+
     # split the septal curve at the apex (a ball around it on the staircase band)
     ant_idx, post_idx, _ = split_septal_curve(
-        curve_pts, curve_edges, ind3, center, ant_post, mean_edge_length
+        curve_pts, curve_edges, ind3, center, ant_post, mean_edge_length, base=base_idx
     )
     ant, post = curve_pts[ant_idx], curve_pts[post_idx]
 
@@ -442,7 +475,9 @@ def heart_axes(
     returns the same).
 
     The base point set is BASE for Cobiveco and MV + TV for CobivecoX. ``trunc_sept_sur`` is
-    MATLAB's ``truncSeptSur`` (percentiles); the third value is used by CobivecoX only.
+    MATLAB's ``truncSeptSur`` (percentiles); the third value is used by CobivecoX only. Without
+    BASE (CobivecoX only) the epicardial septal curve closes over the base and is cut there too
+    (`axes_from_surfaces` ``cut_at_base``).
     """
     if variant == "cobivecox":
         if b.mv is None or b.tv is None:
@@ -469,4 +504,5 @@ def heart_axes(
         variant,
         trunc_sept_sur,
         mean_edge_length=_mean_edge_length(V.mesh),
+        cut_at_base=b.base is None,
     )

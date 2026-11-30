@@ -137,6 +137,71 @@ def test_split_septal_curve_band():
         split_septal_curve(pts, edges, apex, np.zeros(3), np.array([1.0, 0, 0]), h, radii=(0.0,))
 
 
+def _ring(n=40, width=3):
+    """A closed band (a ring) ``width`` vertices wide in the x-z plane: the epicardial septal curve
+    of a mesh without BASE, which closes over the base. Apex at the bottom (-z), base at the top."""
+    th = 2 * np.pi * np.arange(n) / n
+    idx = np.arange(n * width).reshape(n, width)
+    pts = [
+        ((1.0 + 0.05 * j) * np.sin(t), 0.0, -(1.0 + 0.05 * j) * np.cos(t))
+        for t in th
+        for j in range(width)
+    ]
+    edges = []
+    for i in range(n):
+        k = (i + 1) % n
+        for j in range(width):
+            if j + 1 < width:
+                edges.append((idx[i, j], idx[i, j + 1]))
+                edges.append((idx[i, j], idx[k, j + 1]))
+            edges.append((idx[i, j], idx[k, j]))
+    return np.array(pts), np.array(edges), int(idx[0, 0]), int(idx[n // 2, 0])
+
+
+def test_split_septal_curve_closed_loop():
+    """Without BASE the curve closes over the base: a ball at the apex leaves one arc, so it is cut
+    at the base point too (the same ball), and each side becomes one part."""
+    pts, edges, apex, base = _ring()
+    h = np.linalg.norm(pts[edges[:, 0]] - pts[edges[:, 1]], axis=1).mean()
+    ap = np.array([1.0, 0, 0])
+    with pytest.raises(ValueError, match="does not split"):
+        split_septal_curve(pts, edges, apex, np.zeros(3), ap, h)
+    ant, post, k = split_septal_curve(pts, edges, apex, np.zeros(3), ap, h, base=base)
+    assert k == 1.0
+    assert np.array_equal(np.union1d(ant, post), np.arange(len(pts)))
+    assert np.intersect1d(ant, post).size == 0
+    assert np.all(pts[post, 0] >= -1e-12) and np.all(pts[ant, 0] <= 1e-12)
+    # scale-free
+    ant2, post2, _ = split_septal_curve(
+        pts * 1e-3, edges, apex, np.zeros(3), ap, h * 1e-3, base=base
+    )
+    assert np.array_equal(ant, ant2) and np.array_equal(post, post2)
+
+
+def test_axes_closed_curve_cut_at_base(biv_flat):
+    """`axes_from_surfaces(cut_at_base=True)` on a septal curve closed over the base (EPI and BASE
+    triangles of the BiV ellipsoid): the parts lie on either side and the base point is the
+    curve point above the centre nearest the long axis line."""
+    mesh, ffun, V, b = _setup(biv_flat)
+    s = transventricular(V, ffun, b)
+    lv = boundary_surface(V, ffun, [b.lv_endo])
+    rv = boundary_surface(V, ffun, [b.rv_endo])
+    sept = septal_surface(V, s)
+    base_pts = boundary_surface(V, ffun, [b.base]).points
+    # the curve on EPI and BASE together: closed over the flat base
+    closed = epicardial_septal_curve(V, ffun, b, s, tags=[b.epi, b.base])
+    args = ((lv.points, lv.triangles), (rv.points, rv.triangles), base_pts)
+    args += ((sept.points, sept.triangles), closed, "cobivecox")
+    h = mean_edge_length(mesh)
+    with pytest.raises(ValueError, match="does not split"):
+        axes_from_surfaces(*args, mean_edge_length=h)
+    ax = axes_from_surfaces(*args, mean_edge_length=h, cut_at_base=True)
+    c = _center(ax)
+    assert len(ax.septal_curve_ant) + len(ax.septal_curve_post) == len(closed[0])
+    assert np.all((ax.septal_curve_post - c) @ ax.ant_post > -2 * h)
+    assert np.all((ax.septal_curve_ant - c) @ ax.ant_post < 2 * h)
+
+
 # --- BiV ellipsoid -----------------------------------------------------------------------------
 
 

@@ -31,7 +31,8 @@ deliberate deviation of this port, is recorded here.
   vertices (on an exact isosurface no triangle has three). On the staircase, epicardial triangles
   with three curve vertices occur; dropping them can disconnect the curve, so this port keeps every
   EPI triangle edge whose two vertices are on the curve. As in MATLAB (`idsEpi`: class 2 only),
-  BASE triangles are not used: they would close the curve across the base into a loop.
+  BASE triangles are not used: they would close the curve across the base into a loop (for meshes
+  without BASE see "CobivecoX without BASE" below).
 - Split of the septal curve at the apex (consequence of no remeshing): the staircase curve is a band
   two or more vertices wide, so removing the apex's cells (MATLAB) leaves it connected (6 of the 10
   reference cases). This port removes the curve vertices within k·h of the apex (h the mean edge
@@ -262,6 +263,34 @@ deliberate deviation of this port, is recorded here.
 - Parallel: ghost coordinates from `tabulate_dof_coordinates` can differ from the owner's in the last bits,
   so every nearest-point query is done for the owned vertices and sent to the ghosts, and points are
   identified by global index, not by coordinates.
+
+## CobivecoX without BASE (UKB meshes)
+
+The MATLAB code always has a BASE surface (`<case>_epi_base.ply`, class 1). UKB meshes from
+cardiac-geometriesx/ukb-atlas have LV_ENDO, RV_ENDO, EPI and the four valves, and EPI covers the whole
+epicardium, the base between the valves included. The port accepts such meshes for CobivecoX (spec 4.3:
+"`BASE` is optional"); where the code has no answer, BASE is taken as the empty set:
+
+- Transmural zero set (EPI + BASE), bridges' epicardial set (classes 1|2), surface classes and the
+  nearest-class map of the cut faces: EPI alone. Since EPI then covers what BASE would, these are the same
+  sets as with BASE. The ventricles' ridge zero set was EPI only (class 2) already.
+- Heart axes: the epicardial septal curve (EPI triangles only, as MATLAB's `idsEpi`) closes over the base
+  into a loop (on the UKB mean shape it touches the tricuspid annulus), so a ball around the apex leaves
+  one arc and the split fails at any radius. Without BASE the curve is also cut at its base point, the
+  mirror of MATLAB's apex rule (the curve point above the centre whose projection onto the long axis line
+  is nearest the centre), by a ball of the same radius k·h as at the apex. With BASE nothing changes.
+- Spline misfit of the apicobasal coordinate (`5e-4 * norm(mean(class 1) - mean(apexPoints))`, a length
+  scale): without BASE the mean of the ventricles' base (valves and cut faces, classes 5 to 10, the set
+  where `ab` is 1) replaces the mean of BASE. On the 10 reference cases (which have BASE) the
+  distance from the apex grows by 0.2 to 6.7 % with this replacement, and `ab` on the ventricles
+  changes by at most 9.3e-4 (median at most 2e-5), so the reference cases keep BASE and meshes without
+  it get nearly the same length scale. On the UKB mean shape (5 mm) `ab` is 0 at the apex, 1 on every valve, and
+  its Spearman correlation with the height along the long axis is 0.97.
+- Coarse UKB meshes: at `char_length` 6 and 10 mm (mean edge length h 5.1 and 6.0 mm) the bridge
+  start search (`findPointInGraph`, tolerances in code millimetres) finds no path-graph vertex within its
+  tolerance (6 mm) or picks an isolated one (10 mm: a tricuspid start vertex with no neighbour in the
+  path graph), and `split_bridges` raises; the default (5 mm) and 2.5, 3, 4 and 7.5 mm work. MATLAB has the same search and
+  would fail the same way. The tests use the default size.
 
 ## Regions (`examples/example_aha_parcellation.m`, `examples/README_AHA_parcellation.md`)
 

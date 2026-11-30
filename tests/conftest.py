@@ -113,8 +113,10 @@ def reference_zip():
 @pytest.fixture(scope="session")
 def ukb_mean_geo(request, tmp_path_factory):
     """The UKB mean shape (ED) with outflow tracts and valves, generated once with
-    cardiac-geometriesx and ukb-atlas and cached in the pytest cache: (geometry, folder); the
-    folder also holds ukb-atlas's ``landmarks_ED.json``."""
+    cardiac-geometriesx and ukb-atlas at its default size (``char_length`` 5 mm, mean edge length
+    4.8 mm) and cached in the pytest cache: (geometry, folder); the folder also holds ukb-atlas's
+    ``landmarks_ED.json``. (At 10 mm, h 6.0 mm, the CobivecoX bridge paths find no start vertex
+    connected to the other valve: the wall is about one cell thick; docs/differences.md.)"""
     cg_mesh = pytest.importorskip("cardiac_geometries.mesh")
     try:
         import ukb.cli  # noqa: F401
@@ -129,12 +131,12 @@ def ukb_mean_geo(request, tmp_path_factory):
     outdir = None
     if comm.rank == 0:
         try:
-            outdir = str(request.config.cache.mkdir("ukb_mean_ed_10"))
+            outdir = str(request.config.cache.mkdir("ukb_mean_ed_5"))
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
     outdir = comm.bcast(outdir, root=0)
     reuse = os.path.isfile(os.path.join(outdir, "info.json"))
-    kwargs = dict(char_length_max=10.0, char_length_min=10.0, create_fibers=False, comm=comm)
+    kwargs = dict(char_length_max=5.0, char_length_min=5.0, create_fibers=False, comm=comm)
     try:
         geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
     except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh

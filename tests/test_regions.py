@@ -419,12 +419,7 @@ def test_ukb_vs_template(ukb_mean_geo):
     geo, folder = ukb_mean_geo
     comm = geo.mesh.comm
     markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
-    try:
-        coords = _compute((geo.mesh, geo.ffun, markers))
-    except ValueError as e:
-        if "BASE" in str(e):
-            pytest.xfail(f"compute() needs BASE for CobivecoX; the UKB mesh has none: {e}")
-        raise
+    coords = _compute((geo.mesh, geo.ffun, markers))
     with open(os.path.join(folder, "landmarks_ED.json")) as f:
         landmarks = json.load(f)
     ours, markers_r, empty = regions(coords, levels="short-axis")
