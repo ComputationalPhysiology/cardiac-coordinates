@@ -112,12 +112,6 @@ def test_compute_rejects_bad_markers(biv_flat):
         compute(mesh, ffun, no_base)
 
 
-def test_compute_fiber_methods_not_implemented(biv_flat):
-    mesh, ffun, markers = biv_flat
-    with pytest.raises(NotImplementedError):
-        compute(mesh, ffun, markers, fiber_methods=["bayer"])
-
-
 @pytest.mark.mpi
 @pytest.mark.filterwarnings(LAMBDA)
 def test_compute_mpi_equal(biv_fine, biv_fine_serial):

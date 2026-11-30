@@ -24,7 +24,10 @@ import numpy as np
 from .axes import HeartAxes
 from .markers import Variant
 
-__all__ = ["Coordinates", "compute"]
+__all__ = ["FIBER_METHODS", "Coordinates", "compute"]
+
+#: the fiber methods whose Laplace solutions `compute` can add (``fiber_methods``)
+FIBER_METHODS = ("bayer", "doste")
 
 
 @dataclass
@@ -44,7 +47,11 @@ class Coordinates:
       mesh, and ``ab`` (the apicobasal Laplace solution, 0 near the apex, 1 on the base). For
       CobivecoX also the solutions on the parts (0 outside their part): ``tv_ventricles``,
       ``ridge_ventricles``, ``ab_ventricles`` (the same function as ``ab``), ``ab_lv_bridge``,
-      ``rt_lv_bridge``, ``ab_rv_bridge``, ``rt_rv_bridge``.
+      ``rt_lv_bridge``, ``ab_rv_bridge``, ``rt_rv_bridge``. With ``fiber_methods``, the
+      fiber-method Laplace solutions (Lagrange of the geometry's degree, fenicsx-ldrb's keys,
+      see `fiber_laplace`): ``bayer/<key>`` (``apex``, ``lv``, ``rv``, ``epi``, ``lv_rv``) and
+      ``doste/<key>`` (``phi``, ``lv_rv``, ``psi_lv_basal``, ``psi_lv_ot``, ``w_lv``,
+      ``psi_rv_basal``, ``psi_rv_ot``, ``w_rv``).
     - ``axes``: the heart axes and the apex.
     - ``valve_centres``: CobivecoX only (else empty): centre of each valve (``mv``, ``av``, ``tv``,
       ``pv``).
@@ -122,7 +129,10 @@ def compute(
         ``"cobiveco"`` or ``"cobivecox"``; by default CobivecoX when all four valves are present,
         else Cobiveco.
     fiber_methods
-        Not available yet: a non-empty value raises `NotImplementedError`.
+        Also solve the Laplace problems of these rule-based fiber methods, stored in
+        ``Coordinates.laplace``: ``"bayer"`` (Bayer et al. 2012, `fiber_laplace.bayer_laplacians`;
+        the base is BASE plus the valves) and ``"doste"`` (Doste et al. 2019, CobivecoX only,
+        `fiber_laplace.doste_laplacians`, with the apices of `fiber_laplace.find_apex`).
     petsc_options
         PETSc options for the Laplace and extrapolation solves (default
         `solvers.default_petsc_options`, retried once with a direct solve on failure).
@@ -134,7 +144,8 @@ def compute(
     ------
     ValueError
         If markers are missing, misnamed or partial (three of four valves), or do not fit
-        ``variant``; checked before any solve.
+        ``variant``, or a fiber method is unknown or needs markers the mesh lacks (``"doste"``
+        without CobivecoX valves); checked before any solve.
     """
     return _compute(
         mesh,
@@ -168,21 +179,34 @@ def _compute(
     from .axes import heart_axes
     from .bridges import split_bridges
     from .cobivecox import cobivecox_coordinates
+    from .fiber_laplace import (
+        bayer_laplacians,
+        bayer_markers,
+        doste_laplacians,
+        doste_markers,
+        find_apex,
+    )
     from .markers import boundaries_from_markers, detect_variant
     from .rotational import rotational
     from .transmural import transmural
     from .transventricular import transventricular
 
     fiber_methods = list(fiber_methods)
-    if fiber_methods:
-        raise NotImplementedError(
-            f"fiber_methods {fiber_methods}: the fiber-method Laplace problems are not "
-            "available yet"
-        )
+    unknown = [m for m in fiber_methods if m not in FIBER_METHODS]
+    if unknown:
+        raise ValueError(f"unknown fiber methods {unknown}; choose from {list(FIBER_METHODS)}")
     b = boundaries_from_markers(markers, names)
     variant = detect_variant(b, variant)
     if variant == "cobivecox" and b.base is None:
         raise ValueError("Variant 'cobivecox' requires a BASE marker")
+    fiber_markers = {"bayer": bayer_markers(b)}
+    if "doste" in fiber_methods:
+        if variant != "cobivecox":
+            raise ValueError(
+                "fiber method 'doste' needs the CobivecoX markers (all four valves); "
+                f"this mesh is {variant!r}"
+            )
+        fiber_markers["doste"] = doste_markers(b)
 
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
     septum = transventricular(V, ffun, b, petsc_options)
@@ -211,6 +235,15 @@ def _compute(
             info["cobivecox"] = cinfo
     if info is not None:
         info.update(septum=septum, transmural=tr)
+    for method in dict.fromkeys(fiber_methods):
+        m = fiber_markers[method]
+        if method == "bayer":
+            sol = bayer_laplacians(mesh, ffun, m, petsc_options)
+        else:
+            apex_lv = find_apex(mesh, ffun, m["lv"], m["mv"])
+            apex_rv = find_apex(mesh, ffun, m["rv"], m["tv"])
+            sol = doste_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options)
+        laplace.update({f"{method}/{k}": _named(f, f"{method}/{k}") for k, f in sol.items()})
 
     return Coordinates(
         mesh=mesh,
