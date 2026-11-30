@@ -55,6 +55,11 @@ jobs:
         if: ${{ matrix.container == 'ghcr.io/fenics/dolfinx/dolfinx:nightly' }}
         run: |
           python3 -m pip install git+https://github.com/scientificcomputing/io4dolfinx.git
+          # scifem (via cardiac-geometriesx) has no wheel for nightly; pip builds it in an
+          # isolated env without ffcx, so CMake cannot find ufcx.h. Build it against the image's
+          # dolfinx/ffcx instead.
+          python3 -m pip install "scikit-build-core[pyproject]>=0.11.0" "nanobind>=1.3.2" "setuptools>=77.0.3" "packaging>=24.2" pkgconfig
+          python3 -m pip install --no-build-isolation git+https://github.com/scientificcomputing/scifem.git
           python3 -m pip install git+https://github.com/ComputationalPhysiology/cardiac-geometriesx.git
 
       - name: Install package
