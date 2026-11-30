@@ -110,8 +110,6 @@ def test_bayer_bad_markers(biv_flat):
     m = _ldrb_markers(markers)
     with pytest.raises(ValueError, match="base"):
         bayer_laplacians(mesh, ffun, {k: v for k, v in m.items() if k != "base"})
-    with pytest.raises(ValueError, match="LV"):
-        bayer_laplacians(mesh, ffun, {**m, "LV": [1]})
 
 
 @pytest.mark.mpi
@@ -231,8 +229,34 @@ def test_doste_requires_valves(biv_flat):
     fake = {**no_valves, "mv": [101], "av": [102], "tv": [103], "pv": [104]}
     with pytest.raises(ValueError, match="apex_rv"):
         doste_laplacians(mesh, ffun, fake, np.zeros(3))
-    with pytest.raises(ValueError, match="base"):
-        doste_laplacians(mesh, ffun, {**fake, "base": m["base"]}, np.zeros(3), np.zeros(3))
+    # the suffix about the valves only when valves are missing
+    with pytest.raises(ValueError, match="missing markers \\['epi'\\]") as e:
+        doste_laplacians(mesh, ffun, {k: v for k, v in fake.items() if k != "epi"}, np.zeros(3))
+    assert "valve" not in str(e.value)
+    with pytest.raises(ValueError, match="CobivecoX valve markers"):
+        doste_laplacians(mesh, ffun, no_valves, np.zeros(3), np.zeros(3))
+
+
+@pytest.mark.mpi
+def test_unknown_markers_ignored(biv_flat, caplog):
+    """As fenicsx-ldrb: unknown names are ignored with a logged warning (once, on rank 0)."""
+    import logging
+
+    mesh, ffun, markers = biv_flat
+    m = _ldrb_markers(markers)
+    ref = bayer_laplacians(mesh, ffun, m, petsc_options=OPTS)
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        ours = bayer_laplacians(mesh, ffun, {**m, "LV": [1]}, petsc_options=OPTS)
+    _assert_equal(ours, ref, BAYER_KEYS)
+    warned = [r for r in caplog.records if "ignoring unknown markers ['LV']" in r.getMessage()]
+    assert len(warned) == (1 if mesh.comm.rank == 0 else 0)
+    caplog.clear()
+    # Doste: the warning comes before any solve, then the missing valves raise
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        with pytest.raises(ValueError, match="mv"):
+            doste_laplacians(mesh, ffun, m, np.zeros(3), np.zeros(3))
+    warned = [r for r in caplog.records if "ignoring unknown markers ['base']" in r.getMessage()]
+    assert len(warned) == (1 if mesh.comm.rank == 0 else 0)
 
 
 # --- compute ------------------------------------------------------------------------------------
@@ -244,6 +268,7 @@ def test_fiber_methods_in_compute(biv_flat):
     mesh, ffun, markers = biv_flat
     c = compute(mesh, ffun, markers, fiber_methods=("bayer",))
     assert c.options["fiber_methods"] == ["bayer"]
+    assert c.options["doste_apex"] is None
     bayer = {k.removeprefix("bayer/"): f for k, f in c.laplace.items() if k.startswith("bayer/")}
     assert set(bayer) == BAYER_KEYS
     assert not any(k.startswith("doste/") for k in c.laplace)
@@ -305,6 +330,10 @@ def test_fiber_methods_in_compute_cobivecox(reference_zip, tmp_path_factory):
     c = compute(mesh, ffun, markers, fiber_methods=["bayer", "doste"])
     assert {f"doste/{k}" for k in DOSTE_KEYS} <= set(c.laplace)
     assert {f"bayer/{k}" for k in BAYER_KEYS} <= set(c.laplace)
+    apex = c.options["doste_apex"]
+    assert set(apex) == {"lv", "rv"}
+    for v in apex.values():
+        assert isinstance(v, list) and len(v) == 3 and all(type(a) is float for a in v)
     t = {k: [int(v[0])] for k, v in markers.items()}
     m = {
         "lv": t["LV_ENDO"],
@@ -314,6 +343,7 @@ def test_fiber_methods_in_compute_cobivecox(reference_zip, tmp_path_factory):
     }
     apex_lv = ldrb.doste.find_apex(mesh, ffun, m["lv"], m["mv"])
     apex_rv = ldrb.doste.find_apex(mesh, ffun, m["rv"], m["tv"])
+    assert apex["lv"] == apex_lv.tolist() and apex["rv"] == apex_rv.tolist()
     ref = ldrb.doste.scalar_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options=OPTS)
     for k in DOSTE_KEYS:
         f = c.laplace[f"doste/{k}"]

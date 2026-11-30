@@ -23,11 +23,13 @@ Differences from fenicsx-ldrb, all in tie-breaking (so none where there is no ti
   compares ``(value, x, y, z)`` tuples exactly).
 - `find_apex` sums the valve points exactly (`math.fsum`, so in any order) over the owned facets,
   and breaks ties of the largest distance by the lexicographically smallest coordinates.
-- Unknown marker names raise `ValueError` (fenicsx-ldrb logs a warning and ignores them).
+- Unknown marker names are ignored with a logged warning, as in fenicsx-ldrb, but logged once
+  (rank 0, logger ``cardiac_coordinates``) instead of on every rank.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -43,6 +45,8 @@ from .solvers import _solve, laplace
 
 if TYPE_CHECKING:
     from .markers import Boundaries
+
+logger = logging.getLogger("cardiac_coordinates")
 
 __all__ = [
     "BAYER_MARKERS",
@@ -168,15 +172,30 @@ def _as_lists(markers: Mapping[str, Sequence[int] | int]) -> dict[str, list[int]
     return out
 
 
-def _check(markers: Mapping, required: Sequence[str], known: Sequence[str], method: str) -> None:
+def _check(
+    comm: MPI.Comm,
+    markers: dict[str, list[int]],
+    required: Sequence[str],
+    known: Sequence[str],
+    method: str,
+) -> dict[str, list[int]]:
+    """The known markers; unknown names are ignored with a warning (logged once, on rank 0), as
+    in fenicsx-ldrb. Missing required markers raise `ValueError`."""
     unknown = sorted(set(markers) - set(known))
-    if unknown:
-        raise ValueError(
-            f"{method}: unknown markers {unknown}; fenicsx-ldrb's names are {list(known)}"
+    if unknown and comm.rank == 0:
+        logger.warning(
+            "%s: ignoring unknown markers %s; fenicsx-ldrb's names are %s",
+            method,
+            unknown,
+            list(known),
         )
     missing = [k for k in required if k not in markers]
     if missing:
-        raise ValueError(f"{method}: missing markers {missing}, got {sorted(markers)}")
+        msg = f"{method}: missing markers {missing}, got {sorted(markers)}"
+        if set(missing) & {"mv", "av", "tv", "pv"}:
+            msg += " (Doste needs the CobivecoX valve markers)"
+        raise ValueError(msg)
+    return {k: v for k, v in markers.items() if k in known}
 
 
 # --- Bayer (LDRB) -------------------------------------------------------------------------------
@@ -214,7 +233,8 @@ def bayer_laplacians(
     ``ldrb.scalar_laplacians``). Collective.
 
     ``markers`` with fenicsx-ldrb's names: ``base``, ``lv``, ``epi`` (required), ``rv`` and
-    ``apex`` (optional; ``mv`` and ``av`` are accepted and not used). Returns, in Lagrange of the
+    ``apex`` (optional; ``mv`` and ``av`` are accepted and not used; other names are ignored with
+    a logged warning). Returns, in Lagrange of the
     geometry's degree:
 
     - ``apex``: 0 at the apex, 1 on the base; the apex is the ``apex`` facets if given, else the
@@ -228,10 +248,9 @@ def bayer_laplacians(
     Raises
     ------
     ValueError
-        If a required marker is missing or a name is unknown.
+        If a required marker is missing (unknown names are ignored with a logged warning).
     """
-    markers = _as_lists(markers)
-    _check(markers, ("base", "lv", "epi"), BAYER_MARKERS, "Bayer")
+    markers = _check(mesh.comm, _as_lists(markers), ("base", "lv", "epi"), BAYER_MARKERS, "Bayer")
     V = laplace_space(mesh)
     cases = [k for k in markers if k in ("rv", "lv", "epi")]
 
@@ -326,15 +345,12 @@ def doste_laplacians(
     Raises
     ------
     ValueError
-        If a marker (the valves of CobivecoX) is missing, a name is unknown, or ``apex_rv`` is
-        missing with ``rv``.
+        If a marker (the valves of CobivecoX) is missing or ``apex_rv`` is missing with ``rv``
+        (unknown names are ignored with a logged warning).
     """
     markers = _as_lists(markers)
     required = ["lv", "epi", "mv", "av"] + (["rv", "tv", "pv"] if "rv" in markers else [])
-    try:
-        _check(markers, required, DOSTE_MARKERS, "Doste")
-    except ValueError as e:
-        raise ValueError(f"{e} (Doste needs the CobivecoX valve markers)") from None
+    markers = _check(mesh.comm, markers, required, DOSTE_MARKERS, "Doste")
     if "rv" in markers and apex_rv is None:
         raise ValueError("Doste: apex_rv is required with an rv marker")
     V = laplace_space(mesh)

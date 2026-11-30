@@ -57,7 +57,9 @@ class Coordinates:
       ``pv``).
     - ``options``: the options of the call (``variant`` as resolved, ``names``,
       ``petsc_options``, ``trajectory_petsc_options``, ``fiber_methods``; None means the package
-      defaults, see `solvers`).
+      defaults, see `solvers`), and ``doste_apex``: with ``"doste"`` the apices used
+      (`fiber_laplace.find_apex`) as ``{"lv": [x, y, z], "rv": [x, y, z] or None}`` in plain
+      floats, else None.
     - ``version``: the package version.
     """
 
@@ -235,6 +237,7 @@ def _compute(
             info["cobivecox"] = cinfo
     if info is not None:
         info.update(septum=septum, transmural=tr)
+    doste_apex: dict[str, list[float] | None] | None = None
     for method in dict.fromkeys(fiber_methods):
         m = fiber_markers[method]
         if method == "bayer":
@@ -242,6 +245,7 @@ def _compute(
         else:
             apex_lv = find_apex(mesh, ffun, m["lv"], m["mv"])
             apex_rv = find_apex(mesh, ffun, m["rv"], m["tv"])
+            doste_apex = {"lv": [float(c) for c in apex_lv], "rv": [float(c) for c in apex_rv]}
             sol = doste_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options)
         laplace.update({f"{method}/{k}": _named(f, f"{method}/{k}") for k, f in sol.items()})
 
@@ -268,6 +272,7 @@ def _compute(
                 None if trajectory_petsc_options is None else dict(trajectory_petsc_options)
             ),
             "fiber_methods": fiber_methods,
+            "doste_apex": doste_apex,
         },
         version=__version__,
     )

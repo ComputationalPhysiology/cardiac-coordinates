@@ -95,6 +95,7 @@ def test_compute_options_recorded(biv_flat):
     assert c.options["trajectory_petsc_options"] == topts
     assert c.options["names"] == names
     assert c.options["fiber_methods"] == []
+    assert c.options["doste_apex"] is None
     assert np.all(np.isfinite(c.ab.x.array))
 
 
