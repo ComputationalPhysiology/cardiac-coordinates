@@ -6,6 +6,8 @@ API reference
 .. automodule:: cardiac_coordinates.result
     :members:
 
+.. autoexception:: cardiac_coordinates.bridges.BridgePathError
+
 .. automodule:: cardiac_coordinates.inputs
     :members:
 

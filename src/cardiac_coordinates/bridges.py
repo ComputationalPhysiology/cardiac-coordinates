@@ -46,7 +46,7 @@ from scipy.spatial import cKDTree
 
 from .axes import HeartAxes, _last_principal_component, center_of_area, pca_surface_normal
 from .markers import Boundaries
-from .parallel import gather, global_dofs, mean_edge_length
+from .parallel import dof_coordinates, gather, global_dofs, mean_edge_length
 from .surfaces import boundary_surface
 from .transmural import ridge_laplace as _ridge_laplace
 from .transventricular import Septum, boundary_dofs
@@ -56,6 +56,7 @@ __all__ = [
     "MM_PER_EDGE",
     "ROTATIONS",
     "RV_BRIDGE",
+    "BridgePathError",
     "Bridges",
     "axel_rot",
     "cut_off",
@@ -90,6 +91,26 @@ BAND_RADIUS_MM = 1.0
 FIND_TOL_MM = 0.1
 FIND_STEP_MM = 0.2
 FIND_TRIES = 7
+
+#: what to do when a bridge path cannot be found (`BridgePathError`)
+REMEDY = "The mesh is likely too coarse or irregular near the valves; refine or re-mesh it."
+#: the paths of each bridge (`split_bridges`), as in ``createGraphandSplitMesh.m``
+PATHS = {
+    "lv_1": "LV bridge path MV(-70) -> AV(+70)",
+    "lv_2": "LV bridge path MV(+70) -> AV(-70)",
+    "rv_1": "RV bridge path TV(+75) -> PV(-70)",
+    "rv_2": "RV bridge path TV(-20) -> PV(+70)",
+}
+
+
+class BridgePathError(ValueError):
+    """No start vertex or no path for an intervalvular bridge (CobivecoX, `split_bridges`).
+
+    The start search (``findPointInGraph.m``) and the shortest paths are ported with the code's
+    tolerances; on a mesh that is coarse or irregular near the valves they can find no endocardial
+    vertex near a start point, or no path between the start vertices. Refining or re-meshing helps.
+    Raised on every rank together (the search runs on data gathered on every rank).
+    """
 
 
 @dataclass(frozen=True)
@@ -199,7 +220,8 @@ def find_points_in_graph(
     A vertex matches when it is not ``excluded`` and lies in the box ``|x - p|_inf <= tol``
     (``ismembertol(..., 'ByRows', true, 'DataScale', 1)``); the tolerance grows by ``step`` up to
     ``tries`` times and is not reset between the two points (as in MATLAB). MATLAB takes the first
-    match in its vertex order; here the nearest match (then the lowest index).
+    match in its vertex order; here the nearest match (then the lowest index). Raises
+    `BridgePathError` when a point has no match.
     """
     points = np.asarray(points, dtype=float)
     allowed = ~np.asarray(excluded, dtype=bool)
@@ -214,7 +236,7 @@ def find_points_in_graph(
             if i < tries - 1:
                 tol += step
         else:
-            raise ValueError(
+            raise BridgePathError(
                 f"no graph vertex within {tol:g} of the start point {np.asarray(p)} "
                 f"(after {tries} tries)"
             )
@@ -233,7 +255,7 @@ def shortest_path(
 ) -> np.ndarray:
     """Vertices of the shortest path from ``source`` to ``target`` along the triangle edges between
     ``nodes`` (bool per point), weighted by Euclidean length (MATLAB ``graph``, ``subgraph``,
-    ``shortestpath``)."""
+    ``shortestpath``). Raises `BridgePathError` when there is no path."""
     points = np.asarray(points, dtype=float)
     nodes = np.asarray(nodes, dtype=bool)
     e = _edges(triangles)
@@ -243,7 +265,7 @@ def shortest_path(
     graph = coo_matrix((w, (e[:, 0], e[:, 1])), shape=(n, n)).tocsr()
     dist, pred = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
     if not np.isfinite(dist[target]):
-        raise ValueError(f"no path between graph vertices {source} and {target}")
+        raise BridgePathError(f"no path between graph vertices {source} and {target}")
     path = [target]
     while path[-1] != source:
         path.append(int(pred[path[-1]]))
@@ -365,6 +387,9 @@ def split_bridges(
     ``ridge_laplace`` is `Transmural.ridge_laplace` (CobivecoX); it defines the septal volume whose
     vertices the paths avoid (MATLAB ``idsSept``: the vertices inside the 0.5 level set of
     ``m1.ridgeLaplace``). If not given it is solved here (with ``petsc_options``).
+
+    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found; the
+    message names the bridge path, the mean edge length and what to do.
     """
     missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
     if missing:
@@ -385,10 +410,12 @@ def split_bridges(
     epi[boundary_dofs(V, ffun, outer)] = True  # classes 1|2
     tv = septum.tv.x.array
 
-    # gather the owned vertices; canonical order = sorted by coordinates
+    # gather the owned vertices; canonical order = sorted by the exact input coordinates (the
+    # last bits of tabulate_dof_coordinates depend on the partition, and the order breaks the ties
+    # of the start search, Dijkstra, the band and the largest part)
     n = V.dofmap.index_map.size_local
     g = global_dofs(V)
-    x_all = gather(comm, V.tabulate_dof_coordinates()[:n].reshape(-1, 3))
+    x_all = gather(comm, dof_coordinates(V)[:n].reshape(-1, 3))
     g_all = gather(comm, g[:n].astype(np.int64))
     order = np.lexsort(x_all.T[::-1])
     x = x_all[order]
@@ -424,20 +451,36 @@ def split_bridges(
     epi_idx = np.flatnonzero(epi_c)
     epi_tree = cKDTree(x[epi_idx])
 
+    h = MM_PER_EDGE * mm
+
+    def failed(what: str, err: BridgePathError) -> BridgePathError:
+        # the same data on every rank: every rank raises the same error
+        return BridgePathError(f"{what}: {err}; mean edge length h = {h:g}. {REMEDY}")
+
     def start(k: str, side: str) -> tuple[int, int]:
-        return find_points_in_graph(
-            x, *starts[k], ~nodes[side], FIND_TOL_MM * mm, FIND_STEP_MM * mm
-        )
+        try:
+            return find_points_in_graph(
+                x, *starts[k], ~nodes[side], FIND_TOL_MM * mm, FIND_STEP_MM * mm
+            )
+        except BridgePathError as err:
+            what = f"{side.upper()} bridge, start points on the {k.upper()}"
+            raise failed(what, err) from None
+
+    def find_path(key: str, source: int, target: int) -> np.ndarray:
+        try:
+            return shortest_path(x, surf_tri, nodes[key[:2]], source, target)
+        except BridgePathError as err:
+            raise failed(PATHS[key], err) from None
 
     mv_p, mv_m = start("mv", "lv")
     av_p, av_m = start("av", "lv")
     tv_p, tv_m = start("tv", "rv")
     pv_p, pv_m = start("pv", "rv")
     paths = {
-        "lv_1": shortest_path(x, surf_tri, nodes["lv"], mv_m, av_p),
-        "lv_2": shortest_path(x, surf_tri, nodes["lv"], mv_p, av_m),
-        "rv_1": shortest_path(x, surf_tri, nodes["rv"], tv_p, pv_m),
-        "rv_2": shortest_path(x, surf_tri, nodes["rv"], tv_m, pv_p),
+        "lv_1": find_path("lv_1", mv_m, av_p),
+        "lv_2": find_path("lv_2", mv_p, av_m),
+        "rv_1": find_path("rv_1", tv_p, pv_m),
+        "rv_2": find_path("rv_2", tv_m, pv_p),
     }
 
     planes: dict[str, tuple[np.ndarray, np.ndarray]] = {}

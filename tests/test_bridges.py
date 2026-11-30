@@ -8,6 +8,7 @@ import pytest
 
 from cardiac_coordinates.bridges import (
     ROTATIONS,
+    BridgePathError,
     axel_rot,
     cut_off,
     find_points_in_graph,
@@ -109,7 +110,8 @@ def test_find_points_in_graph_tolerance_grows():
     i1, i2 = find_points_in_graph(pts, pts[0], pts[3], excluded, tol=0.1, step=0.2)
     assert (i1, i2) == (2, 3)
     # nothing within 0.1 + 6 * 0.2 = 1.3: error
-    with pytest.raises(ValueError, match="no graph vertex"):
+    assert issubclass(BridgePathError, ValueError)
+    with pytest.raises(BridgePathError, match="no graph vertex"):
         find_points_in_graph(pts, np.array([10.0, 0, 0]), pts[3], excluded, tol=0.1, step=0.2)
 
 
@@ -128,7 +130,7 @@ def test_shortest_path():
     assert list(shortest_path(pts, tri, nodes, 0, 2)) == [0, 2]
     nodes[2] = False  # removing a vertex removes its edges
     assert list(shortest_path(pts, tri, nodes, 1, 3)) == [1, 0, 3]
-    with pytest.raises(ValueError, match="no path"):
+    with pytest.raises(BridgePathError, match="no path"):
         shortest_path(pts, np.array([[0, 1, 3]]), np.ones(4, bool), 0, 2)
 
 
@@ -307,3 +309,52 @@ def test_bridges_mpi(_reference_root):
     dist, idx = cKDTree(mid1).query(np.vstack(mids))
     assert dist.max() < 1e-8
     assert np.array_equal(np.concatenate(labs), br1.cell_label[idx])
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_bridge_path_error_on_all_ranks(_reference_root, monkeypatch):
+    """A failed start search raises `BridgePathError` on every rank (no rank is left waiting in a
+    collective), naming the bridge, the valve, h and what to do."""
+    import cardiac_coordinates
+    from cardiac_coordinates import bridges
+
+    comm = MPI.COMM_WORLD
+    case = COBIVECOX_CASES[0]
+    _, (mesh, ffun, markers) = _case(_reference_root, case, comm)
+    monkeypatch.setattr(bridges, "FIND_TOL_MM", -1.0)  # an empty box: no vertex ever matches
+    monkeypatch.setattr(bridges, "FIND_STEP_MM", 0.0)
+    assert cardiac_coordinates.BridgePathError is BridgePathError
+    with pytest.raises(BridgePathError) as e:
+        _pipeline(mesh, ffun, markers)
+    msg = str(e.value)
+    assert "LV bridge" in msg and "MV" in msg, msg
+    assert "mean edge length h = " in msg, msg
+    assert "too coarse or irregular near the valves; refine or re-mesh" in msg, msg
+    assert comm.allreduce(1) == comm.size  # every rank got here
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_bridges_scale_invariance(_reference_root):
+    """The bridges of a mesh scaled by 1e-3 (millimetres to metres) are the same cells and
+    vertices, with the valve geometry and cut planes scaled (Review Focus 3)."""
+    comm = MPI.COMM_WORLD
+    case = COBIVECOX_CASES[0]
+    _, (mesh, ffun, markers) = _case(_reference_root, case, comm)
+    *_, br = _pipeline(mesh, ffun, markers)
+    mesh.geometry.x[:] *= 1e-3  # the same mesh and partition, scaled
+    *_, br_s = _pipeline(mesh, ffun, markers)
+
+    assert np.array_equal(br.cell_label, br_s.cell_label)
+    assert set(br.boundary_dofs) == set(br_s.boundary_dofs)
+    for k, dofs in br.boundary_dofs.items():
+        assert np.array_equal(dofs, br_s.boundary_dofs[k]), k
+    for k in br.valve_centres:
+        scale = np.linalg.norm(br.valve_centres[k])
+        assert np.allclose(br_s.valve_centres[k] * 1e3, br.valve_centres[k], atol=1e-9 * scale), k
+        assert np.allclose(br_s.valve_normals[k], br.valve_normals[k], atol=1e-9), k
+    for k, (point, normal) in br.planes.items():
+        point_s, normal_s = br_s.planes[k]
+        assert np.allclose(point_s * 1e3, point, atol=1e-9 * np.linalg.norm(point)), k
+        assert np.allclose(abs(normal_s @ normal), 1.0, atol=1e-9), k

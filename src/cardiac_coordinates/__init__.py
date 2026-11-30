@@ -2,12 +2,14 @@
 
 __version__ = "0.1.0.dev0"
 
+from .bridges import BridgePathError  # noqa: E402
 from .inputs import from_cobiveco_folder, read  # noqa: E402
 from .io import load, save  # noqa: E402
 from .regions import region_markers, regions  # noqa: E402
 from .result import Coordinates, compute  # noqa: E402
 
 __all__ = [
+    "BridgePathError",
     "Coordinates",
     "__version__",
     "compute",

@@ -38,11 +38,10 @@ outdir = Path("ukb_mean")
 # The search looks for the endocardial vertex nearest to a point at a fixed angle around a valve.
 # gmsh does not mesh the atlas identically on every run, and on about one mesh in ten (at 3 to
 # 5 mm; always at 6 and 10 mm) it finds no vertex within its tolerance and `compute` raises a
-# `ValueError`. A new mesh then works. Any other error is raised as it is.
+# `BridgePathError` (a `ValueError`) that says which bridge path failed. A new mesh then works.
+# Any other error is raised as it is.
 # ```
 
-#: the `ValueError` messages of the bridge start search (`bridges.split_bridges`)
-START_SEARCH_ERRORS = ("no graph vertex within", "no path between graph vertices")
 ATTEMPTS = 3
 
 for attempt in range(1, ATTEMPTS + 1):
@@ -59,8 +58,8 @@ for attempt in range(1, ATTEMPTS + 1):
         coords = cardiac_coordinates.compute(
             geo.mesh, geo.ffun, geo.markers, fiber_methods=["doste"]
         )
-    except ValueError as e:
-        if attempt == ATTEMPTS or not any(m in str(e) for m in START_SEARCH_ERRORS):
+    except cardiac_coordinates.BridgePathError as e:
+        if attempt == ATTEMPTS:
             raise
         print(f"attempt {attempt}: {e}; meshing again")
     else:
