@@ -1,0 +1,332 @@
+"""`save` and `load`: a `Coordinates` result in one file, read back without recomputing.
+
+Everything goes through io4dolfinx. The file holds:
+
+- the mesh (``write_mesh``) and the facet tags under the name ``facet_tags``;
+- every field (`Coordinates.fields`, under the output names ``tv``, ``tm``, ``ab``, ``rt``,
+  ``rtSin``, ``rtCos``, ``bridge``) and every Laplace solution under ``laplace.<key>`` with each
+  ``/`` of the key replaced by ``.`` (``laplace.bayer.apex``). A Function stored under two keys
+  (CobivecoX's ``ab`` and ``ab_ventricles``) is written once; the keys are restored as the same
+  Function;
+- the attributes in the group ``cardiac_coordinates``, each a JSON string: ``format``,
+  ``variant``, ``version``, ``markers``, ``options``, ``axes`` and ``valve_centres`` (arrays as
+  ``{"shape", "data"}``; JSON keeps every float64 bit), and ``functions`` (output name or
+  Laplace key -> array name and Lagrange degree), which is how `load` finds the arrays.
+
+Backends:
+
+- ``"vtkhdf"`` (default): the functions are point data on the geometry nodes, which ParaView
+  opens directly. On a higher-order mesh, a P1 field is interpolated into the geometry's
+  Lagrange space for writing and its vertex values are copied back on reading. Values are
+  copied, not interpolated, wherever the nodes coincide (vertices; every node for Lagrange of
+  the geometry's degree up to 2), so they come back bit for bit; only a Laplace solution of
+  degree 3 or more is interpolated (last-bit differences). io4dolfinx's VTKHDF backend cannot
+  write attributes, so they are written with its h5py backend into the same HDF5 file, outside
+  the ``/VTKHDF`` group (which the VTKHDF specification leaves free for such metadata).
+- ``"adios2"`` and ``"h5py"``: the functions are io4dolfinx function checkpoints in their own
+  spaces (io4dolfinx cannot write or read point data with these backends); exact.
+
+Every backend reads on any number of ranks, independent of the number the file was written on.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import fields as dataclass_fields
+from pathlib import Path
+from typing import Any
+
+from mpi4py import MPI
+
+import dolfinx
+import io4dolfinx
+import numpy as np
+
+from .axes import HeartAxes
+from .result import Coordinates
+
+__all__ = ["BACKENDS", "FACET_TAGS", "save", "load"]
+
+#: backends `save` and `load` accept (each also as io4dolfinx's ``<name>-serial``)
+BACKENDS = ("vtkhdf", "adios2", "h5py")
+#: name of the facet tags in the file
+FACET_TAGS = "facet_tags"
+#: name of the attribute group
+ATTRIBUTES = "cardiac_coordinates"
+#: version of the file layout, stored as the ``format`` attribute
+FORMAT = 1
+
+
+def _check_backend(backend: str) -> str:
+    """The io4dolfinx backend for the functions; raises for one that cannot hold the result."""
+    if backend.removesuffix("-serial") not in BACKENDS:
+        raise ValueError(
+            f"Backend {backend!r} cannot write or read everything a Coordinates result holds "
+            "(mesh, facet tags, fields and attributes); use VTKHDF ('vtkhdf', the default) or "
+            "ADIOS2 ('adios2'), or 'h5py'."
+        )
+    return backend
+
+
+def _attribute_backend(backend: str) -> str:
+    # io4dolfinx's VTKHDF backend has no attributes; its h5py backend writes them to the same
+    # HDF5 file
+    if backend.startswith("vtkhdf"):
+        return backend.replace("vtkhdf", "h5py")
+    return backend
+
+
+def _point_data(backend: str) -> bool:
+    return backend.startswith("vtkhdf")
+
+
+def _plain(value: Any) -> Any:
+    # numpy scalars and arrays a user may have put in the options
+    if isinstance(value, np.ndarray | np.generic):
+        return value.tolist()
+    raise TypeError(f"Cannot store {type(value).__name__} in the attributes (not JSON-able)")
+
+
+def _encode(value: Any, backend: str) -> str | np.ndarray:
+    s = json.dumps(value, default=_plain)
+    # io4dolfinx's ADIOS2 backend reads no string attributes; store the UTF-8 bytes
+    return np.frombuffer(s.encode(), dtype=np.uint8).copy() if backend.startswith("adios2") else s
+
+
+def _decode(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        value = value.astype(np.uint8).tobytes().decode()
+    elif isinstance(value, bytes):
+        value = value.decode()
+    return json.loads(value)
+
+
+def _array(a: np.ndarray) -> dict[str, list]:
+    a = np.asarray(a, dtype=np.float64)
+    return {"shape": list(a.shape), "data": a.ravel().tolist()}
+
+
+def _from_array(d: dict[str, list]) -> np.ndarray:
+    return np.asarray(d["data"], dtype=np.float64).reshape(d["shape"])
+
+
+def _degree(f: dolfinx.fem.Function) -> int:
+    return int(f.function_space.element.basix_element.degree)
+
+
+def _layout(coords: Coordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.Function]]:
+    """The ``functions`` attribute (``{"fields": {name: entry}, "laplace": {key: entry}}``, an
+    entry ``{"array": name in the file, "degree": Lagrange degree}``) and the Functions to write
+    by array name, each once."""
+    arrays: dict[str, dolfinx.fem.Function] = {}
+    by_id: dict[int, str] = {}
+
+    def entry(f: dolfinx.fem.Function, name: str) -> dict[str, Any]:
+        if id(f) not in by_id:
+            while name in arrays:  # keys that differ only by "/" versus "."
+                name += "_"
+            arrays[name] = f
+            by_id[id(f)] = name
+        return {"array": by_id[id(f)], "degree": _degree(f)}
+
+    layout = {
+        "fields": {k: entry(f, k) for k, f in coords.fields().items()},
+        "laplace": {
+            k: entry(f, "laplace." + k.replace("/", ".")) for k, f in coords.laplace.items()
+        },
+    }
+    return layout, arrays
+
+
+def save(coords: Coordinates, filename: Path | str, backend: str = "vtkhdf") -> None:
+    """Save ``coords`` to ``filename`` (overwritten), to be read back with `load`. Collective.
+
+    Parameters
+    ----------
+    coords
+        The result of `compute`.
+    filename
+        The file (``.vtkhdf`` for VTKHDF; ADIOS2 writes a folder, e.g. ``.bp``).
+    backend
+        ``"vtkhdf"`` (default; the functions as point data, opens in ParaView), ``"adios2"`` or
+        ``"h5py"`` (the functions as io4dolfinx function checkpoints).
+
+    Raises
+    ------
+    ValueError
+        For a backend that cannot write attributes or functions (e.g. ``"pyvista"``).
+    """
+    backend = _check_backend(backend)
+    filename = Path(filename)
+    mesh = coords.mesh
+    layout, arrays = _layout(coords)
+
+    io4dolfinx.write_mesh(filename, mesh, mode=io4dolfinx.FileMode.write, backend=backend)
+    io4dolfinx.write_meshtags(filename, mesh, coords.ffun, meshtag_name=FACET_TAGS, backend=backend)
+    geometry_space = _geometry_space(mesh) if _point_data(backend) else None
+    for name, f in arrays.items():
+        if geometry_space is not None:
+            io4dolfinx.write_point_data(
+                filename,
+                _to_geometry_space(f, geometry_space, name),
+                time=0.0,
+                mode=io4dolfinx.FileMode.append,
+                backend_args=None,
+                backend=backend,
+            )
+        else:
+            io4dolfinx.write_function(filename, f, name=name, backend=backend)
+
+    attributes = {
+        "format": FORMAT,
+        "variant": coords.variant,
+        "version": coords.version,
+        "markers": {k: [int(t) for t in v] for k, v in coords.markers.items()},
+        "options": coords.options,
+        "axes": {fl.name: _array(getattr(coords.axes, fl.name)) for fl in dataclass_fields(HeartAxes)},
+        "valve_centres": {k: _array(v) for k, v in coords.valve_centres.items()},
+        "functions": layout,
+    }
+    abackend = _attribute_backend(backend)
+    # io4dolfinx types the values as arrays; its h5py backend stores strings as they are
+    encoded: dict[str, Any] = {k: _encode(v, abackend) for k, v in attributes.items()}
+    io4dolfinx.write_attributes(filename, mesh.comm, ATTRIBUTES, encoded, backend=abackend)
+
+
+def _geometry_space(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.FunctionSpace:
+    """Scalar Lagrange space with the mesh's coordinate element (degree and variant): io4dolfinx
+    interpolates into its geometry-node space from this one by copying values, exactly."""
+    domain = mesh.ufl_domain()
+    assert domain is not None
+    return dolfinx.fem.functionspace(mesh, domain.ufl_coordinate_element().sub_elements[0])
+
+
+def _cellwise(src: dolfinx.fem.FunctionSpace, dst: dolfinx.fem.FunctionSpace) -> int | None:
+    """Number of leading cell nodes that ``src`` and ``dst`` share in the same order, or None.
+
+    A Lagrange cell lists its vertices first, so a P1 space shares them (4 on a tetrahedron)
+    with any Lagrange space. Two Lagrange spaces of the same degree up to 2 share every node (at
+    most one node per edge, so no orientation permutations). Copying values through the cell
+    dofmaps at those nodes is exact, where interpolating between elements of another Lagrange
+    variant leaves last-bit noise.
+    """
+    ds = int(src.element.basix_element.degree)
+    dd = int(dst.element.basix_element.degree)
+    if ds == 1 or dd == 1:
+        return int(min(src.dofmap.list.shape[1], dst.dofmap.list.shape[1]))
+    if ds == dd <= 2:
+        return int(src.dofmap.list.shape[1])
+    return None
+
+
+def _transfer(f: dolfinx.fem.Function, g: dolfinx.fem.Function) -> None:
+    """``g`` takes the values of ``f`` (Lagrange spaces on the same mesh): copied at the cell
+    nodes the spaces share (exact, see `_cellwise`), interpolated at the others."""
+    k = _cellwise(f.function_space, g.function_space)
+    if k is None or k < g.function_space.dofmap.list.shape[1]:
+        g.interpolate(f)
+    if k is not None:
+        src = f.function_space.dofmap.list[:, :k]
+        dst = g.function_space.dofmap.list[:, :k]
+        g.x.array[dst.ravel()] = f.x.array[src.ravel()]
+
+
+def _to_geometry_space(
+    f: dolfinx.fem.Function, W: dolfinx.fem.FunctionSpace, name: str
+) -> dolfinx.fem.Function:
+    w = dolfinx.fem.Function(W, name=name)
+    _transfer(f, w)
+    return w
+
+
+def _reader(
+    filename: Path, mesh: dolfinx.mesh.Mesh, backend: str
+) -> Callable[[str, int], dolfinx.fem.Function]:
+    """``read(array, degree)``: the array as a Function in Lagrange of that degree."""
+    spaces: dict[int, dolfinx.fem.FunctionSpace] = {}
+
+    def read(array: str, degree: int) -> dolfinx.fem.Function:
+        if degree not in spaces:
+            spaces[degree] = dolfinx.fem.functionspace(mesh, ("Lagrange", degree))
+        f = dolfinx.fem.Function(spaces[degree], name=array)
+        if _point_data(backend):
+            g = io4dolfinx.read_point_data(filename, array, mesh, time=None, backend=backend)
+            _transfer(g, f)
+        else:
+            io4dolfinx.read_function(filename, f, name=array, backend=backend)
+        return f
+
+    return read
+
+
+def load(
+    filename: Path | str, comm: MPI.Comm = MPI.COMM_WORLD, backend: str = "vtkhdf"
+) -> Coordinates:
+    """Load a `Coordinates` result written by `save`, on any number of ranks. Collective on
+    ``comm``.
+
+    The mesh is distributed over ``comm`` (independently of the number of ranks it was saved
+    on). Fields and Laplace solutions come back in Lagrange of the degree they were saved with
+    (P1 for the coordinates), named by their output name (fields) or key (Laplace solutions);
+    keys that shared a Function when saved share one again.
+
+    Raises
+    ------
+    ValueError
+        For a backend that cannot read attributes or functions (e.g. ``"pyvista"``), or a file
+        not written by `save`.
+    """
+    backend = _check_backend(backend)
+    filename = Path(filename)
+    abackend = _attribute_backend(backend)
+    if not filename.exists():
+        raise FileNotFoundError(filename)
+    try:
+        raw = io4dolfinx.read_attributes(filename, comm, ATTRIBUTES, backend=abackend)
+    except KeyError as e:  # h5py: no attribute group
+        raise ValueError(f"{filename} was not written by cardiac_coordinates.save") from e
+    attrs = {k: _decode(v) for k, v in raw.items()}
+    if attrs.get("format") != FORMAT:
+        raise ValueError(
+            f"{filename} was not written by cardiac_coordinates.save (file format {FORMAT})"
+        )
+
+    mesh = io4dolfinx.read_mesh(filename, comm, backend=backend)
+    ffun = io4dolfinx.read_meshtags(filename, mesh, FACET_TAGS, backend=backend)
+    read = _reader(filename, mesh, backend)
+    loaded: dict[str, dolfinx.fem.Function] = {}
+
+    def get(entry: dict[str, Any]) -> dolfinx.fem.Function:
+        if entry["array"] not in loaded:
+            loaded[entry["array"]] = read(entry["array"], int(entry["degree"]))
+        return loaded[entry["array"]]
+
+    layout = attrs["functions"]
+    fields: dict[str, dolfinx.fem.Function] = {}
+    for name, entry in layout["fields"].items():
+        fields[name] = get(entry)
+        fields[name].name = name
+    laplace = {k: get(entry) for k, entry in layout["laplace"].items()}
+    for k, f in laplace.items():
+        if not any(f is g for g in fields.values()) and f.name.startswith("laplace."):
+            f.name = k
+
+    return Coordinates(
+        mesh=mesh,
+        ffun=ffun,
+        markers={k: tuple(int(t) for t in v) for k, v in attrs["markers"].items()},
+        variant=attrs["variant"],
+        tv=fields["tv"],
+        tm=fields["tm"],
+        ab=fields["ab"],
+        rt=fields["rt"],
+        rt_sin=fields["rtSin"],
+        rt_cos=fields["rtCos"],
+        bridge=fields.get("bridge"),
+        laplace=laplace,
+        axes=HeartAxes(**{k: _from_array(v) for k, v in attrs["axes"].items()}),
+        valve_centres={k: _from_array(v) for k, v in attrs["valve_centres"].items()},
+        options=attrs["options"],
+        version=attrs["version"],
+    )

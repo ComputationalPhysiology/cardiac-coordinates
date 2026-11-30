@@ -3,6 +3,7 @@
 __version__ = "0.1.0.dev0"
 
 from .inputs import from_cobiveco_folder  # noqa: E402
+from .io import load, save  # noqa: E402
 from .result import Coordinates, compute  # noqa: E402
 
-__all__ = ["Coordinates", "__version__", "compute", "from_cobiveco_folder"]
+__all__ = ["Coordinates", "__version__", "compute", "from_cobiveco_folder", "load", "save"]
