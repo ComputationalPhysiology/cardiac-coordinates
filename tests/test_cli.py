@@ -247,3 +247,63 @@ def test_cobiveco_folder_needs_pyvista(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "pyvista", None)  # import pyvista raises ImportError
     with pytest.raises(ImportError, match=r"pip install cardiac-coordinates\[cobiveco-files\]"):
         from_cobiveco_folder(tmp_path, MPI.COMM_SELF)
+
+
+@pytest.mark.mpi
+@pytest.mark.filterwarnings(f"ignore:{LAMBDA}")
+def test_cli_regions(biv_flat, shared_tmp, capsys):
+    """``--regions`` saves the region tags into the output file, as `regions` computes them on
+    the loaded coordinates with the same options; the summary lists the empty regions."""
+    from cardiac_coordinates import regions
+
+    comm = MPI.COMM_WORLD
+    path = _write(shared_tmp, biv_flat)
+    mfile = _write_json(shared_tmp / "m.json", _markers_json(biv_flat))
+    out = shared_tmp / "out.vtkhdf"
+    argv = [str(path), "-o", str(out), "--markers", str(mfile), "--regions"]
+    argv += ["--levels", "short-axis", "--rv-septum-fraction", "0.25"]
+    assert main(argv) == 0
+    stdout = capsys.readouterr().out
+    got = load(out, comm)
+    assert got.regions is not None
+    tags, markers = got.regions
+    expected, markers_e, empty = regions(got, levels="short-axis", rv_septum_fraction=0.25)
+    assert markers == markers_e
+    # the loaded tags may also cover ghost cells; `regions` tags the owned cells
+    owned = tags.indices < got.mesh.topology.index_map(3).size_local
+    order = np.argsort(tags.indices[owned])
+    assert np.array_equal(tags.indices[owned][order], expected.indices)
+    assert np.array_equal(tags.values[owned][order], expected.values)
+    if comm.rank == 0:
+        assert "regions:" in stdout
+        assert "short-axis" in stdout
+        for name in empty:
+            assert name in stdout
+        assert "LVOT" in empty
+    # without --regions: no regions in the file
+    out2 = shared_tmp / "out2.vtkhdf"
+    assert main([str(path), "-o", str(out2), "--markers", str(mfile)]) == 0
+    assert load(out2, comm).regions is None
+    capsys.readouterr()
+
+
+@pytest.mark.mpi
+def test_cli_regions_bad_arguments(biv_flat, shared_tmp, capsys):
+    path = _write(shared_tmp, biv_flat)
+    out = str(shared_tmp / "out.vtkhdf")
+    mfile = str(_write_json(shared_tmp / "m.json", _markers_json(biv_flat)))
+    base = [str(path), "-o", out, "--markers", mfile]
+    cases = {
+        "rv_septum_fraction must be in [0, 1]": base + ["--regions", "--rv-septum-fraction", "1.5"],
+        "need --regions": base + ["--levels", "short-axis"],
+    }
+    for message, argv in cases.items():
+        code, err = _bad(argv, capsys)
+        assert code == 2, message
+        if MPI.COMM_WORLD.rank == 0:
+            assert "Traceback" not in err, message
+            assert message in err, (message, err)
+    with pytest.raises(SystemExit) as e:
+        main(base + ["--regions", "--levels", "long-axis"])
+    assert e.value.code == 2
+    capsys.readouterr()

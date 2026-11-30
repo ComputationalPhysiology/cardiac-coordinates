@@ -4,12 +4,14 @@
 
     cardiac-coordinates INPUT -o OUTPUT [--backend vtkhdf] [--variant cobiveco|cobivecox]
         [--markers FILE] [--names KEY=NAME ...] [--fiber-methods bayer doste]
+        [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
         [--petsc-option KEY=VALUE ...] [--trajectory-petsc-option KEY=VALUE ...]
 
 INPUT is a file io4dolfinx reads (`inputs.read`) or a folder in the authors' Cobiveco/CobivecoX
 layout (`inputs.from_cobiveco_folder`). Runs under ``mpirun``; only rank 0 prints. Bad input
 (a missing file, missing or misnamed markers, a malformed option) ends with exit code 2 and a
-message on every rank's behalf, without a traceback.
+message on every rank's behalf, without a traceback. With ``--regions`` the AHA, Zhong and LVOT
+regions (`regions.regions`) go into the output file as cell tags.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from mpi4py import MPI
 from . import __version__
 from .inputs import SUFFIX_BACKENDS, from_cobiveco_folder, infer_backend, read
 from .io import BACKENDS, save
+from .regions import regions
 from .result import compute
 
 __all__ = ["build_parser", "main", "parse_option"]
@@ -156,6 +159,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="also solve the Laplace problems of these rule-based fiber methods",
     )
+    comp.add_argument(
+        "--regions",
+        action="store_true",
+        help="also compute the AHA (1-17), Zhong (18-32) and LVOT (33) regions and save them as "
+        "cell tags 'regions'",
+    )
+    comp.add_argument(
+        "--levels",
+        choices=("ab", "short-axis"),
+        help="levels of the regions: from ab (default) or planes perpendicular to the long axis",
+    )
+    comp.add_argument(
+        "--rv-septum-fraction",
+        type=float,
+        help="the RV's share of the septum in [0, 1] (default 0.5)",
+    )
 
     solver = p.add_argument_group("solvers")
     solver.add_argument(
@@ -209,7 +228,27 @@ def _check_input_backend(backend: str) -> None:
         )
 
 
-def _summary(coords: Any, args: argparse.Namespace, backend: str, seconds: float) -> str:
+def _region_options(args: argparse.Namespace) -> dict[str, Any] | None:
+    """The keyword arguments of `regions.regions`, or None without ``--regions``."""
+    if not args.regions:
+        if args.levels is not None or args.rv_septum_fraction is not None:
+            raise InputError("--levels and --rv-septum-fraction need --regions")
+        return None
+    fraction = 0.5 if args.rv_septum_fraction is None else args.rv_septum_fraction
+    if not 0.0 <= fraction <= 1.0:
+        raise InputError(
+            f"--rv-septum-fraction: rv_septum_fraction must be in [0, 1], got {fraction}"
+        )
+    return {"levels": args.levels or "ab", "rv_septum_fraction": fraction}
+
+
+def _summary(
+    coords: Any,
+    args: argparse.Namespace,
+    backend: str,
+    seconds: float,
+    region_info: tuple[dict[str, Any], list[str]] | None = None,
+) -> str:
     mesh = coords.mesh
     tdim = mesh.topology.dim
     markers = ", ".join(
@@ -222,8 +261,14 @@ def _summary(coords: Any, args: argparse.Namespace, backend: str, seconds: float
         f"  input:   {args.input}",
         f"  markers: {markers}",
         f"  fields:  {', '.join(coords.fields())}; {len(coords.laplace)} Laplace solutions",
-        f"  output:  {args.output} ({backend}) in {seconds:.1f} s",
     ]
+    if region_info is not None:
+        opts, empty = region_info
+        lines.append(
+            f"  regions: levels {opts['levels']}, rv_septum_fraction {opts['rv_septum_fraction']:g}"
+            f"; empty: {', '.join(empty) if empty else 'none'}"
+        )
+    lines.append(f"  output:  {args.output} ({backend}) in {seconds:.1f} s")
     return "\n".join(lines)
 
 
@@ -237,6 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         petsc_options = _options(args.petsc_option)
         trajectory_petsc_options = _options(args.trajectory_petsc_option)
         names = _names(args.names)
+        region_options = _region_options(args)
         backend = args.backend or OUTPUT_SUFFIXES.get(args.output.suffix.lower(), "vtkhdf")
         folder = _check_paths(args, comm)
         input_backend = args.input_backend
@@ -268,7 +314,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             petsc_options=petsc_options,
             trajectory_petsc_options=trajectory_petsc_options,
         )
-        save(coords, args.output, backend=backend)
+        region_info = None
+        result = None
+        if region_options is not None:
+            result = regions(coords, **region_options)
+            region_info = (region_options, result[2])
+        save(coords, args.output, backend=backend, regions=result)
         seconds = comm.allreduce(time.perf_counter() - start, op=MPI.MAX)
     except (ValueError, FileNotFoundError, ImportError) as e:
         # raised on every rank: the checks are made on rank 0 and broadcast, or are collective
@@ -286,7 +337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         comm.Abort(1)
         raise  # not reached
     if comm.rank == 0:
-        print(_summary(coords, args, backend, seconds))
+        print(_summary(coords, args, backend, seconds, region_info))
     return 0
 
 

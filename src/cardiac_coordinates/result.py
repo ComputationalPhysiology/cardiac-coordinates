@@ -61,6 +61,8 @@ class Coordinates:
       (`fiber_laplace.find_apex`) as ``{"lv": [x, y, z], "rv": [x, y, z] or None}`` in plain
       floats, else None.
     - ``version``: the package version.
+    - ``regions``: None from `compute`; the cell tags and markers of `regions.regions` when they
+      were saved with the result (`io.save` ``regions=``) and read back by `io.load`.
     """
 
     mesh: dolfinx.mesh.Mesh
@@ -79,6 +81,7 @@ class Coordinates:
     valve_centres: dict[str, np.ndarray]
     options: dict[str, Any]
     version: str
+    regions: tuple[dolfinx.mesh.MeshTags, dict[str, tuple[int, int]]] | None = None
 
     def fields(self) -> dict[str, dolfinx.fem.Function]:
         """The coordinates under their output names: ``tv``, ``tm``, ``ab``, ``rt``, ``rtSin``,

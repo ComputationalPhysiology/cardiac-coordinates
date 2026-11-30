@@ -262,3 +262,21 @@ deliberate deviation of this port, is recorded here.
 - Parallel: ghost coordinates from `tabulate_dof_coordinates` can differ from the owner's in the last bits,
   so every nearest-point query is done for the owned vertices and sent to the ghosts, and points are
   identified by global index, not by coordinates.
+
+## Regions (`examples/example_aha_parcellation.m`, `examples/README_AHA_parcellation.md`)
+
+- Level ends: the README's prose gives half-open intervals (apex [0, 1/10), apical [1/10, 4/10), ...),
+  its table and the script use `ab <= 1/10` for the apex and `(a, b]` for the levels above (apical
+  `1/10 < ab <= 4/10`, mid `4/10 < ab <= 7/10`, basal `ab > 7/10`). The port follows the script: a cell
+  with `ab` exactly 1/10 is apex. The sectors are `[a, b)` in both (`rt` = 1 inferior), as ported.
+- The script labels vertices; the port labels cells, by the coordinates at the cell midpoint (the mean of
+  the vertex values; `rt` unwrapped across the 0/1 seam first). A bridge cell (a vertex with `bridge` > 0,
+  as `SplitMesh.m` labels cells) takes `rt` from its bridge vertices only.
+- LV or RV: the script uses the binary `tv`; the port uses the transventricular Laplace solution with
+  `rv_septum_fraction` for septal cells (0.5 reproduces `tv` up to the midpoint), as cardiac-geometriesx.
+- The RV gets the 15 regions of Zhong et al. (2012) with cardiac-geometriesx's tags 18-32 (17 + Zhong's
+  number), not the script's AHA-like RV regions 18-34: the same tag means a different region in the two
+  schemes. Zhong's levels have no apex cap; `ab <= 1/10` joins the RV's apical level.
+- CobivecoX: the levels span the whole ventricular part (`ab` up to 1), not the extended scheme of
+  `example_extended_aha_parcellation.m`; the LV bridge is the LVOT (33); the RV bridge is cut at
+  `rt` = 1.25, inlet (32, `rt` < 1.25: `rt` is 1 at the tricuspid valve) and outlet (31).

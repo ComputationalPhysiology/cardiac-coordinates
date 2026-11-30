@@ -3,6 +3,8 @@
 Everything goes through io4dolfinx. The file holds:
 
 - the mesh (``write_mesh``) and the facet tags under the name ``facet_tags``;
+- optionally the regions (`regions.regions`) as cell tags under the name ``regions``, with their
+  markers in the attribute ``region_markers``;
 - every field (`Coordinates.fields`, under the output names ``tv``, ``tm``, ``ab``, ``rt``,
   ``rtSin``, ``rtCos``, ``bridge``) and every Laplace solution under ``laplace.<key>`` with each
   ``/`` of the key replaced by ``.`` (``laplace.bayer.apex``). A Function stored under two keys
@@ -46,12 +48,14 @@ import numpy as np
 from .axes import HeartAxes
 from .result import Coordinates
 
-__all__ = ["BACKENDS", "FACET_TAGS", "save", "load"]
+__all__ = ["BACKENDS", "FACET_TAGS", "REGIONS", "save", "load"]
 
 #: backends `save` and `load` accept (each also as io4dolfinx's ``<name>-serial``)
 BACKENDS = ("vtkhdf", "adios2", "h5py")
 #: name of the facet tags in the file
 FACET_TAGS = "facet_tags"
+#: name of the region cell tags in the file
+REGIONS = "regions"
 #: name of the attribute group
 ATTRIBUTES = "cardiac_coordinates"
 #: version of the file layout, stored as the ``format`` attribute
@@ -139,7 +143,12 @@ def _layout(coords: Coordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.
     return layout, arrays
 
 
-def save(coords: Coordinates, filename: Path | str, backend: str = "vtkhdf") -> None:
+def save(
+    coords: Coordinates,
+    filename: Path | str,
+    backend: str = "vtkhdf",
+    regions: tuple[Any, ...] | None = None,
+) -> None:
     """Save ``coords`` to ``filename`` (overwritten), to be read back with `load`. Collective.
 
     Parameters
@@ -151,6 +160,10 @@ def save(coords: Coordinates, filename: Path | str, backend: str = "vtkhdf") -> 
     backend
         ``"vtkhdf"`` (default; the functions as point data, opens in ParaView), ``"adios2"`` or
         ``"h5py"`` (the functions as io4dolfinx function checkpoints).
+    regions
+        Cell tags and markers to store with the result, ``(MeshTags, markers)`` or the triple
+        `regions.regions` returns (the list of empty regions is not stored). Default:
+        ``coords.regions`` (None: no regions).
 
     Raises
     ------
@@ -164,6 +177,13 @@ def save(coords: Coordinates, filename: Path | str, backend: str = "vtkhdf") -> 
 
     io4dolfinx.write_mesh(filename, mesh, mode=io4dolfinx.FileMode.write, backend=backend)
     io4dolfinx.write_meshtags(filename, mesh, coords.ffun, meshtag_name=FACET_TAGS, backend=backend)
+    if regions is None:
+        regions = coords.regions
+    if regions is not None:
+        region_tags, region_markers = regions[0], regions[1]
+        io4dolfinx.write_meshtags(
+            filename, mesh, region_tags, meshtag_name=REGIONS, backend=backend
+        )
     geometry_space = _geometry_space(mesh) if _point_data(backend) else None
     for name, f in arrays.items():
         if geometry_space is not None:
@@ -190,6 +210,8 @@ def save(coords: Coordinates, filename: Path | str, backend: str = "vtkhdf") -> 
         "valve_centres": {k: _array(v) for k, v in coords.valve_centres.items()},
         "functions": layout,
     }
+    if regions is not None:
+        attributes["region_markers"] = {k: [int(t) for t in v] for k, v in region_markers.items()}
     abackend = _attribute_backend(backend)
     # io4dolfinx types the values as arrays; its h5py backend stores strings as they are
     encoded: dict[str, Any] = {k: _encode(v, abackend) for k, v in attributes.items()}
@@ -271,7 +293,8 @@ def load(
     The mesh is distributed over ``comm`` (independently of the number of ranks it was saved
     on). Fields and Laplace solutions come back in Lagrange of the degree they were saved with
     (P1 for the coordinates), named by their output name (fields) or key (Laplace solutions);
-    keys that shared a Function when saved share one again.
+    keys that shared a Function when saved share one again. Regions saved with the result come
+    back as ``Coordinates.regions`` (cell tags named ``regions`` and their markers), else None.
 
     Raises
     ------
@@ -314,6 +337,13 @@ def load(
         if not any(f is g for g in fields.values()) and f.name.startswith("laplace."):
             f.name = k
 
+    regions = None
+    if "region_markers" in attrs:
+        region_tags = io4dolfinx.read_meshtags(filename, mesh, REGIONS, backend=backend)
+        region_tags.name = REGIONS
+        region_markers = {k: (int(v[0]), int(v[1])) for k, v in attrs["region_markers"].items()}
+        regions = (region_tags, region_markers)
+
     return Coordinates(
         mesh=mesh,
         ffun=ffun,
@@ -331,4 +361,5 @@ def load(
         valve_centres={k: _from_array(v) for k, v in attrs["valve_centres"].items()},
         options=attrs["options"],
         version=attrs["version"],
+        regions=regions,
     )

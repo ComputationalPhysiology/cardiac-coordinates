@@ -1,3 +1,6 @@
+import os
+import shutil
+
 from mpi4py import MPI
 
 import pytest
@@ -105,3 +108,43 @@ def reference_zip():
         return datasets.cobivecox_zip()
     except Exception as e:  # no env var / cache and no network
         pytest.skip(f"CobivecoX data not available: {e}")
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_geo(request, tmp_path_factory):
+    """The UKB mean shape (ED) with outflow tracts and valves, generated once with
+    cardiac-geometriesx and ukb-atlas and cached in the pytest cache: (geometry, folder); the
+    folder also holds ukb-atlas's ``landmarks_ED.json``."""
+    cg_mesh = pytest.importorskip("cardiac_geometries.mesh")
+    try:
+        import ukb.cli  # noqa: F401
+    except ImportError as e:
+        pytest.skip(f"ukb-atlas is not installed: {e}")
+    if shutil.which("gmsh") is None:
+        try:
+            import gmsh  # noqa: F401
+        except ImportError:
+            pytest.skip("gmsh is not available to mesh the UKB atlas")
+    comm = MPI.COMM_WORLD
+    outdir = None
+    if comm.rank == 0:
+        try:
+            outdir = str(request.config.cache.mkdir("ukb_mean_ed_10"))
+        except Exception:
+            outdir = str(tmp_path_factory.mktemp("ukb_mean"))
+    outdir = comm.bcast(outdir, root=0)
+    reuse = os.path.isfile(os.path.join(outdir, "info.json"))
+    kwargs = dict(char_length_max=10.0, char_length_min=10.0, create_fibers=False, comm=comm)
+    try:
+        geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
+    except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh
+        geo = cg_mesh.ukb(outdir, reuse_mesh=False, **kwargs)
+    return geo, outdir
+
+
+@pytest.fixture(scope="session")
+def ukb_mean(ukb_mean_geo):
+    """The UKB mean shape: (mesh, ffun, markers) with markers ``name -> [tag]``."""
+    geo, _ = ukb_mean_geo
+    markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+    return geo.mesh, geo.ffun, markers

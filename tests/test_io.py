@@ -225,3 +225,67 @@ def test_load_rejects_other_files(flat, shared_tmp):
         load(fn)
     with pytest.raises(FileNotFoundError):
         load(shared_tmp / "missing.vtkhdf")
+
+
+def _region_rows(mesh: dolfinx.mesh.Mesh, tags: dolfinx.mesh.MeshTags) -> np.ndarray:
+    """Owned tagged cells as rows (sorted vertex coordinates, tag), gathered and sorted."""
+    tdim = mesh.topology.dim
+    owned = tags.indices < mesh.topology.index_map(tdim).size_local
+    cells, values = tags.indices[owned], tags.values[owned]
+    nodes = dolfinx.mesh.entities_to_geometry(mesh, tdim, cells, False)[:, :4]
+    pts = mesh.geometry.x[nodes]
+    pts = np.array([p[np.lexsort(p.T)] for p in pts]).reshape(len(cells), 12)
+    rows = gather(mesh.comm, np.hstack([pts, values[:, None].astype(float)]))
+    return rows[np.lexsort(rows.T)]
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("backend", ["vtkhdf", "h5py", "adios2"])
+def test_roundtrip_regions(flat, shared_tmp, backend):
+    """Regions saved into the result file (cell tags ``regions`` and their markers) come back
+    with `load` as ``Coordinates.regions``; a result saved without them loads with None, and a
+    loaded result saves its regions again."""
+    from cardiac_coordinates import region_markers, regions
+
+    if backend == "adios2":
+        pytest.importorskip("adios2")
+    tags, markers, _ = regions(flat)
+    assert flat.regions is None
+    suffix = {"vtkhdf": ".vtkhdf", "h5py": ".h5", "adios2": ".bp"}[backend]
+    fn = shared_tmp / f"regions{suffix}"
+    save(flat, fn, backend=backend, regions=(tags, markers))
+    c = load(fn, backend=backend)
+    _assert_same(flat, c)
+    assert c.regions is not None
+    ltags, lmarkers = c.regions
+    assert lmarkers == markers == region_markers()
+    assert ltags.dim == 3 and ltags.name == "regions"
+    assert np.array_equal(_region_rows(flat.mesh, tags), _region_rows(c.mesh, ltags))
+
+    fn2 = shared_tmp / f"again{suffix}"
+    save(c, fn2, backend=backend)  # the loaded regions
+    c2 = load(fn2, backend=backend)
+    assert c2.regions is not None and c2.regions[1] == markers
+    assert np.array_equal(_region_rows(flat.mesh, tags), _region_rows(c2.mesh, c2.regions[0]))
+
+    fn3 = shared_tmp / f"none{suffix}"
+    save(flat, fn3, backend=backend)
+    assert load(fn3, backend=backend).regions is None
+
+
+@pytest.mark.mpi
+def test_roundtrip_regions_other_ranks(flat, shared_tmp):
+    """Regions saved on all ranks of COMM_WORLD, loaded on one rank (and the triple `regions`
+    returns is accepted)."""
+    from cardiac_coordinates import regions
+
+    comm = MPI.COMM_WORLD
+    result = regions(flat)
+    fn = shared_tmp / "regions.vtkhdf"
+    save(flat, fn, regions=result)
+    rows = _region_rows(flat.mesh, result[0])
+    if comm.rank == 0:
+        c = load(fn, comm=MPI.COMM_SELF)
+        assert c.regions is not None and c.regions[1] == result[1]
+        assert np.array_equal(rows, _region_rows(c.mesh, c.regions[0]))
+    comm.barrier()
