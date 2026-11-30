@@ -167,10 +167,15 @@ def test_compute_p2_mesh(biv_fine, biv_fine_p2):
     - rtSin, rtCos [0.035, 0.025]: BASE (273; rtSin up to 0.33, rtCos up to 0.79). They are
       sin and cos of 2 pi rt, so the rt difference on BASE (0.022 off the rim, checked above) is
       amplified up to 2 pi.
-    - ab [0.040]: the RV endocardium (1018; up to 0.073 at 26 vertices). Not a P2 defect: given
-      the P1 mesh's tm, rtSin, rtCos and abLaplace, the apicobasal step on the P2 mesh gives the
-      P1 ab within 0.001 everywhere (checked below), so the difference comes from the geometry's
-      change of its inputs, extrapolated beyond the last tm isosurface (0.95).
+    - ab [0.044]: RV-endocardium vertices with ab > 0.6 on either mesh (529, 11.6%; up to 0.073 at
+      26 vertices, all on the RV endocardium with tm = 1 and P1 ab 0.62-0.93). Not a P2 defect:
+      given the P1 mesh's tm, rtSin, rtCos and abLaplace, the apicobasal step on the P2 mesh gives
+      the P1 ab within 0.001 everywhere (checked below), and abLaplace itself differs by 0.0027
+      at most (checked unmasked), so the difference comes from the geometry's change of tm and rt,
+      extrapolated beyond the last tm isosurface (0.95) towards the base.
+
+    Unmasked: the tv and ab Laplace solutions (max 0.0098 and 0.0027). Each mask is below 12% of
+    the vertices.
     """
     from cardiac_coordinates.apicobasal import apicobasal_on
     from cardiac_coordinates.result import _compute
@@ -208,14 +213,17 @@ def test_compute_p2_mesh(biv_fine, biv_fine_p2):
         "rt": rim,
         "rtSin": base,
         "rtCos": base,
-        "ab": rv,
+        "ab": rv & (np.maximum(v1["ab"], v2["ab"]) > 0.6),
     }
     for k in NAMES:
         d = _circ(v2[k], v1[k]) if k == "rt" else np.abs(v2[k] - v1[k])
         m = masks[k]
-        assert m.sum() < 0.25 * len(d), (k, m.sum())
+        assert m.sum() < 0.12 * len(d), (k, m.sum())
         assert d[~m].max() < P2_TOL, (k, d[~m].max(), m.sum())
         assert np.median(d) < 0.01 and np.percentile(d, 95) < P2_TOL, k
+    # the continuous Laplace solutions behind tv and ab, unmasked
+    for k in ("laplace/tv", "laplace/ab"):
+        assert np.abs(v2[k] - v1[k]).max() < P2_TOL, (k, np.abs(v2[k] - v1[k]).max())
 
     # the apicobasal step itself on the curved mesh: the P1 mesh's inputs give the P1 ab
     order1 = np.lexsort(dof_coordinates(V1).T)
