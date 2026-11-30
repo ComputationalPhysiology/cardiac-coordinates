@@ -32,3 +32,6 @@ jobs:
 
       - name: Run reference tests
         run: python3 -m pytest -m slow --runslow -v
+
+      - name: Run reference tests in parallel
+        run: mpirun -n 2 python3 -m pytest -m "slow and mpi" --runslow -v

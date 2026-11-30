@@ -74,6 +74,23 @@ The documentation covers the method, the differences from the authors' code and 
 regions, the comparison with the authors' results on their ten CobivecoX patients, and three
 demos: a flat-base BiV ellipsoid, a CobivecoX patient and the UK Biobank mean shape.
 
+## Tests
+
+The checks CI runs, to run locally before a commit (no Docker needed; the reference data come from
+Zenodo, or from a folder given by `CARDIAC_COORDINATES_DATA`):
+
+```bash
+pre-commit run --all-files
+python3 -m pytest -q
+mpirun -n 2 python3 -m pytest -q -m mpi
+# the reference comparison (slow, needs the CobivecoX data)
+python3 -m pytest -q -m slow --runslow
+mpirun -n 2 python3 -m pytest -q -m "slow and mpi" --runslow
+# documentation and package
+jupyter book build -W .
+python3 -m build && python3 -m twine check dist/*
+```
+
 ## Citing
 
 If you use this package, please cite the papers of the method:

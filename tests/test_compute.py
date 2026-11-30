@@ -285,3 +285,38 @@ def test_compute_cobivecox_case(reference_zip, tmp_path_factory):
     sel = vent_all & (ref["ab"] <= 1.0) & (ref["rt"] <= 1.0)
     assert np.median(_circ(ours["rt"][sel], ref["rt"][sel])) < 0.005
     assert np.median(np.abs(ours["ab"][sel] - ref["ab"][sel])) < 0.01
+
+
+#: direct solves everywhere: iterative (CG + GAMG) noise alone differs by up to 1.5e-6 between
+#: partitions on a reference case (rtCos, measured), which would hide the partition dependence
+DIRECT = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+#: ab differs by up to 1.6e-6 at about 30 vertices on CHD0017001 (1 vs 2 ranks, direct solves):
+#: the contour curves of the extrapolation come out in a partition-dependent order (same curves),
+#: so its sums run in a different order. Open: canonical curve order in apicobasal.contour_curves.
+AB_TOL = 1e-5
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+@pytest.mark.filterwarnings(LAMBDA)  # falls back on the reference meshes (docs/differences.md)
+def test_compute_cobivecox_mpi_equal(reference_zip, tmp_path_factory):
+    """CobivecoX on a reference case (with bridges) is the same on any number of ranks as on one:
+    every field and Laplace solution within 1e-6 (``ab`` within `AB_TOL`), matched by exact vertex
+    coordinates, with direct solves."""
+    from cardiac_coordinates import datasets, from_cobiveco_folder
+
+    comm = MPI.COMM_WORLD
+    case = "CHD0017001"
+    root = comm.bcast(str(tmp_path_factory.mktemp("mpi_eq")) if comm.rank == 0 else None, root=0)
+    if comm.rank == 0:
+        datasets.extract_case(reference_zip, case, root)
+    comm.barrier()
+    folder = os.path.join(root, case)
+    opts = dict(petsc_options=DIRECT)
+    x, v = _gathered(compute(*from_cobiveco_folder(folder, comm, case=case), **opts))
+    x1, v1 = _gathered(compute(*from_cobiveco_folder(folder, MPI.COMM_SELF, case=case), **opts))
+    assert np.array_equal(x, x1)
+    assert set(v) == set(v1)
+    for k in v:
+        d = _circ(v[k], v1[k]) if k == "rt" else np.abs(v[k] - v1[k])
+        assert d.max() < (AB_TOL if k == "ab" else 1e-6), (k, d.max())
