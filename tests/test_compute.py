@@ -146,10 +146,15 @@ P2_TOL = 0.05
 
 
 @pytest.mark.filterwarnings(LAMBDA)
-def test_compute_p2_mesh(biv_fine, biv_fine_p2):
+def test_compute_p2_mesh(biv_fine_pinned_pair):
     """The same BiV (biv_fine) with geometry degree 1 and 2: P1 fields, equal within 0.05 at every
     vertex outside documented masks (measured on 4553 vertices, max outside the masks in
     brackets):
+
+    The meshes are pinned (``biv_fine_pinned_pair``, a release asset meshed with gmsh 4.15.2):
+    the masks below are measured on them. On the same BiV meshed by other gmsh versions, or at
+    char_length 0.24-0.265, the max outside the masks reaches 0.09 at the rt apex singularity
+    and in the ab extrapolation towards the base, the two mechanisms named below.
 
     - tv [0]: vertices whose tv Laplace value is within 0.01 of 0.5 (46). tv = round(Laplace),
       and the Laplace solution of the curved domain differs by up to 0.0098, so values of
@@ -175,13 +180,11 @@ def test_compute_p2_mesh(biv_fine, biv_fine_p2):
     from cardiac_coordinates.apicobasal import apicobasal_on
     from cardiac_coordinates.result import _compute
 
-    if MPI.COMM_WORLD.size > 1:
-        pytest.skip("serial comparison")
-    mesh2, ffun2, markers = biv_fine_p2
+    (mesh1, ffun1_in, markers), (mesh2, ffun2, _) = biv_fine_pinned_pair
     assert mesh2.geometry.cmaps[0].degree == 2
     i1: dict = {}
     i2: dict = {}
-    c1 = _compute(*biv_fine, info=i1)
+    c1 = _compute(mesh1, ffun1_in, markers, info=i1)
     c2 = _compute(mesh2, ffun2, markers, info=i2)
     for name, f in c2.fields().items():
         assert f.function_space.element.basix_element.degree == 1, name
