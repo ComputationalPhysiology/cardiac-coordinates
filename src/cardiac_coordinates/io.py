@@ -294,7 +294,9 @@ def load(
     on). Fields and Laplace solutions come back in Lagrange of the degree they were saved with
     (P1 for the coordinates), named by their output name (fields) or key (Laplace solutions);
     keys that shared a Function when saved share one again. Regions saved with the result come
-    back as ``Coordinates.regions`` (cell tags named ``regions`` and their markers), else None.
+    back as ``Coordinates.regions`` (cell tags named ``regions`` and their markers), else None;
+    the loaded tags include the ghost cells (`regions.regions` returns owned cells only). The
+    options come back through JSON: tuples become lists and non-string keys strings.
 
     Raises
     ------

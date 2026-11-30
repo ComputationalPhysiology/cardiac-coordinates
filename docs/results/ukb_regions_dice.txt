@@ -1,0 +1,35 @@
+region                    ours  template  dice
+ 1 BASAL-ANTERIOR             316      365  0.540
+ 2 BASAL-ANTEROSEPTAL         139      284  0.454
+ 3 BASAL-SEPTAL                86      313  0.386
+ 4 BASAL-INFERIOR             183      284  0.660
+ 5 BASAL-POSTERIOR            226      307  0.694
+ 6 BASAL-LATERAL              261      348  0.611
+ 7 MID-ANTERIOR               272      337  0.562
+ 8 MID-ANTEROSEPTAL           246      185  0.594
+ 9 MID-SEPTAL                 243      179  0.687
+10 MID-INFERIOR               281      233  0.537
+11 MID-POSTERIOR              257      295  0.377
+12 MID-LATERAL                256      316  0.444
+13 APICAL-ANTERIOR            430      333  0.624
+14 APICAL-SEPTAL              187      220  0.688
+15 APICAL-INFERIOR            359      292  0.553
+16 APICAL-LATERAL             391      330  0.521
+17 APEX                       457       75  0.267
+18 RV-BASAL-ANTERIOR          658      509  0.387
+19 RV-BASAL-LATERAL           470      451  0.615
+20 RV-BASAL-INFERIOR          400      773  0.670
+21 RV-BASAL-INFEROSEPTAL       59       98  0.395
+22 RV-BASAL-ANTEROSEPTAL      118      123  0.407
+23 RV-MID-ANTERIOR            497      364  0.511
+24 RV-MID-LATERAL             488      404  0.664
+25 RV-MID-INFERIOR            529      423  0.571
+26 RV-MID-INFEROSEPTAL        112       75  0.449
+27 RV-MID-ANTEROSEPTAL        154       95  0.418
+28 RV-APICAL-ANTERIOR         531      390  0.764
+29 RV-APICAL-INFERIOR         578      474  0.812
+30 RV-APICAL-SEPTAL           253      133  0.617
+31 RV-OUTLET                  869     1357  0.781
+32 RV-INLET                   415      480  0.758
+33 LVOT                       385      261  0.607
+agreement (all cells): 0.601

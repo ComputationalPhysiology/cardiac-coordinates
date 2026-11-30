@@ -1,8 +1,93 @@
 # cardiac-coordinates
 
-Biventricular cardiac coordinates on FEniCSx (dolfinx): a port of Cobiveco and CobivecoX
-that works on the input mesh without remeshing and runs in parallel.
+Biventricular coordinates for FEniCSx (dolfinx). The package is a Python port of the authors'
+MATLAB code for Cobiveco (Schuler et al. 2021) and its extension to hearts with four valves,
+CobivecoX (Pankewitz et al. 2024). It works on the input mesh as it is, without remeshing, and
+runs in parallel with MPI.
+
+From a tetrahedral mesh with tagged boundary surfaces, `compute` returns:
+
+- the coordinates `tv` (transventricular, 0 LV, 1 RV), `tm` (transmural), `ab` (apicobasal),
+  `rt` (rotational), `rtSin` and `rtCos`, plus `bridge` for CobivecoX. These are P1 functions with
+  the names and conventions of the authors' `result.vtu`;
+- the Laplace solutions behind them and, on request, those of the rule-based fiber methods of
+  Bayer et al. (2012) and Doste et al. (2019);
+- the heart axes, the apex and the valve centres.
+
+`regions` derives the 17 AHA segments, the 15 RV regions of Zhong et al. (2012) and the LVOT from
+the coordinates. `save` and `load` write the result to one file and read it back without
+recomputing.
 
 Status: under development (`0.1.0.dev0`).
 
-Licensed under Apache-2.0. See `NOTICE` for the credits to the original method and code.
+## Install
+
+The package needs dolfinx 0.10 or newer. With dolfinx installed:
+
+```bash
+python3 -m pip install cardiac-coordinates
+```
+
+To read the authors' Cobiveco/CobivecoX folders (`.vtu` and `.ply` files), install the extra
+`cobiveco-files` (adds pyvista):
+
+```bash
+python3 -m pip install "cardiac-coordinates[cobiveco-files]"
+```
+
+A conda-forge package is planned.
+
+## Quick start
+
+The surfaces need facet tags named `LV_ENDO`, `RV_ENDO` and `EPI`, plus `BASE` for a flat base
+(Cobiveco) or the valves `MV`, `AV`, `TV` and `PV` (CobivecoX). Other names can be remapped with
+`names`.
+
+```python
+from mpi4py import MPI
+import cardiac_coordinates
+
+# a dolfinx mesh, its facet tags, and markers name -> (tag, dim)
+mesh, ffun, markers = cardiac_coordinates.read("heart.vtkhdf", MPI.COMM_WORLD)
+
+coords = cardiac_coordinates.compute(mesh, ffun, markers)
+print(coords.variant)  # "cobiveco" (flat base) or "cobivecox" (four valves)
+ab = coords.ab  # a dolfinx Function on the mesh vertices
+
+tags, region_markers, empty = cardiac_coordinates.regions(coords)
+cardiac_coordinates.save(coords, "coordinates.vtkhdf", regions=(tags, region_markers))
+coords = cardiac_coordinates.load("coordinates.vtkhdf", MPI.COMM_WORLD)
+```
+
+The command-line tool does the same:
+
+```bash
+mpirun -n 4 cardiac-coordinates heart.vtkhdf -o coordinates.vtkhdf --regions
+```
+
+The input can also be a folder in the authors' layout (a `.vtu` volume plus one `.ply` file per
+surface). The output opens in ParaView. See `cardiac-coordinates --help`.
+
+## Documentation
+
+The documentation covers the method, the differences from the authors' code and papers, the
+regions, the comparison with the authors' results on their ten CobivecoX patients, and three
+demos: a flat-base BiV ellipsoid, a CobivecoX patient and the UK Biobank mean shape.
+
+## Citing
+
+If you use this package, please cite the papers of the method:
+
+- S. Schuler, N. Pilia, D. Potyagaylo, A. Loewe. Cobiveco: Consistent biventricular coordinates
+  for precise and intuitive description of position in the heart – with MATLAB implementation.
+  Medical Image Analysis 74:102247, 2021.
+  [doi:10.1016/j.media.2021.102247](https://doi.org/10.1016/j.media.2021.102247)
+- L. Pankewitz et al. CobivecoX: Consistent biventricular coordinates for hearts with congenital
+  heart disease. Medical Image Analysis 93:103091, 2024.
+  [doi:10.1016/j.media.2024.103091](https://doi.org/10.1016/j.media.2024.103091)
+
+## Licence
+
+Apache-2.0. The package includes code translated from Cobiveco v1.1.1
+(<https://github.com/KIT-IBT/Cobiveco>, Copyright 2021 Steffen Schuler, Karlsruhe Institute of
+Technology, Apache-2.0); see `NOTICE`.

@@ -361,8 +361,10 @@ def axes_from_surfaces(
     the apex to split the septal curve (`split_septal_curve`). The inputs are canonicalised first.
 
     ``cut_at_base`` (meshes without BASE, where the curve closes over the base): the curve is also
-    cut at its base point, the mirror of the apex rule: the curve point above the centre whose
-    projection onto the long axis line is nearest the centre.
+    cut at its base point, the mirror of the apex rule: the curve point above the centre that is
+    closest to the long-axis line through the centre (its projection onto the plane through the
+    centre perpendicular to the long axis is nearest the centre, as the apex in
+    ``computeHeartAxesAndApex.m``).
     """
     lv_pts, lv_tri = _canonical(*lv_endo)
     rv_pts, rv_tri = _canonical(*rv_endo)

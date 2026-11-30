@@ -1,0 +1,51 @@
+# Book settings
+# Learn more at https://jupyterbook.org/customize/config.html
+
+title: cardiac-coordinates
+author: Henrik Finsberg
+copyright: "2026"
+only_build_toc_files: true
+
+execute:
+  execute_notebooks: cache
+  timeout: 3000
+
+# Information about where the book exists on the web
+repository:
+  url: https://github.com/finsberg/cardiac-coordinates
+  branch: main
+
+html:
+  use_issues_button: true
+  use_repository_button: true
+
+parse:
+  myst_enable_extensions:
+    - amsmath
+    - dollarmath
+    - linkify
+    - html_image
+
+sphinx:
+  config:
+    myst_heading_anchors: 3
+    html_last_updated_fmt: "%b %d, %Y"
+    nb_execution_show_tb: True
+    nb_execution_raise_on_error: True
+    suppress_warnings: ["mystnb.unknown_mime_type"]
+    nb_custom_formats:  # https://jupyterbook.org/en/stable/file-types/jupytext.html#file-types-custom
+        .py:
+            - jupytext.reads
+            - fmt: py
+    intersphinx_mapping:
+      dolfinx: ["https://docs.fenicsproject.org/dolfinx/main/python", null]
+      numpy: ["https://numpy.org/doc/stable/", null]
+      mpi4py: ["https://mpi4py.readthedocs.io/en/stable", null]
+
+  extra_extensions:
+  - 'sphinx.ext.autodoc'
+  - 'sphinx.ext.napoleon'
+  - 'sphinx.ext.viewcode'
+  - 'sphinx.ext.intersphinx'
+
+exclude_patterns: [".superpowers/*", ".pytest_cache/*", "tests/.pytest_cache/*", "demos/biv_flat/*", "demos/ukb_mean/*", "demos/cobivecox_data/*"]

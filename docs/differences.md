@@ -1,10 +1,40 @@
 # Differences from Cobiveco and CobivecoX
 
-Where the Cobiveco v1.1.1 code and the papers disagree, the code wins. Each disagreement, and each
-deliberate deviation of this port, is recorded here.
+This package ports the Cobiveco MATLAB code at tag v1.1.1 (<https://github.com/KIT-IBT/Cobiveco>),
+which produced the CobivecoX reference data. Where the code and the papers (Schuler et al. 2021,
+Pankewitz et al. 2024) disagree, **the code wins**. This page records each such disagreement
+(first part) and each deliberate deviation of this port from the code (second part), so that none
+of our choices is presented as the authors'.
 
-## Code vs paper/comments
+## Summary
 
+- **No remeshing.** Every internal boundary (septum, ridge, the CobivecoX ventricles' septum and
+  ridge) is a staircase of mesh facets instead of a remeshed isosurface. Several rules below exist
+  only because of this (the split of the septal curve at the apex, ridge pockets, the apex cluster,
+  the trajectory regularisation).
+- **`BASE` optional for CobivecoX.** Meshes without `BASE` (UK Biobank) run; `EPI` then covers the
+  whole epicardium ([CobivecoX without BASE](#cobivecox-without-base-ukb-meshes)).
+- **Solvers.** PETSc instead of MATLAB's `pcg`/`minres`: CG + GAMG for the Laplace problems (one
+  direct retry on failure), MUMPS LU for the trajectory distances ([Solvers](#solvers)).
+- **Partition independence.** Ties are broken by exact coordinates or global indices, so results do
+  not depend on the number of MPI ranks; serial results change only at exact ties
+  ([Ties](#ties-and-partition-independence)).
+- **Regions.** Zhong's RV regions with the cardiac-geometriesx tags, not the authors' AHA-like RV
+  regions; per cell, with the level ends of the authors' script ([Regions](#regions)).
+- **Files.** One VTKHDF file per result, with the metadata in an HDF5 group next to the VTKHDF data
+  ([Files](#files)).
+
+## The code vs the papers and comments
+
+- `tv` is 0 on the LV and 1 on the RV in the code and the reference data; the 2021 paper's Eq. 10
+  says the opposite. The port follows the code.
+- `rt` on the ventricles: `computeRotationalVentricles.m` scales the free walls to [0, 2/3] and the
+  septum to [2/3, 1] for both variants, and the reference data agrees. The CobivecoX paper's
+  [0, 4/7] / [4/7, 6/7] is not what the code does.
+- On the intervalvular bridges the code puts the inflow-outflow coordinate into `rt`, scaled to
+  [1, 1.5] (`computeRotationalBridges.m`); there is no separate field, and `ab` reaches about 1.5
+  there. The port adds the field `bridge` (0 ventricles, 1 LV bridge, 2 RV bridge), because
+  `rtSin`/`rtCos` alone cannot tell a bridge from the free wall.
 - `computeTransmural.m` (CobivecoX): the comment says the basal part of the epicardium is excluded from
   the ridge Laplace, but `idsEpiNoBase = setdiff(idsEpi, idsSept)` and `idsEpi` already holds classes 1|2
   (EPI and BASE). The ridge Laplace therefore has the same zero set as the transmural Laplace (EPI and
@@ -12,7 +42,81 @@ deliberate deviation of this port, is recorded here.
 - Cobiveco gives each surface vertex one class (base 1, epi 2, LV 3, RV 4), so a rim vertex shared by
   BASE or EPI and an endocardium is epicardial; this port removes such vertices from the endocardial set.
 
-## Input surfaces (`prepareMesh0.m`)
+## This port vs the code
+
+### No remeshing
+
+The code remeshes with mmg along the 0.5 isosurface of the transventricular Laplace solution
+(`prepareMesh1.m`, `m1`) and of the ridge Laplace solution (`prepareMesh2.m`, `m2`); CobivecoX
+remeshes its ventricular part twice more (`m1Ventricles`, `m2Ventricles`). Every later step runs on
+the remeshed meshes, and the results are interpolated back to the input mesh (`baryInterpMat`).
+
+This port solves everything on the input mesh (author's decision). A cell is on one side of an
+internal boundary when the mean of the solution over its vertices is at least 0.5, and the boundary
+is the set of vertices shared by a cell on each side: a staircase, the rule the code applies to its
+remeshed mesh. The boundary therefore sits up to half a cell from the exact isosurface. In return
+there is no external remesher, every step runs in parallel, and every solution lives on the user's
+mesh. On the ten reference cases the errors do not concentrate at the internal boundaries
+([Reference comparison](reference.md)). The bridge cut is a staircase in the code too.
+
+### Solvers
+
+- Laplace problems and the apicobasal extrapolation: CG + GAMG, `ksp_rtol` 1e-10,
+  `ksp_error_if_not_converged` (fenicsx-ldrb 0.5.0's defaults, copied), instead of MATLAB's `pcg`
+  with `ichol`. The Dirichlet values are set exactly after every solve.
+- Retry (author's decision, 2026-11-30): when the caller passed no `petsc_options` and a default
+  CG + GAMG solve fails on any rank (a PETSc error or a negative convergence reason), the same system
+  is solved once more with MUMPS LU, and a warning is logged on rank 0. Serially on CHD0033401, CG +
+  GAMG stops on the ventricles' ridge Laplace problem ("indefinite preconditioner"). Options passed by
+  the caller are never retried.
+- Trajectory distances (author's decision, 2026-11-30): MUMPS LU by default
+  (`solvers.default_trajectory_petsc_options`, overridable with `trajectory_petsc_options`), instead
+  of MATLAB's `minres` with incomplete Cholesky. On the CobivecoX ventricles CG + GAMG broke down on
+  CHD0033401, and on CHD0017001 it left `rt` differences of about 1e-2 between 1 and 2 ranks at
+  about 30 cut-face vertices; with MUMPS the results agree on 1, 2 and 4 ranks to round-off. See
+  also the regularisation under the rotational coordinate below.
+- A solve whose KSP convergence reason is negative raises `RuntimeError`, also when the caller's
+  options do not set `ksp_error_if_not_converged` (PETSc raises for that option only once per
+  process).
+- The apicobasal extrapolation is warm-started from the previous solution (as MATLAB's `pcg`), so
+  user options with `ksp_type: preonly` fail there. For a direct solve pass, for example,
+  `{"ksp_type": "gmres", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}` (one iteration).
+
+### Ties and partition independence
+
+MATLAB runs serially and breaks ties by its point order. Here an owner and a ghost of the same
+vertex must reach the same decision, and the result must not depend on the partition, so:
+
+- Nearest-point queries (`parallel.nearest`) treat distances within a relative `TIE_RTOL` = 1e-9 of
+  the nearest one as ties and give them to the first point in a canonical (coordinate) order. They
+  are made for the owned vertices and the answers sent to the ghosts: ghost coordinates can differ
+  from the owner's in the last bits, so points are identified by global index, not by coordinates.
+- Per-vertex flags (septal vertex, ridge vertex, side of a cut) are or-reduced over all ranks that
+  hold the vertex.
+- Surface and curve data (septal surface, curves, contour lines) are gathered and put in a canonical
+  order before any geometric step; the apex cluster, the ridge pockets and the bridge paths work on
+  global indices.
+- Minima with ties (the apex point of each `tm` contour part: `abLaplace` within 1e-6) go to the
+  point nearest `HeartAxes.apex`; sorting by `abLaplace` orders values within 1e-6 of each other by
+  their coordinates; a point in no cell goes to the cell with the nearest centroid, ties to the
+  lexicographically smallest centroid.
+- The midpoint values of `regions` are means of the vertex values summed in sorted order, so a cell
+  gets the same value on every rank.
+
+Serial results change only at exact ties. Each rule is described with its step below.
+
+### Files
+
+`save` writes one file (VTKHDF by default, which ParaView opens) with the mesh, the facet tags,
+optionally the regions, every coordinate and Laplace solution, and the metadata (variant, version,
+markers, options, axes, valve centres). io4dolfinx 2.2.0's VTKHDF backend cannot write attributes, so
+the metadata goes into an HDF5 group `/cardiac_coordinates` in the same file, written with
+io4dolfinx's h5py backend outside the `/VTKHDF` group; ParaView and VTK still read the file. The
+metadata is stored as JSON, so options given as tuples come back as lists, and non-string keys as
+strings. Regions read back by `load` cover the ghost cells as well; `regions()` returns the owned
+cells only.
+
+### Input surfaces (`prepareMesh0.m`)
 
 - MATLAB maps vertex classes from the surface files (or the `.vtp` point array `class`) to the volume
   surface by nearest point. This port labels facets: a boundary facet takes the surface file with a triangle
@@ -22,7 +126,7 @@ deliberate deviation of this port, is recorded here.
   when each of its vertices lies on exactly one surface file. `geo1` (classes in `heart.vtp`) is read in the
   tests by writing one surface file per class first.
 
-## Heart axes and apex (`computeHeartAxesAndApex.m`)
+### Heart axes and apex (`computeHeartAxesAndApex.m`)
 
 - Septal surface: MATLAB takes the faces of `m1` tetrahedra with exactly three septal vertices
   (an exact isosurface after remeshing, each face once per adjacent tetrahedron). This port takes
@@ -52,7 +156,7 @@ deliberate deviation of this port, is recorded here.
 - `fminsearch` is `scipy.optimize.minimize(method="Nelder-Mead")` with the same initial simplex
   (5 % / 0.00025), coefficients and tolerances (1e-4); results agree to the tolerance.
 
-## Rotational coordinate (`computeRotational.m`, ridge part of `prepareMesh2.m`)
+### Rotational coordinate (`computeRotational.m`, ridge part of `prepareMesh2.m`)
 
 - Septal volume and ridge (consequence of no remeshing): Cobiveco remeshes along the 0.5 isosurface of
   the ridge Laplace solution (`m2`, mmg class 2 = ridge > 0.5 = septal volume, `ucl(1)`). This port puts a
@@ -107,7 +211,7 @@ deliberate deviation of this port, is recorded here.
   `rtCos` to `m0` and recovers `rt = atan2(rtSin, rtCos) / 2 pi`; with no remeshing there is no
   interpolation step, so `rtSin = sin(2 pi rt)` and `rtCos = cos(2 pi rt)` exactly.
 
-## Apicobasal coordinate (`computeApicobasal.m`, `secant.m`, `baryInterpMat.m`)
+### Apicobasal coordinate (`computeApicobasal.m`, `secant.m`, `baryInterpMat.m`)
 
 - One mesh: MATLAB contours `tm` on `m1` and interpolates `abLaplace`, `rtSin`, `rtCos` from `m2` to the
   contour points (`Mcs`). Here all fields live on the same P1 space and are interpolated along the cut edges
@@ -166,7 +270,7 @@ deliberate deviation of this port, is recorded here.
   and lambda falls back to its initial value. The port keeps the MATLAB rule. The reference `ab` of these
   cases is CobivecoX (measured to the valves and bridges), so it is compared in the CobivecoX step only.
 
-## CobivecoX bridges (`createGraphandSplitMesh.m`, `defineBridgesShortestPath.m`, `SplitMesh.m`)
+### CobivecoX bridges (`createGraphandSplitMesh.m`, `defineBridgesShortestPath.m`, `SplitMesh.m`)
 
 - v1.1.1 vs master: the cut is a fixed `rangesearch` radius of 1.0 (mm) around the fitted surfaces.
   `bridgeCutDistancePercentile` (75) exists only on master (after the reference data was made) and is
@@ -203,7 +307,7 @@ deliberate deviation of this port, is recorded here.
 - `planes` (mean point and least principal direction of each set of fitted points) is information only.
   MATLAB computes plane normals (`pc1(1,:)`, a row of the coefficient matrix) but does not use them.
 
-## CobivecoX coordinates (`computeRotationalBridges.m`, `computeApicobasalBridges.m`, `computeRotationalVentricles.m`, `computeApicobasalVentricles.m`)
+### CobivecoX coordinates (`computeRotationalBridges.m`, `computeApicobasalBridges.m`, `computeRotationalVentricles.m`, `computeApicobasalVentricles.m`)
 
 - No remeshing: MATLAB remeshes the ventricular cells twice (`m1Ventricles` along the 0.5 level set of a
   transventricular Laplace solution on the ventricles, `m2Ventricles` along the ridge Laplace solution) and
@@ -264,7 +368,7 @@ deliberate deviation of this port, is recorded here.
   so every nearest-point query is done for the owned vertices and sent to the ghosts, and points are
   identified by global index, not by coordinates.
 
-## CobivecoX without BASE (UKB meshes)
+### CobivecoX without BASE (UKB meshes)
 
 The MATLAB code always has a BASE surface (`<case>_epi_base.ply`, class 1). UKB meshes from
 cardiac-geometriesx/ukb-atlas have LV_ENDO, RV_ENDO, EPI and the four valves, and EPI covers the whole
@@ -277,8 +381,10 @@ epicardium, the base between the valves included. The port accepts such meshes f
 - Heart axes: the epicardial septal curve (EPI triangles only, as MATLAB's `idsEpi`) closes over the base
   into a loop (on the UKB mean shape it touches the tricuspid annulus), so a ball around the apex leaves
   one arc and the split fails at any radius. Without BASE the curve is also cut at its base point, the
-  mirror of MATLAB's apex rule (the curve point above the centre whose projection onto the long axis line
-  is nearest the centre), by a ball of the same radius k·h as at the apex. With BASE nothing changes.
+  mirror of MATLAB's apex rule: the curve point above the centre that is closest to the long-axis
+  line through the centre (its projection onto the plane through the centre perpendicular to the
+  long axis is nearest the centre, as `computeHeartAxesAndApex.m` does for the apex below the
+  centre). It is cut by a ball of the same radius k·h as at the apex. With BASE nothing changes.
 - Spline misfit of the apicobasal coordinate (`5e-4 * norm(mean(class 1) - mean(apexPoints))`, a length
   scale): without BASE the mean of the ventricles' base (valves and cut faces, classes 5 to 10, the set
   where `ab` is 1) replaces the mean of BASE. On the 10 reference cases (which have BASE) the
@@ -286,18 +392,29 @@ epicardium, the base between the valves included. The port accepts such meshes f
   changes by at most 9.3e-4 (median at most 2e-5), so the reference cases keep BASE and meshes without
   it get nearly the same length scale. On the UKB mean shape (5 mm) `ab` is 0 at the apex, 1 on every valve, and
   its Spearman correlation with the height along the long axis is 0.97.
-- Coarse UKB meshes: at `char_length` 6 and 10 mm (mean edge length h 5.1 and 6.0 mm) the bridge
-  start search (`findPointInGraph`, tolerances in code millimetres) finds no path-graph vertex within its
-  tolerance (6 mm) or picks an isolated one (10 mm: a tricuspid start vertex with no neighbour in the
-  path graph), and `split_bridges` raises; the default (5 mm) and 2.5, 3, 4 and 7.5 mm work. MATLAB has the same search and
-  would fail the same way. The tests use the default size.
+- Coarse UKB meshes: the bridge start search (`findPointInGraph`, tolerances in code millimetres,
+  scaled by h / 1.275 here) looks for an endocardial path-graph vertex near each start point. On the
+  UKB mean shape at `char_length` 6 and 10 mm (mean edge length h 5.1 and 6.0 mm) it finds no vertex
+  within its tolerance (6 mm) or picks an isolated one (10 mm: a tricuspid start vertex with no
+  neighbour in the path graph), and `split_bridges` raises a `ValueError`. Sizes 2.5, 3, 4, 5 (the
+  default) and 7.5 mm worked in the sweep of Task 17b. MATLAB uses the same search (with absolute
+  tolerances), so it is no more robust on such meshes. gmsh does not mesh the atlas identically on
+  every run (the vertex count varies by a few per cent), and the same error also occurs on some
+  finer meshes: in repeated runs (2026-11-30) it failed for 1 of 13 meshes at 5 mm, 1 of 8 at 4 mm
+  and 1 of 8 at 3 mm, each time with no path-graph vertex within the tolerance of a start point.
+  Meshing again then helps. The tests use the default size on a cached mesh.
 
-## Regions (`examples/example_aha_parcellation.m`, `examples/README_AHA_parcellation.md`)
+### Regions
 
-- Level ends: the README's prose gives half-open intervals (apex [0, 1/10), apical [1/10, 4/10), ...),
-  its table and the script use `ab <= 1/10` for the apex and `(a, b]` for the levels above (apical
-  `1/10 < ab <= 4/10`, mid `4/10 < ab <= 7/10`, basal `ab > 7/10`). The port follows the script: a cell
-  with `ab` exactly 1/10 is apex. The sectors are `[a, b)` in both (`rt` = 1 inferior), as ported.
+The code's parcellation is an example script (`examples/example_aha_parcellation.m`,
+documented in `examples/README_AHA_parcellation.md`), not part of the package. The port's choices:
+
+- Level ends: the README's prose gives half-open intervals (apex [0, 1/10), apical [1/10, 4/10), ...).
+  Its table gives `ab < 1/10` for the LV apex (17) but `ab <= 1/10` for the RV apex (34), and `(a, b]`
+  for the levels above. Only the script uses `ab <= 1/10` for both apices, with `(a, b]` above
+  (apical `1/10 < ab <= 4/10`, mid `4/10 < ab <= 7/10`, basal `ab > 7/10`). The port follows the
+  script: a cell with `ab` exactly 1/10 is apex. The sectors are `[a, b)` in the table and the
+  script (`rt` = 1 inferior), as ported.
 - The script labels vertices; the port labels cells, by the coordinates at the cell midpoint (the mean of
   the vertex values; `rt` unwrapped across the 0/1 seam first). A bridge cell (a vertex with `bridge` > 0,
   as `SplitMesh.m` labels cells) takes `rt` from its bridge vertices only.
@@ -305,7 +422,13 @@ epicardium, the base between the valves included. The port accepts such meshes f
   `rv_septum_fraction` for septal cells (0.5 reproduces `tv` up to the midpoint), as cardiac-geometriesx.
 - The RV gets the 15 regions of Zhong et al. (2012) with cardiac-geometriesx's tags 18-32 (17 + Zhong's
   number), not the script's AHA-like RV regions 18-34: the same tag means a different region in the two
-  schemes. Zhong's levels have no apex cap; `ab <= 1/10` joins the RV's apical level.
+  schemes (both tables side by side in [Regions](regions.md)). Zhong's levels have no apex cap;
+  `ab <= 1/10` joins the RV's apical level.
 - CobivecoX: the levels span the whole ventricular part (`ab` up to 1), not the extended scheme of
   `example_extended_aha_parcellation.m`; the LV bridge is the LVOT (33); the RV bridge is cut at
   `rt` = 1.25, inlet (32, `rt` < 1.25: `rt` is 1 at the tricuspid valve) and outlet (31).
+- Flat-base (Cobiveco) meshes have no valves, so the outlet, inlet and LVOT stay empty; `regions`
+  returns the names of the empty regions instead of inventing a rule.
+- `levels="short-axis"` (planes perpendicular to the long axis, the same fractions of the
+  apex-to-base extent of the ventricles) is this package's option, for comparisons with image-based
+  AHA segmentations; the sectors still come from `rt`.

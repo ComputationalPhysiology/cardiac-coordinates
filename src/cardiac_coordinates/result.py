@@ -62,7 +62,9 @@ class Coordinates:
       floats, else None.
     - ``version``: the package version.
     - ``regions``: None from `compute`; the cell tags and markers of `regions.regions` when they
-      were saved with the result (`io.save` ``regions=``) and read back by `io.load`.
+      were saved with the result (`io.save` ``regions=``) and read back by `io.load`. Loaded tags
+      cover the ghost cells as well (io4dolfinx's ``read_meshtags``), whereas `regions.regions`
+      returns the owned cells only.
     """
 
     mesh: dolfinx.mesh.Mesh

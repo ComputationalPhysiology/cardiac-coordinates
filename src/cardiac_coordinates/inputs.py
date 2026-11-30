@@ -143,7 +143,7 @@ def from_cobiveco_folder(
     (``<case>_endo_lv.ply`` -> LV_ENDO, ``endo_rv`` -> RV_ENDO, ``epi_no_base`` or ``epi`` -> EPI,
     ``epi_base`` or ``base`` -> BASE, and ``mv``, ``av``, ``tv``, ``pv``) that has a triangle on
     its three vertices (vertices matched within 1e-6 of the mean edge length, or 4 float32
-    epsilons times the max |coordinate| (the round-off of the PLY files) if larger).
+    epsilons times the max ``|coordinate|`` (the round-off of the PLY files) if larger).
 
     Raises
     ------

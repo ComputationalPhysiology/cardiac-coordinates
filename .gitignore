@@ -33,3 +33,10 @@ docs/_build/
 # Data caches
 .cache/
 data/
+
+# Demo outputs
+demos/biv_flat/
+demos/ukb_mean/
+demos/cobivecox_data/
+demos/*.vtkhdf
+demos/*.png

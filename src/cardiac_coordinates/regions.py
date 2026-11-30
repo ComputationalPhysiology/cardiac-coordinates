@@ -254,7 +254,8 @@ def regions(
     tuple
         The tags of the owned cells (`dolfinx.mesh.MeshTags`, every owned cell tagged), the markers
         (`region_markers`) and the names of the regions without a cell on any rank (on a flat-base
-        mesh at least ``RV-OUTLET``, ``RV-INLET`` and ``LVOT``), in tag order.
+        mesh at least ``RV-OUTLET``, ``RV-INLET`` and ``LVOT``), in tag order. Tags read back by
+        `io.load` (``Coordinates.regions``) cover the ghost cells too.
 
     Raises
     ------
