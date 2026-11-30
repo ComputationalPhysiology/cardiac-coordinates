@@ -24,31 +24,49 @@ import cardiac_coordinates
 comm = MPI.COMM_WORLD
 outdir = Path("ukb_mean")
 
-# The mean shape at end diastole, at the default mesh size of 5 mm. The bridge paths start at
-# the endocardial vertices nearest to points at fixed angles around the valves, a search ported
-# from the authors' code with its tolerances. On coarse meshes (6 and 10 mm), and on an occasional
-# finer mesh, it finds no vertex and `compute` raises a `ValueError`; meshing again helps (see the
-# differences page).
-
-geo = cardiac_geometries.mesh.ukb(
-    outdir,
-    mode=-1,
-    case="ED",
-    char_length_max=5.0,
-    char_length_min=5.0,
-    create_fibers=False,
-    comm=comm,
-)
-print(geo.markers)
-
-# ## Coordinates
+# The mean shape at end diastole, at the default mesh size of 5 mm.
 #
 # The marker names already match the package's defaults. `fiber_methods` adds the Laplace
 # solutions of the rule-based fiber methods of Bayer et al. (2012) and Doste et al. (2019), with
 # the keys of [fenicsx-ldrb](https://finsberg.github.io/fenicsx-ldrb), solved with the same
 # markers.
+#
+# ```{note}
+# The loop below meshes the atlas again if `compute` fails to find the start of a bridge path.
+# This is a known limitation of the start search, which is ported from the authors' code with
+# its tolerances (see [Differences](/docs/differences.md#cobivecox-without-base-ukb-meshes)).
+# The search looks for the endocardial vertex nearest to a point at a fixed angle around a valve.
+# gmsh does not mesh the atlas identically on every run, and on about one mesh in ten (at 3 to
+# 5 mm; always at 6 and 10 mm) it finds no vertex within its tolerance and `compute` raises a
+# `ValueError`. A new mesh then works. Any other error is raised as it is.
+# ```
 
-coords = cardiac_coordinates.compute(geo.mesh, geo.ffun, geo.markers, fiber_methods=["doste"])
+#: the `ValueError` messages of the bridge start search (`bridges.split_bridges`)
+START_SEARCH_ERRORS = ("no graph vertex within", "no path between graph vertices")
+ATTEMPTS = 3
+
+for attempt in range(1, ATTEMPTS + 1):
+    geo = cardiac_geometries.mesh.ukb(
+        outdir,
+        mode=-1,
+        case="ED",
+        char_length_max=5.0,
+        char_length_min=5.0,
+        create_fibers=False,
+        comm=comm,
+    )
+    try:
+        coords = cardiac_coordinates.compute(
+            geo.mesh, geo.ffun, geo.markers, fiber_methods=["doste"]
+        )
+    except ValueError as e:
+        if attempt == ATTEMPTS or not any(m in str(e) for m in START_SEARCH_ERRORS):
+            raise
+        print(f"attempt {attempt}: {e}; meshing again")
+    else:
+        break
+
+print(geo.markers)
 print(coords.variant)
 print(sorted(coords.laplace))
 print("valve centres:", {k: np.round(v, 1) for k, v in coords.valve_centres.items()})
