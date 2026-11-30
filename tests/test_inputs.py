@@ -93,3 +93,21 @@ def test_vertex_class_files(tmp_path):
         c = cls[idx].reshape(-1, 3)
         votes = np.stack([(c == k).sum(axis=1) for k in range(len(SIDES))], axis=1)
         assert np.all(np.argmax(votes, axis=1) == names.index(name)), name
+
+
+def test_case_inferred_volume(tmp_path):
+    """Without ``case`` the case name comes from the ``*_endo_lv.ply`` file, and the volume
+    ``<case>.vtu`` is found; the communicator defaults to COMM_WORLD."""
+    _write_box(tmp_path)
+    (tmp_path / "result.vtu").rename(tmp_path / "box.vtu")
+    mesh, ffun, markers = from_cobiveco_folder(tmp_path)
+    assert mesh.comm.size == MPI.COMM_WORLD.size
+    assert set(markers) == {"LV_ENDO", "RV_ENDO", "EPI", "BASE", "MV", "AV"}
+
+
+def test_missing_volume_names_inferred_case(tmp_path):
+    _write_box(tmp_path)
+    (tmp_path / "result.vtu").unlink()
+    with pytest.raises(ValueError, match=r"no volume mesh \(box\.vtu or result\.vtu\)") as e:
+        from_cobiveco_folder(tmp_path, MPI.COMM_SELF)
+    assert "None" not in str(e.value)

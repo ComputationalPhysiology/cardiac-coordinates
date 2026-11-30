@@ -47,12 +47,17 @@ ROUND_OFF = 1e-6
 FLOAT32_EPS = float(np.finfo(np.float32).eps)
 
 
+def _infer_case(folder: Path) -> str:
+    """The case name: the prefix of the folder's only ``*_endo_lv.ply`` file."""
+    lv = sorted(folder.glob("*_endo_lv.ply"))
+    if len(lv) != 1:
+        raise ValueError(f"cannot tell the case: {len(lv)} *_endo_lv.ply files in {folder}")
+    return lv[0].name[: -len("_endo_lv.ply")]
+
+
 def _find_surfaces(folder: Path, case: str | None) -> dict[str, Path]:
-    if case is None:  # the case name is the prefix of the LV endocardium file
-        lv = sorted(folder.glob("*_endo_lv.ply"))
-        if len(lv) != 1:
-            raise ValueError(f"cannot tell the case: {len(lv)} *_endo_lv.ply files in {folder}")
-        case = lv[0].name[: -len("_endo_lv.ply")]
+    if case is None:
+        case = _infer_case(folder)
     prefix = f"{case}_"
     found: dict[str, Path] = {}
     for suffix, name in SURFACE_FILES.items():
@@ -134,10 +139,11 @@ def _label_facets(coords: np.ndarray, surfaces: dict, tol: float) -> tuple[np.nd
 
 
 def from_cobiveco_folder(
-    folder: Path, comm: MPI.Comm, case: str | None = None
+    folder: Path, comm: MPI.Comm = MPI.COMM_WORLD, case: str | None = None
 ) -> tuple[dolfinx.mesh.Mesh, dolfinx.mesh.MeshTags, dict[str, tuple[int, int]]]:
     """Read a Cobiveco or CobivecoX case folder: ``(mesh, ffun, markers)``.
 
+    ``case`` defaults to the prefix of the folder's only ``*_endo_lv.ply`` file.
     The volume is ``<case>.vtu`` (else ``result.vtu``), read already distributed with
     io4dolfinx's pyvista backend. Every boundary facet is labelled with the surface
     (``<case>_endo_lv.ply`` -> LV_ENDO, ``endo_rv`` -> RV_ENDO, ``epi_no_base`` or ``epi`` -> EPI,
@@ -160,7 +166,9 @@ def from_cobiveco_folder(
     import io4dolfinx
 
     folder = Path(folder)
-    volume = folder / f"{case}.vtu" if case else folder / "result.vtu"
+    if case is None:
+        case = _infer_case(folder)
+    volume = folder / f"{case}.vtu"
     if not volume.is_file():
         volume = folder / "result.vtu"
     if not volume.is_file():
