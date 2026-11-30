@@ -342,15 +342,27 @@ def _spaps(x: np.ndarray, y: np.ndarray, w: np.ndarray, tol: float):
 
 
 def _smooth_all(comm: MPI.Comm, curves: Curves, h: float, spline_misfit: float):
-    """`smooth_curve` for every line, split over the ranks round-robin and gathered."""
+    """`smooth_curve` for every line, split over the ranks round-robin and gathered.
+
+    A line that cannot be smoothed (`ValueError`) raises the same `ValueError` on every rank (the
+    first such line), so no rank is left waiting in the gather.
+    """
     n = len(curves.lines)
-    mine = {
-        i: smooth_curve(curves.apex[i], curves.lines[i], h, spline_misfit)
-        for i in range(comm.rank, n, comm.size)
-    }
+    mine: dict = {}
+    errors: dict[int, str] = {}
+    for i in range(comm.rank, n, comm.size):
+        try:
+            mine[i] = smooth_curve(curves.apex[i], curves.lines[i], h, spline_misfit)
+        except ValueError as err:
+            errors[i] = str(err)
     done: dict = {}
-    for part in comm.allgather(mine):
+    failed: dict[int, str] = {}
+    for part, part_errors in comm.allgather((mine, errors)):
         done.update(part)
+        failed.update(part_errors)
+    if failed:
+        i = min(failed)
+        raise ValueError(f"contour line {i}: {failed[i]}")
     points = np.vstack([done[i][0] for i in range(n)])
     ab = np.concatenate([done[i][1] for i in range(n)])
     length = np.repeat([done[i][2] for i in range(n)], NUM_CL_POINTS)
@@ -511,8 +523,9 @@ def extrapolate(
     Cobiveco, hwhm is 2.0-4.2 mm and lambda 1.34-1.85 times MATLAB's, see docs/differences.md),
     secant from
     ``(0.1 lambda, lambda)`` on ``rms(M ab - abSmoothCl) - ab_extrap_smooth/100`` with tolerance
-    ``1e-2 * ab_extrap_smooth/100``, warm-started solves. If the search fails (an error, or a
-    non-positive lambda), the initial lambda is used, as MATLAB's ``catch``.
+    ``1e-2 * ab_extrap_smooth/100``, warm-started solves (a ``preonly`` KSP, a direct solve, is
+    not warm-started). If the search fails (an error, or a non-positive lambda), the initial
+    lambda is used, as MATLAB's ``catch``.
 
     ``info`` (optional dict) receives ``lambda0``, ``target`` (the misfit target), ``tol`` (the
     secant tolerance), ``history`` (list of ``(lambda, rms misfit)``), ``lambda``, ``misfit``
@@ -555,7 +568,6 @@ def extrapolate(
 
     options: Any = PETSc.Options()
     ksp = PETSc.KSP().create(comm)
-    ksp.setInitialGuessNonzero(True)
     # the options in use (prefix, dict); None until the first solve. With petsc_options None, a
     # failed default solve is retried once with a direct solve (solvers.solve_with_retry), which
     # is then kept for the later solves of the lambda search
@@ -575,6 +587,8 @@ def extrapolate(
             options[prefix + k] = v
         ksp.setOptionsPrefix(prefix)
         ksp.setFromOptions()
+        # warm start (as MATLAB's pcg), except for a direct solve: preonly refuses a guess
+        ksp.setInitialGuessNonzero(ksp.getType() != PETSc.KSP.Type.PREONLY)
         used.update(prefix=prefix, opts=dict(opts))
 
     def run(opts: dict[str, Any]) -> None:

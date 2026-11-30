@@ -110,7 +110,9 @@ def _check_sanity(V, ffun, b, ax, ab, spearman, base_min=0.98):
 
 
 def _cobiveco_matlab_dir():
-    d = os.environ.get("COBIVECO_MATLAB_DIR", "/home/paper/third-party/cobiveco-matlab")
+    d = os.environ.get("COBIVECO_MATLAB_DIR")
+    if not d:
+        pytest.skip("set COBIVECO_MATLAB_DIR to a Cobiveco v1.1.1 checkout to run this test")
     if not os.path.isdir(os.path.join(d, "examples")):
         pytest.skip(f"Cobiveco MATLAB examples not found ({d}); set COBIVECO_MATLAB_DIR")
     return os.path.join(d, "examples")
@@ -346,4 +348,46 @@ def test_extrapolation_retry(flat, monkeypatch, caplog):
             warnings.simplefilter("ignore")  # the documented lambda fallback on this mesh
             ab2 = apicobasal(V, ffun, b, t, r, ax)
     assert any("solve ab_extrapolation" in rec.getMessage() for rec in caplog.records)
+    assert np.abs(ab2.x.array - ab.x.array).max() < 1e-6
+
+
+@pytest.mark.mpi
+def test_smooth_all_error_on_every_rank(monkeypatch):
+    """A curve that cannot be smoothed raises the same ValueError on every rank, also on the ranks
+    whose own curves were fine (they must not wait in the allgather)."""
+    from cardiac_coordinates import apicobasal
+    from cardiac_coordinates.apicobasal import Curves, _smooth_all, smooth_curve
+
+    comm = MPI.COMM_WORLD
+    t = np.linspace(0.0, 1.0, 20)
+    line = np.column_stack([t, t**2, np.zeros_like(t)])
+    n = 2 * comm.size + 1
+    bad = n - 1  # smoothed by the last rank (round-robin), so rank 0 is fine on its own
+
+    def fake(apex, points, h, misfit):
+        if points[0, 2] == bad:
+            raise ValueError("degenerate contour line (zero length)")
+        return smooth_curve(apex, points, h, misfit)
+
+    monkeypatch.setattr(apicobasal, "smooth_curve", fake)
+    lines = [line + [0.0, 0.0, float(i)] for i in range(n)]
+    curves = Curves(
+        lines=lines,
+        ab_laplace=[t] * n,
+        apex=[ln[0] - [0.0, 0.1, 0.0] for ln in lines],
+        apex_points=np.zeros((n, 3)),
+    )
+    with pytest.raises(ValueError, match=f"contour line {bad}: degenerate contour line"):
+        _smooth_all(comm, curves, 0.01, 1e-3)
+
+
+def test_extrapolation_preonly(flat):
+    """User options with ``ksp_type: preonly`` (a direct solve) work in the warm-started ab
+    extrapolation too: a preonly KSP gets no nonzero initial guess."""
+    mesh, ffun, V, b, s, t, ax, r, ab = flat
+    direct = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the documented lambda fallback on this mesh
+        ab2 = apicobasal(V, ffun, b, t, r, ax, petsc_options=direct)
+    assert np.all(np.isfinite(ab2.x.array))
     assert np.abs(ab2.x.array - ab.x.array).max() < 1e-6
