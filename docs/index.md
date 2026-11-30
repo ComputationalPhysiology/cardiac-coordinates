@@ -65,17 +65,20 @@ functions as io4dolfinx checkpoints. Things to know:
 ## Command line
 
 ```bash
-cardiac-coordinates INPUT -o OUTPUT [--variant cobiveco|cobivecox] [--names KEY=NAME ...]
-    [--fiber-methods bayer doste] [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
-    [--petsc-option KEY=VALUE ...] [--trajectory-petsc-option KEY=VALUE ...]
+cardiac-coordinates INPUT -o OUTPUT [--variant cobiveco|cobivecox] [--names KEY=NAME]
+    [--fiber-methods bayer|doste] [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
+    [--petsc-option KEY=VALUE] [--trajectory-petsc-option KEY=VALUE]
 ```
 
 `INPUT` is a mesh file or a folder in the authors' layout; the output is what `save` writes. The tool
-runs under `mpirun`. The options that take a list (`--names`, `--fiber-methods`, `--petsc-option`,
-`--trajectory-petsc-option`) take one or more items after a single flag; put them after `INPUT`,
-or they take `INPUT` as one of their items. PETSc option keys are written without the leading dash:
-`--petsc-option ksp_type=cg pc_type=hypre ksp_rtol=1e-10`. Values `true`/`false`, integers and
-floats are converted; other values are strings.
+runs under `mpirun`. `--names`, `--fiber-methods`, `--petsc-option` and
+`--trajectory-petsc-option` take one item each and can be repeated, before or after `INPUT`.
+PETSc options are `KEY=VALUE` without the leading dash:
+`--petsc-option ksp_type=cg --petsc-option pc_type=hypre --petsc-option ksp_rtol=1e-10`
+(`--petsc-option -ksp_type=cg` is read as an unknown option; `--petsc-option=-ksp_type=cg` works).
+Values `true`/`false`, integers and floats are converted; other values are strings. A CobivecoX
+bridge path that cannot be found (`BridgePathError`, a mesh too coarse or irregular near the
+valves) ends with exit code 2 and a message saying which path failed.
 
 ## Solvers
 
@@ -96,9 +99,9 @@ coords = cardiac_coordinates.compute(
 - Options you pass are used as they are and never retried.
 - A solve that does not converge raises `RuntimeError`, also without
   `ksp_error_if_not_converged`.
-- The apicobasal extrapolation starts from the previous solution, so `ksp_type: preonly` fails
-  there. For a direct solve, use GMRES with an LU preconditioner, which converges in one iteration:
-  `{"ksp_type": "gmres", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}`.
+- The apicobasal extrapolation starts from the previous solution, except with `ksp_type: preonly`
+  (a direct solve, for example `{"ksp_type": "preonly", "pc_type": "lu",
+  "pc_factor_mat_solver_type": "mumps"}`), which starts from zero.
 
 ## Warnings
 

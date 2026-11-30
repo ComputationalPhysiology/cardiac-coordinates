@@ -7,9 +7,9 @@ name = "cardiac-coordinates"
 version = "0.1.0.dev0"
 description = "Biventricular cardiac coordinates (a dolfinx port of Cobiveco and CobivecoX)"
 authors = [{name = "Henrik Finsberg", email = "henriknf@simula.no"}]
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
 ]

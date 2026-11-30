@@ -39,8 +39,8 @@ class Coordinates:
     - ``tv``, ``tm``, ``ab``, ``rt``, ``rt_sin``, ``rt_cos``: the coordinates, P1 functions on the
       mesh vertices (also on a higher-order mesh), with the names and conventions of the authors'
       ``result.vtu`` (``tv`` 0 LV, 1 RV; ``tm`` 0 epicardium and septum, 1 endocardium; ``ab`` 0
-      apex, 1 base; ``rt`` in [0, 1] on the ventricles; for CobivecoX ``rt`` and ``ab`` in
-      [1, 1.5] on the bridges, see `cobivecox.cobivecox_coordinates`).
+      apex, 1 base; ``rt`` in [0, 1] on the ventricles; for CobivecoX ``rt`` and ``ab`` from 1
+      to about 1.5 on the bridges, not clipped, see `cobivecox.cobivecox_coordinates`).
     - ``bridge``: CobivecoX only (else None): 0 ventricles, 1 LV bridge, 2 RV bridge.
     - ``laplace``: the raw Laplace solutions (P1): ``tv`` (0 LV_ENDO, 1 RV_ENDO), ``tm``
       (0 epicardium and septum, 1 endocardium), ``ridge`` (0 epicardium, 1 septum) on the whole

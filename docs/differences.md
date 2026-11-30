@@ -78,9 +78,9 @@ mesh. On the ten reference cases the errors do not concentrate at the internal b
 - A solve whose KSP convergence reason is negative raises `RuntimeError`, also when the caller's
   options do not set `ksp_error_if_not_converged` (PETSc raises for that option only once per
   process).
-- The apicobasal extrapolation is warm-started from the previous solution (as MATLAB's `pcg`), so
-  user options with `ksp_type: preonly` fail there. For a direct solve pass, for example,
-  `{"ksp_type": "gmres", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}` (one iteration).
+- The apicobasal extrapolation is warm-started from the previous solution (as MATLAB's `pcg`),
+  except with `ksp_type: preonly` (a direct solve), which refuses an initial guess and is then
+  started from zero.
 
 ### Ties and partition independence
 
@@ -323,6 +323,12 @@ cells only.
   are swapped; the code wins): `abLaplace` is 0 on class 3 and 1 on class 4, `rtLaplace` 0 on the outflow
   and 1 on the inflow valve, `rt = 1 + (1 - ratio)/2` is 1.5 at the outflow valve, and `ab = 1 + ratio/2`
   is 1 on class 3. Neither is clipped; the ratio 0/0 (no such vertex seen) gives 0 here, NaN in MATLAB.
+- Interface components beyond the two largest: the vertices shared by a bridge's cells and ventricular
+  cells can form more than two connected parts (small islands besides the two cut faces). Only the two
+  largest are cut faces; the others are dropped from the ventricles' cut faces too (no `ab` = 1
+  condition, no class 9 or 10; off the input surface they still take the class of the nearest
+  input-surface vertex). This is consistent with MATLAB's rule of keeping the two largest parts
+  (`createBoundarySurfacesAB.m`).
 - Bridge boundaries: MATLAB finds the cut faces by nearest-point searches between the bridge and ventricle
   surfaces and keeps the two largest connected parts. Here the cut face of a bridge is the set of vertices
   shared by its cells and ventricular cells (exact, no search), split into parts connected through the
@@ -372,8 +378,8 @@ cells only.
 
 The MATLAB code always has a BASE surface (`<case>_epi_base.ply`, class 1). UKB meshes from
 cardiac-geometriesx/ukb-atlas have LV_ENDO, RV_ENDO, EPI and the four valves, and EPI covers the whole
-epicardium, the base between the valves included. The port accepts such meshes for CobivecoX (spec 4.3:
-"`BASE` is optional"); where the code has no answer, BASE is taken as the empty set:
+epicardium, the base between the valves included. The port accepts such meshes for CobivecoX: `BASE`
+is optional (author's decision), and where the code has no answer, BASE is taken as the empty set:
 
 - Transmural zero set (EPI + BASE), bridges' epicardial set (classes 1|2), surface classes and the
   nearest-class map of the cut faces: EPI alone. Since EPI then covers what BASE would, these are the same
@@ -396,9 +402,10 @@ epicardium, the base between the valves included. The port accepts such meshes f
   scaled by h / 1.275 here) looks for an endocardial path-graph vertex near each start point. On the
   UKB mean shape at `char_length` 6 and 10 mm (mean edge length h 5.1 and 6.0 mm) it finds no vertex
   within its tolerance (6 mm) or picks an isolated one (10 mm: a tricuspid start vertex with no
-  neighbour in the path graph), and `split_bridges` raises a `ValueError`. Sizes 2.5, 3, 4, 5 (the
-  default) and 7.5 mm worked in the sweep of Task 17b. MATLAB uses the same search (with absolute
-  tolerances), so it is no more robust on such meshes. gmsh does not mesh the atlas identically on
+  neighbour in the path graph), and `split_bridges` raises a `bridges.BridgePathError` (a
+  `ValueError`) that names the bridge path and the mean edge length and suggests refining or
+  re-meshing. Sizes 2.5, 3, 4, 5 (the default) and 7.5 mm worked in the sweep of Task 17b. MATLAB
+  uses the same search, with absolute tolerances. gmsh does not mesh the atlas identically on
   every run (the vertex count varies by a few per cent), and the same error also occurs on some
   finer meshes: in repeated runs (2026-11-30) it failed for 1 of 13 meshes at 5 mm, 1 of 8 at 4 mm
   and 1 of 8 at 3 mm, each time with no path-graph vertex within the tolerance of a start point.

@@ -12,7 +12,7 @@ Please cite:
   precise and intuitive description of position in the heart - with MATLAB implementation.
   Medical Image Analysis 74:102247, 2021. doi:10.1016/j.media.2021.102247
 - Pankewitz L, et al. CobivecoX: Consistent biventricular coordinates for hearts with congenital
-  heart disease. Medical Image Analysis, 2024. doi:10.1016/j.media.2024.103091
+  heart disease. Medical Image Analysis 93:103091, 2024. doi:10.1016/j.media.2024.103091
 
 Files ported from fenicsx-ldrb or cardiac-geometriesx (MIT, Computational Physiology at Simula
 Research Laboratory) say so in a header comment.
