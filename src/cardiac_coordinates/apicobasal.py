@@ -47,7 +47,7 @@ from .contours import connected_components, isolines, isosurface, merge
 from .markers import Boundaries
 from .parallel import gather, global_dofs, mean_edge_length, num_dofs
 from .rotational import Rotational
-from .solvers import default_petsc_options
+from .solvers import retry_petsc_options, solve_with_retry
 from .transmural import Transmural
 from .transventricular import boundary_dofs
 
@@ -553,17 +553,38 @@ def extrapolate(
     lam0 = ncl / im.size_global * LAMBDA_FACTOR * hwhm**LAMBDA_EXPONENT
     misfit = ab_extrap_smooth / 100.0
 
-    opts = default_petsc_options() if petsc_options is None else dict(petsc_options)
-    prefix = f"cc_ab_extrap_{next(_counter)}_"  # the same on every rank
     options: Any = PETSc.Options()
-    for k, v in opts.items():
-        options[prefix + k] = v
     ksp = PETSc.KSP().create(comm)
-    ksp.setOptionsPrefix(prefix)
-    ksp.setFromOptions()
     ksp.setInitialGuessNonzero(True)
+    # the options in use (prefix, dict); None until the first solve. With petsc_options None, a
+    # failed default solve is retried once with a direct solve (solvers.solve_with_retry), which
+    # is then kept for the later solves of the lambda search
+    used: dict[str, Any] = {"prefix": None, "opts": None, "fixed": petsc_options}
     res = ab_cl.duplicate()
     A = B.duplicate(copy=True)
+    guess = ab.duplicate()
+
+    def configure(opts: dict[str, Any]) -> None:
+        if used["opts"] == opts:
+            return
+        if used["prefix"] is not None:
+            for k in used["opts"]:
+                del options[used["prefix"] + k]
+        prefix = f"cc_ab_extrap_{next(_counter)}_"  # the same on every rank
+        for k, v in opts.items():
+            options[prefix + k] = v
+        ksp.setOptionsPrefix(prefix)
+        ksp.setFromOptions()
+        used.update(prefix=prefix, opts=dict(opts))
+
+    def run(opts: dict[str, Any]) -> None:
+        configure(opts)
+        guess.copy(ab)  # the warm start, also for a retry
+        ksp.setOperators(A)
+        ksp.solve(rhs, ab)
+        reason: Any = ksp.getConvergedReason()
+        if reason < 0:
+            raise RuntimeError(f"extrapolation solve failed (reason {reason})")
 
     def objective(lam: float) -> float:
         if not lam > 0:
@@ -571,11 +592,10 @@ def extrapolate(
         B.copy(A, structure=_SAME)
         A.scale(lam)
         A.axpy(1.0, A0, structure=_SAME)
-        ksp.setOperators(A)
-        ksp.solve(rhs, ab)
-        reason: Any = ksp.getConvergedReason()
-        if reason < 0:
-            raise RuntimeError(f"extrapolation solve failed (reason {reason})")
+        ab.copy(guess)
+        solve_with_retry(comm, run, used["fixed"], "ab_extrapolation", nonzero_initial_guess=True)
+        if used["fixed"] is None and used["opts"] == retry_petsc_options(True):
+            used["fixed"] = used["opts"]  # retried: keep the direct solve
         M.mult(ab, res)
         res.axpy(-1.0, ab_cl)
         rms = float(np.sqrt(res.dot(res) / ncl))
@@ -608,9 +628,10 @@ def extrapolate(
     out = dolfinx.fem.Function(V)
     out.x.array[:n] = ab.array
     out.x.scatter_forward()
-    for k in opts:
-        del options[prefix + k]
-    for obj in (ksp, A, A0, B, K, MM, M, ab, ab_cl, res, rhs, diag):
+    if used["prefix"] is not None:
+        for k in used["opts"]:
+            del options[used["prefix"] + k]
+    for obj in (ksp, A, A0, B, K, MM, M, ab, ab_cl, res, rhs, diag, guess):
         obj.destroy()
     return out.x.array.copy()
 

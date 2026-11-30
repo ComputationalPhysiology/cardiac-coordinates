@@ -13,13 +13,24 @@ CG + GAMG the solve broke down on the CobivecoX reference case CHD0033401 (indef
 preconditioner, also with regularisation up to 1e-4), and where it converged the result depended
 on the partition by up to 1e-2 in ``rt`` (CHD0017001, 1 vs 2 and 4 ranks); with MUMPS the same
 comparison agrees to round-off (1e-9).
+
+Retry: when the caller passes no options and a default CG + GAMG solve fails (a PETSc error or a
+diverged solve), the same system is solved once more with a direct solve (`retry_petsc_options`)
+and the retry is logged (logger ``cardiac_coordinates``, WARNING). On the CobivecoX reference
+case CHD0033401 run serially, CG + GAMG stopped on the ventricles' ridge Laplace problem (an SPD
+system) after 8 iterations at a relative residual of 3e-4 ("indefinite preconditioner"). The
+decision to retry is taken on all ranks together. Options passed by the caller are never retried.
 """
 
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence
-from typing import Any
+import logging
+from collections.abc import Callable, Sequence
+from typing import Any, TypeVar
+
+from mpi4py import MPI
+from petsc4py import PETSc
 
 import dolfinx
 import dolfinx.fem.petsc
@@ -32,8 +43,13 @@ __all__ = [
     "default_trajectory_petsc_options",
     "laplace",
     "normalized_gradient",
+    "retry_petsc_options",
+    "solve_with_retry",
     "trajectory_distance",
 ]
+
+logger = logging.getLogger("cardiac_coordinates")
+_T = TypeVar("_T")
 
 _counter = itertools.count()
 
@@ -48,25 +64,78 @@ def default_petsc_options() -> dict[str, Any]:
     }
 
 
-def default_trajectory_petsc_options() -> dict[str, Any]:
-    """PETSc options for the trajectory-distance solves: a direct solve (MUMPS LU), see the
-    module docstring."""
-    return {
+def retry_petsc_options(nonzero_initial_guess: bool = False) -> dict[str, Any]:
+    """A direct solve (MUMPS LU). With a nonzero initial guess (a warm-started solve) as GMRES
+    preconditioned by LU, which converges in one iteration (``preonly`` refuses a guess)."""
+    opts: dict[str, Any] = {
         "ksp_type": "preonly",
         "pc_type": "lu",
         "pc_factor_mat_solver_type": "mumps",
         "ksp_error_if_not_converged": True,
     }
+    if nonzero_initial_guess:
+        opts.update(ksp_type="gmres", ksp_rtol=1e-12)
+    return opts
+
+
+def default_trajectory_petsc_options() -> dict[str, Any]:
+    """PETSc options for the trajectory-distance solves: a direct solve (MUMPS LU), see the
+    module docstring."""
+    return retry_petsc_options()
+
+
+def solve_with_retry(
+    comm: MPI.Comm,
+    run: Callable[[dict[str, Any]], _T],
+    petsc_options: dict | None,
+    name: str,
+    nonzero_initial_guess: bool = False,
+) -> _T:
+    """``run(options)`` with the caller's ``petsc_options``, or, when they are None, with
+    `default_petsc_options` and on failure (any rank) once more with `retry_petsc_options`.
+
+    ``run`` must be collective and restartable (set up its own solver from the options). A failure
+    is a `petsc4py.PETSc.Error` or a `RuntimeError` from ``run``; the decision to retry is reduced
+    over ``comm`` so every rank retries together. Caller options are never retried.
+    """
+    if petsc_options is not None:
+        return run(dict(petsc_options))
+    error: Exception | None = None
+    out: Any = None
+    try:
+        out = run(default_petsc_options())
+    except (PETSc.Error, RuntimeError) as err:
+        error = err
+    if not comm.allreduce(error is not None, op=MPI.LOR):
+        return out
+    logger.warning(
+        "solve %s: the default solver (CG + GAMG) failed (%s); retrying with a direct solve "
+        "(MUMPS LU)",
+        name,
+        "on another rank" if error is None else str(error).strip().splitlines()[-1],
+    )
+    return run(retry_petsc_options(nonzero_initial_guess))
 
 
 def _solve(a, L, V, bcs, petsc_options, name) -> dolfinx.fem.Function:
-    opts = default_petsc_options() if petsc_options is None else dict(petsc_options)
-    prefix = f"cc_{name}_{next(_counter)}_"
-    problem = dolfinx.fem.petsc.LinearProblem(
-        a, L, bcs=bcs, petsc_options=opts, petsc_options_prefix=prefix
-    )
-    u = problem.solve()
-    assert isinstance(u, dolfinx.fem.Function)
+    """Linear solve; with ``petsc_options`` None the defaults with one direct retry
+    (`solve_with_retry`)."""
+
+    def run(opts: dict[str, Any]) -> dolfinx.fem.Function:
+        prefix = f"cc_{name}_{next(_counter)}_"  # the same on every rank
+        problem = dolfinx.fem.petsc.LinearProblem(
+            a, L, bcs=bcs, petsc_options=opts, petsc_options_prefix=prefix
+        )
+        u = problem.solve()
+        assert isinstance(u, dolfinx.fem.Function)
+        # PETSc raises for ksp_error_if_not_converged only once per process (after a first error
+        # it returns silently), so the reason is checked here
+        reason: Any = problem.solver.getConvergedReason()
+        if reason < 0:
+            raise RuntimeError(f"solve {name} did not converge (KSP reason {reason})")
+        return u
+
+    u = solve_with_retry(V.mesh.comm, run, petsc_options, name)
     # exact Dirichlet values (the solver only reaches them to its tolerance)
     for bc in bcs:
         bc.set(u.x.array)

@@ -328,3 +328,22 @@ def test_runs():
     assert [r.tolist() for r in _runs(keep, False)] == [[0, 1], [3, 4, 5]]
     assert [r.tolist() for r in _runs(keep, True)] == [[3, 4, 5], [7, 0, 1]]
     assert [r.tolist() for r in _runs(np.ones(3, dtype=bool), True)] == [[0, 1, 2]]
+
+
+def test_extrapolation_retry(flat, monkeypatch, caplog):
+    """With a failing default solver (one CG iteration) every default solve is retried directly,
+    the ab extrapolation too (warm-started, GMRES + LU), and ab is unchanged."""
+    import logging
+
+    import cardiac_coordinates.solvers as solvers
+
+    mesh, ffun, V, b, s, t, ax, r, ab = flat
+    failing = {"ksp_type": "cg", "pc_type": "jacobi", "ksp_max_it": 1,
+               "ksp_error_if_not_converged": True}  # fmt: skip
+    monkeypatch.setattr(solvers, "default_petsc_options", lambda: dict(failing))
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the documented lambda fallback on this mesh
+            ab2 = apicobasal(V, ffun, b, t, r, ax)
+    assert any("solve ab_extrapolation" in rec.getMessage() for rec in caplog.records)
+    assert np.abs(ab2.x.array - ab.x.array).max() < 1e-6

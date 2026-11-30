@@ -246,3 +246,71 @@ def test_trajectory_distance_partition_independent():
     dist, idx = cKDTree(x1).query(x)
     assert dist.max() < 1e-12
     assert np.abs(d - d1[idx]).max() < 1e-10
+
+
+_FAILING = {
+    "ksp_type": "cg",
+    "pc_type": "jacobi",
+    "ksp_max_it": 1,
+    "ksp_error_if_not_converged": True,
+}
+
+
+@pytest.mark.mpi
+def test_default_solve_retries_direct(monkeypatch, caplog):
+    """A failing default solve (patched to one CG iteration) is retried once with a direct solve,
+    on every rank together, gives the exact answer and is logged (not warned)."""
+    import logging
+    import warnings
+
+    import cardiac_coordinates.solvers as solvers
+
+    monkeypatch.setattr(solvers, "default_petsc_options", lambda: dict(_FAILING))
+    _, V, x = _box()
+    n = V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            u = laplace(V, [(_dofs(V, x, 0, 0.0), 0.0), (_dofs(V, x, 0, 1.0), 1.0)], name="slab")
+    assert np.abs(u.x.array[:n] - x[:n, 0]).max() < 1e-10
+    assert any(
+        "solve slab" in r.getMessage() and "direct" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_user_options_never_retried():
+    """Options passed by the caller are not retried. The failure is raised every time (PETSc's
+    own ksp_error_if_not_converged only raises once per process, so the solver checks the
+    reason itself)."""
+    from petsc4py import PETSc
+
+    _, V, x = _box()
+    for _ in range(2):
+        with pytest.raises((PETSc.Error, RuntimeError)):
+            laplace(V, [(_dofs(V, x, 0, 0.0), 0.0), (_dofs(V, x, 0, 1.0), 1.0)], dict(_FAILING))
+
+
+@pytest.mark.mpi
+def test_solve_with_retry_collective():
+    """A failure on one rank only makes every rank retry (no rank is left waiting)."""
+    from petsc4py import PETSc
+
+    from cardiac_coordinates.solvers import solve_with_retry
+
+    comm = MPI.COMM_WORLD
+    calls = []
+
+    def run(opts):
+        calls.append(opts["pc_type"])
+        if opts["pc_type"] == "gamg" and comm.rank == comm.size - 1:
+            raise PETSc.Error(91)
+        return opts["pc_type"]
+
+    assert solve_with_retry(comm, run, None, "probe") == "lu"
+    assert calls == ["gamg", "lu"]
+    calls.clear()
+    assert (
+        solve_with_retry(comm, lambda o: calls.append(o["pc_type"]) or 1, {"pc_type": "x"}, "u")
+        == 1
+    )
+    assert calls == ["x"]

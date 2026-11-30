@@ -379,6 +379,7 @@ def cobivecox_coordinates(
     bridges: Bridges,
     petsc_options: dict | None = None,
     trajectory_petsc_options: dict | None = None,
+    *,
     info: dict | None = None,
 ) -> dict[str, dolfinx.fem.Function]:
     """CobivecoX ``rt``, ``rtSin``, ``rtCos``, ``ab`` and ``bridge`` on the P1 space ``V``.

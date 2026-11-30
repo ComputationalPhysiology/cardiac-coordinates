@@ -168,27 +168,8 @@ BRIDGE_MEDIAN = {"rt": 0.005, "ab": 0.025}  # each bridge
 BRIDGE_MARGIN = 0.03  # observed: ab down to 0.973 (CHD3667101)
 
 
-#: Serially, CG + GAMG (the Laplace default, kept by the author) breaks down on the ventricles'
-#: ridge Laplace of this case after 8 iterations (true relative residual 3e-4, "indefinite
-#: preconditioner"); the matrix is SPD and connected, GAMG with SOR smoothing and hypre solve it,
-#: and on 4 ranks the default works. Pending the author's decision (Task 12b report); not strict,
-#: as it passes in parallel.
-_SERIAL_GAMG_BREAKDOWN = {"CHD0033401"}
-
-
-def _cases():
-    from petsc4py import PETSc
-
-    for case in COBIVECOX_CASES:
-        marks = []
-        if case in _SERIAL_GAMG_BREAKDOWN:
-            reason = "serial CG+GAMG breakdown on the ventricles' ridge Laplace (pending decision)"
-            marks.append(pytest.mark.xfail(raises=PETSc.Error, strict=False, reason=reason))
-        yield pytest.param(case, marks=marks)
-
-
 @pytest.mark.slow
-@pytest.mark.parametrize("case", list(_cases()))
+@pytest.mark.parametrize("case", COBIVECOX_CASES)
 def test_reference_rt_ab(_reference_root, case):
     """CobivecoX rt and ab on all reference cases with the package defaults: finite everywhere,
     in range, and within the go/no-go thresholds against the reference (statistics printed)."""
