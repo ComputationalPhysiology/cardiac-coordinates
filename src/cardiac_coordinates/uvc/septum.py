@@ -1,21 +1,32 @@
-"""The RV septum: the septal part of the RV endocardium, from a marker or by region growing.
+"""The RV septum: the septal part of the RV endocardium, from a marker, the ridge Laplace or
+region growing.
 
-Without an ``RV_SEPTUM`` marker the septum is grown as in Bayer et al. 2018 (§2.2): from a seed
-vertex on the RV endocardium, its facets start the region, and a neighbouring RV endocardial facet
-(sharing an edge) joins when the unit normals of the two facets differ by less than
-`T_SEPT`: ``1 - n·n' < T_SEPT``. The seed is the RV endocardial vertex nearest the LV endocardium
-unless the user gives a point (then the RV endocardial vertex nearest that point).
+- With an ``RV_SEPTUM`` marker (`UVCBoundaries.rv_septum`), its facets.
+- Default (``septum_method="laplace"``): the RV endocardial facets whose Cobiveco ridge Laplace
+  value (0 epicardium, 1 septum, `transmural.ridge_laplace`; the mean of the facet's vertices) is
+  above 0.5.
+- Opt-in (``septum_method="normals"``): Bayer et al. 2018's region growing (§2.2). From a seed
+  vertex on the RV endocardium, its facets start the region, and a neighbouring RV endocardial
+  facet (sharing an edge) joins when the unit normals of the two facets satisfy
+  ``1 - n·n' < t_sept``. The seed is the RV endocardial vertex nearest the LV endocardium unless
+  the user gives a point (then the RV endocardial vertex nearest that point). A region covering
+  less than `MIN_AREA_FRACTION` or more than `MAX_AREA_FRACTION` of the RV endocardial area is
+  implausible: a warning is logged once (rank 0, logger ``cardiac_coordinates``), ``info`` gets
+  ``"septum_fallback"`` and the Laplace default is used.
 
-A region is implausible when it reaches the base (shares a vertex with a BASE or valve facet) or
-covers less than `MIN_AREA_FRACTION` or more than `MAX_AREA_FRACTION` of the RV endocardial
-area. Then a warning is logged once (rank 0, logger ``cardiac_coordinates``), ``info``
-gets ``"septum_fallback"``, and the septum is the RV endocardial facets whose Cobiveco ridge
-Laplace value (0 epicardium, 1 septum; the mean of the facet's vertices) is above 0.5.
+Why the paper's method is not the default: on Cobiveco's example ``geo1`` the ridge Laplace septum
+matches the RV septum of ``@uvc``'s input (surface class 6) with a Jaccard index of 0.952 by area.
+The region growing with the paper's T_SEPT = 0.05 (read as ``1 - n·n'``; the paper says "0.05 for
+the dot product of neighbouring normals", which leaves the reading open) leaks over 99% of geo1's
+RV endocardium from any seed (Jaccard 0.28), and the default seed lies on the basal rim there.
+From a seed inside the septum, ``t_sept = 0.005`` gives Jaccard 0.957, so the opt-in's default
+`T_SEPT` is 0.005, measured on geo1, not the paper's 0.05. A region reaching the base is not
+rejected: the septum runs up to the basal rim.
 
 The growing runs on the gathered RV endocardium in a canonical order (facets keyed by the
 canonical ids of their vertices, `parallel.canonical_ids`; normals and areas from the exact input
-coordinates), identically on every rank, so the facets found do not depend on the number of
-ranks.
+coordinates), identically on every rank, so the region does not depend on the number of ranks.
+The Laplace septum is the same up to the Krylov solves.
 """
 
 from __future__ import annotations
@@ -23,7 +34,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import dolfinx
 import numpy as np
@@ -35,15 +46,18 @@ from ..parallel import TIE_RTOL, canonical_ids, dof_coordinates, gather, nearest
 from ..surfaces import vertex_to_dof
 from .inputs import UVCBoundaries
 
-__all__ = ["MAX_AREA_FRACTION", "MIN_AREA_FRACTION", "T_SEPT", "rv_septum"]
+__all__ = ["MAX_AREA_FRACTION", "MIN_AREA_FRACTION", "T_SEPT", "SeptumMethod", "rv_septum"]
 
 logger = logging.getLogger("cardiac_coordinates")
 
-#: tolerance on neighbouring facet normals, read as ``1 - n·n' < T_SEPT`` (Bayer 2018: 0.05)
-T_SEPT = 0.05
-#: a plausible septum covers at least this fraction of the RV endocardial area
+SeptumMethod = Literal["laplace", "normals"]
+
+#: default ``t_sept`` of the region growing, read as ``1 - n·n' < t_sept``: measured on geo1
+#: (Bayer 2018 uses 0.05, which leaks there; see the module docstring)
+T_SEPT = 0.005
+#: a plausible grown septum covers at least this fraction of the RV endocardial area
 MIN_AREA_FRACTION = 0.10
-#: a plausible septum covers at most this fraction of the RV endocardial area
+#: a plausible grown septum covers at most this fraction of the RV endocardial area
 MAX_AREA_FRACTION = 0.70
 
 
@@ -147,15 +161,15 @@ def _edge_neighbours(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(ii, dtype=np.int64), np.asarray(jj, dtype=np.int64)
 
 
-def _grow(keys: np.ndarray, normals: np.ndarray, seed_vertex: int) -> np.ndarray:
-    """Facets reached from those of ``seed_vertex`` over neighbours with ``1 - n·n' < T_SEPT``.
+def _grow(keys: np.ndarray, normals: np.ndarray, seed_vertex: int, t_sept: float) -> np.ndarray:
+    """Facets reached from those of ``seed_vertex`` over neighbours with ``1 - n·n' < t_sept``.
 
     The connected component of the seed facets in that graph: it does not depend on the order in
     which the facets are visited.
     """
     m = keys.shape[0]
     i, j = _edge_neighbours(keys)
-    smooth = 1.0 - np.einsum("ij,ij->i", normals[i], normals[j]) < T_SEPT
+    smooth = 1.0 - np.einsum("ij,ij->i", normals[i], normals[j]) < t_sept
     i, j = i[smooth], j[smooth]
     seeds = np.flatnonzero(np.any(keys == seed_vertex, axis=1))
     # one extra node joined to every seed facet, so one search covers them all
@@ -188,12 +202,11 @@ def _seed_vertex(
 @dataclass(frozen=True)
 class _Region:
     """The grown region: per row of ``rv.keys``, ``region``; its ``area_fraction`` of the RV
-    endocardium; whether it ``reaches_base``; and the ``seed`` vertex, (3,)."""
+    endocardium; and the ``seed`` vertex, (3,)."""
 
     rv: _Surface
     region: np.ndarray
     area_fraction: float
-    reaches_base: bool
     seed: np.ndarray
 
     @property
@@ -208,96 +221,122 @@ def _grow_region(
     b: UVCBoundaries,
     seed: np.ndarray | None,
     V: dolfinx.fem.FunctionSpace,
+    t_sept: float = T_SEPT,
 ) -> _Region:
     """Region growing on the gathered RV endocardium (collective, the same on every rank)."""
     canon = canonical_ids(V)
     rv = _gather_surface(mesh, V, canon, _owned_facets(mesh, ffun, [b.rv_endo]))
     lv = _gather_surface(mesh, V, canon, _owned_facets(mesh, ffun, [b.lv_endo]))
-    base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
-    base = _gather_surface(mesh, V, canon, _owned_facets(mesh, ffun, base_tags))
     # the same on every rank from here on, so a raise is not rank-local
     if rv.keys.shape[0] == 0 or lv.keys.shape[0] == 0:
         raise ValueError("the RV septum needs RV_ENDO and LV_ENDO facets")
     normals, areas = _normals_areas(rv)
     sv = _seed_vertex(rv, lv.points.reshape(-1, 3), seed)
-    region = _grow(rv.keys, normals, sv)
+    region = _grow(rv.keys, normals, sv, t_sept)
     # gathered values in canonical order: fsum is exact, so the same bits on every rank
     fraction = math.fsum(areas[region]) / math.fsum(areas)
     return _Region(
         rv=rv,
         region=region,
         area_fraction=float(fraction),
-        reaches_base=bool(np.isin(rv.keys[region], base.keys).any()),
         seed=rv.points.reshape(-1, 3)[np.flatnonzero(rv.keys.ravel() == sv)[0]].copy(),
     )
+
+
+def _ridge_values(
+    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: UVCBoundaries, facets: np.ndarray
+) -> np.ndarray:
+    """The Cobiveco ridge Laplace value (mean of the vertices) of each of the local ``facets``.
+    Collective (two Laplace solves)."""
+    from ..transmural import ridge_laplace
+    from ..transventricular import transventricular
+
+    r = ridge_laplace(V, ffun, b, transventricular(V, ffun, b), "cobiveco")
+    mesh = V.mesh
+    fdim = mesh.topology.dim - 1
+    mesh.topology.create_connectivity(fdim, 0)
+    f2v = mesh.topology.connectivity(fdim, 0)
+    v2d = vertex_to_dof(V)
+    return np.array([r.x.array[v2d[f2v.links(f)]].mean() for f in facets], dtype=float)
+
+
+def _laplace_septum(
+    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: UVCBoundaries
+) -> np.ndarray:
+    rv = _owned_facets(V.mesh, ffun, [b.rv_endo])
+    return np.sort(rv[_ridge_values(V, ffun, b, rv) > 0.5]).astype(np.int32)
 
 
 def rv_septum(
     mesh: dolfinx.mesh.Mesh,
     ffun: dolfinx.mesh.MeshTags,
     b: UVCBoundaries,
+    septum_method: SeptumMethod = "laplace",
+    t_sept: float = T_SEPT,
     seed: np.ndarray | None = None,
     info: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """The RV septum: local indices of the owned facets of ``mesh`` on it, sorted.
 
-    The facets tagged ``b.rv_septum`` when that marker is given; else the region grown on the RV
-    endocardium (see the module docstring) from the RV endocardial vertex nearest ``seed`` (a
-    point, (3,)) or, by default, nearest the LV endocardium. ``info`` (if given) then gets
-    ``"septum_seed"``, the seed vertex used as ``[x, y, z]`` in plain floats. An implausible
-    region is replaced by the ridge-Laplace septum, with one warning and
-    ``info["septum_fallback"]``: ``{"reason": str, "area_fraction": float, "reaches_base":
-    bool}`` (of the grown region). Collective; the same facets on any number of ranks (up to the
-    Krylov solves of the fallback).
+    The facets tagged ``b.rv_septum`` when that marker is given (``septum_method``, ``t_sept``
+    and ``seed`` are then unused). Else, by ``septum_method`` (see the module docstring for why
+    ``"laplace"`` is the default and not the paper's method):
+
+    - ``"laplace"``: the RV endocardial facets with a Cobiveco ridge Laplace value above 0.5.
+    - ``"normals"``: Bayer 2018's region growing with ``1 - n·n' < t_sept`` (default 0.005,
+      measured on Cobiveco's geo1; the paper's value is 0.05) from the RV endocardial vertex
+      nearest ``seed`` (a point, (3,)) or, by default, nearest the LV endocardium. A region
+      covering less than 10% or more than 70% of the RV endocardial area is replaced by the
+      Laplace septum, with one warning (rank 0) and ``info["septum_fallback"]``:
+      ``{"reason": str, "area_fraction": float}``.
+
+    ``info`` (if given) gets ``"septum_method"``, the method that made the result (``"marker"``,
+    ``"laplace"`` or ``"normals"``), and with ``"normals"`` requested also ``"septum_seed"`` (the
+    seed vertex, ``[x, y, z]``), ``"septum_t_sept"`` and ``"septum_area_fraction"`` (of the
+    grown region), all plain Python values. Collective; the same facets on any number of ranks
+    (the Laplace septum up to its Krylov solves).
+
+    Raises
+    ------
+    ValueError
+        For an unknown ``septum_method`` or a ``t_sept`` that is not positive (on every rank).
     """
+    if septum_method not in ("laplace", "normals"):
+        raise ValueError(f"septum_method must be 'laplace' or 'normals', got {septum_method!r}")
+    if not t_sept > 0.0:
+        raise ValueError(f"t_sept must be positive, got {t_sept}")
+    out: dict[str, Any] = {}
     if b.rv_septum is not None:
-        return _owned_facets(mesh, ffun, [b.rv_septum])
-
-    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
-    g = _grow_region(mesh, ffun, b, seed, V)
+        out["septum_method"] = "marker"
+        facets = _owned_facets(mesh, ffun, [b.rv_septum])
+    else:
+        V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+        facets = None
+        if septum_method == "normals":
+            g = _grow_region(mesh, ffun, b, seed, V, t_sept)
+            out["septum_seed"] = [float(v) for v in g.seed]
+            out["septum_t_sept"] = float(t_sept)
+            out["septum_area_fraction"] = g.area_fraction
+            if MIN_AREA_FRACTION <= g.area_fraction <= MAX_AREA_FRACTION:
+                out["septum_method"] = "normals"
+                facets = g.facets
+            else:
+                reason = (
+                    f"the region grown with t_sept={t_sept:g} covers {g.area_fraction:.1%} of "
+                    f"the RV endocardial area (plausible: {MIN_AREA_FRACTION:.0%} to "
+                    f"{MAX_AREA_FRACTION:.0%})"
+                )
+                if mesh.comm.rank == 0:
+                    logger.warning(
+                        "RV septum: %s; using the RV endocardial facets with ridge Laplace > "
+                        "0.5 instead (another t_sept or seed point, or an RV_SEPTUM marker, "
+                        "can override)",
+                        reason,
+                    )
+                out["septum_fallback"] = {"reason": reason, "area_fraction": g.area_fraction}
+        if facets is None:
+            out["septum_method"] = "laplace"
+            facets = _laplace_septum(V, ffun, b)
     if info is not None:
-        info["septum_seed"] = [float(v) for v in g.seed]
-    reason = None
-    if g.reaches_base:
-        reason = "the region grown from the seed reaches the base"
-    elif not MIN_AREA_FRACTION <= g.area_fraction <= MAX_AREA_FRACTION:
-        reason = (
-            f"the region grown from the seed covers {g.area_fraction:.1%} of the RV endocardial "
-            f"area (plausible: {MIN_AREA_FRACTION:.0%} to {MAX_AREA_FRACTION:.0%})"
-        )
-    if reason is None:
-        return g.facets
-    if mesh.comm.rank == 0:
-        logger.warning(
-            "RV septum: %s; using the RV endocardial facets with ridge Laplace > 0.5 instead "
-            "(an RV_SEPTUM marker or a seed point can override)",
-            reason,
-        )
-    if info is not None:
-        info["septum_fallback"] = {
-            "reason": reason,
-            "area_fraction": g.area_fraction,
-            "reaches_base": g.reaches_base,
-        }
-    region = _ridge_septum(V, ffun, b, g.rv)
-    return np.sort(g.rv.local[region[g.rv.mine]]).astype(np.int32)
-
-
-def _ridge_septum(
-    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: UVCBoundaries, rv: _Surface
-) -> np.ndarray:
-    """Per gathered RV facet: the mean ridge Laplace value of its vertices is above 0.5."""
-    from ..transmural import ridge_laplace
-    from ..transventricular import transventricular
-
-    septum = transventricular(V, ffun, b)
-    r = ridge_laplace(V, ffun, b, septum, "cobiveco")
-    mesh = V.mesh
-    fdim = mesh.topology.dim - 1
-    f2v = mesh.topology.connectivity(fdim, 0)
-    v2d = vertex_to_dof(V)
-    vals = np.array([r.x.array[v2d[f2v.links(f)]].mean() for f in rv.local], dtype=float)
-    out = np.zeros(rv.keys.shape[0], dtype=bool)
-    out[rv.mine] = vals > 0.5
-    # each facet is owned by one rank: OR over the ranks gives the gathered flags
-    return gather(mesh.comm, out.astype(np.int8)).reshape(mesh.comm.size, -1).max(axis=0) > 0
+        info.update(out)
+    return facets

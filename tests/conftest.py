@@ -230,7 +230,7 @@ GEO1_TAGS = {"LV_ENDO": 1, "RV_ENDO": 2, "EPI": 3, "BASE": 4}
 def _geo1_folder():
     """Folder with Cobiveco's geo1 files: ``CARDIAC_COORDINATES_GEO1`` (a folder) if set, else
     ``~/.cache/cardiac-coordinates/cobiveco_geo1``, downloaded once and checked for sha256.
-    Skips when the files cannot be had, except on CI (``CI`` set)."""
+    Raises when the files cannot be had (the caller decides to skip or fail, on every rank)."""
     import hashlib
     import urllib.request
     from pathlib import Path
@@ -239,42 +239,60 @@ def _geo1_folder():
         return p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == GEO1_SHA256[p.name]
 
     env = os.environ.get("CARDIAC_COORDINATES_GEO1")
-    if env and all(ok(Path(env) / n) for n in GEO1_SHA256):
+    if env:
+        bad = [n for n in GEO1_SHA256 if not ok(Path(env) / n)]
+        if bad:
+            raise ValueError(
+                f"CARDIAC_COORDINATES_GEO1={env}: {bad} missing or with a sha256 other than the "
+                "pinned geo1 files"
+            )
         return Path(env)
     folder = Path.home() / ".cache" / "cardiac-coordinates" / "cobiveco_geo1"
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        for name in GEO1_SHA256:
-            if not ok(folder / name):
-                part = folder / (name + ".part")
-                urllib.request.urlretrieve(GEO1_URL + name, part)  # noqa: S310 (fixed https URL)
-                if not ok(part.rename(folder / name)):
-                    raise ValueError(f"{name}: sha256 differs from the pinned geo1 file")
-    except Exception as e:
-        if os.environ.get("CI"):
-            raise
-        pytest.skip(f"Cobiveco geo1 not available: {e}")
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in GEO1_SHA256:
+        if not ok(folder / name):
+            part = folder / (name + ".part")
+            urllib.request.urlretrieve(GEO1_URL + name, part)  # noqa: S310 (fixed https URL)
+            digest = hashlib.sha256(part.read_bytes()).hexdigest()
+            if digest != GEO1_SHA256[name]:
+                part.unlink()
+                raise ValueError(f"{name}: sha256 {digest} differs from the pinned geo1 file")
+            part.replace(folder / name)
     return folder
 
 
-@pytest.fixture(scope="session")
-def geo1():
-    """Cobiveco's geo1 as (mesh, ffun, markers, septum): facet tags LV_ENDO, RV_ENDO (with the
-    septal part), EPI, BASE from the surface classes, and ``septum`` the owned facets of class 6
-    (Cobiveco's RV septum, the reference). A facet's class is the class of its three vertices;
-    a facet with mixed classes (on a rim) takes the largest (6 counts as 4 there, 5 as 2): the
-    lower class wins at a rim vertex in Cobiveco, so the largest is the facet's own surface."""
+def _geo1_folder_collective(comm):
+    """`_geo1_folder` on rank 0, its folder or error broadcast: every rank skips (or fails on CI,
+    ``CI`` set) with the same decision, so no rank waits in a collective alone."""
+    folder, error = None, None
+    if comm.rank == 0:
+        try:
+            folder = str(_geo1_folder())
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+    folder, error = comm.bcast((folder, error), root=0)
+    if error is not None:
+        if os.environ.get("CI"):
+            raise RuntimeError(f"Cobiveco geo1 not available: {error}")
+        pytest.skip(f"Cobiveco geo1 not available: {error}")
+    return folder
+
+
+def _load_geo1(comm, folder):
+    """Cobiveco's geo1 on ``comm`` as (mesh, ffun, markers, septum): facet tags LV_ENDO,
+    RV_ENDO (with the septal part), EPI, BASE from the surface classes, and ``septum`` the owned
+    facets of class 6 (Cobiveco's RV septum, the reference). A facet's class is the class of its
+    three vertices; a facet with mixed classes (on a rim) takes the largest (6 counts as 4 there,
+    5 as 2): the lower class wins at a rim vertex in Cobiveco, so the largest is the facet's own
+    surface."""
     import basix.ufl
     import dolfinx
     import numpy as np
     import ufl
     from scipy.spatial import cKDTree
 
-    vtk = pytest.importorskip("vtk")
+    vtk = pytest.importorskip("vtk")  # the same outcome on every rank
     from vtk.util.numpy_support import vtk_to_numpy
-
-    comm = MPI.COMM_WORLD
-    folder = comm.bcast(str(_geo1_folder()) if comm.rank == 0 else None, root=0)
 
     r = vtk.vtkXMLUnstructuredGridReader()
     r.SetFileName(os.path.join(folder, "heart.vtu"))
@@ -301,8 +319,10 @@ def geo1():
     facets = dolfinx.mesh.exterior_facet_indices(mesh.topology)
     geom = dolfinx.mesh.entities_to_geometry(mesh, fdim, facets)
     dist, idx = cKDTree(surf_x).query(mesh.geometry.x[geom.ravel()])
-    if dist.size and dist.max() > 1e-3:  # the vtp points are float32 copies of the vtu points
-        raise ValueError(f"geo1: a boundary vertex is {dist.max()} from the surface points")
+    # the vtp points are float32 copies of the vtu points
+    worst = comm.allreduce(float(dist.max()) if dist.size else 0.0, op=MPI.MAX)
+    if worst > 1e-3:
+        raise ValueError(f"geo1: a boundary vertex is {worst} from the surface points")
     vclass = surf_class[idx].reshape(-1, 3)
     septum = facets[(vclass == 6).all(axis=1)]
     fclass = np.where(vclass == 6, 4, np.where(vclass == 5, 2, vclass)).max(axis=1)
@@ -314,3 +334,20 @@ def geo1():
     n_owned = mesh.topology.index_map(fdim).size_local
     markers = {k: (v, 2) for k, v in GEO1_TAGS.items()}
     return mesh, ffun, markers, np.sort(septum[septum < n_owned]).astype(np.int32)
+
+
+@pytest.fixture(scope="session")
+def _geo1_folder_path():
+    return _geo1_folder_collective(MPI.COMM_WORLD)
+
+
+@pytest.fixture(scope="session")
+def geo1(_geo1_folder_path):
+    """Cobiveco's geo1 on COMM_WORLD: (mesh, ffun, markers, septum), see `_load_geo1`."""
+    return _load_geo1(MPI.COMM_WORLD, _geo1_folder_path)
+
+
+@pytest.fixture(scope="session")
+def geo1_serial(_geo1_folder_path):
+    """The same mesh as `geo1`, whole on every rank (MPI.COMM_SELF): the serial reference."""
+    return _load_geo1(MPI.COMM_SELF, _geo1_folder_path)
