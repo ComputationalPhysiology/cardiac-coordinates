@@ -88,6 +88,63 @@ def test_ab_mpi(biv_fine, biv_fine_serial):
     assert np.abs(v - v1).max() < 1e-6
 
 
+#: direct solves for the inputs of `test_apicobasal_on_partition_independent` (no Krylov noise)
+DIRECT = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+
+
+@pytest.mark.mpi
+@pytest.mark.filterwarnings("ignore:Optimization of lambda failed")  # expected on this mesh
+def test_apicobasal_on_partition_independent(biv_fine, biv_fine_serial):
+    """Given bit-identical inputs, the apicobasal step on N ranks gives the 1-rank ``ab`` within
+    1e-13 and the same initial lambda bit for bit: its contours, point location and sums do not
+    depend on the partition. The inputs are the fields of a serial run (direct solves), copied to
+    the distributed mesh by exact vertex coordinates; what remains is the floor of the parallel
+    PETSc products and MUMPS."""
+    from scipy.spatial import cKDTree
+
+    from cardiac_coordinates.apicobasal import apicobasal_on
+    from cardiac_coordinates.parallel import dof_coordinates
+
+    comm = MPI.COMM_WORLD
+    mesh1, ffun1, markers = biv_fine_serial
+    b = boundaries_from_markers(markers)
+    V1 = dolfinx.fem.functionspace(mesh1, ("Lagrange", 1))
+    s = transventricular(V1, ffun1, b, DIRECT)
+    t = transmural(V1, ffun1, b, s, "cobiveco", DIRECT)
+    ax = heart_axes(V1, ffun1, b, s, "cobiveco")
+    r = rotational(V1, ffun1, b, s, t, ax, DIRECT)
+    fields1 = np.column_stack([f.x.array for f in (t.tm, r.ab_laplace, r.rt_sin, r.rt_cos)])
+    # every rank ran the same serial solves; take rank 0's bits so the inputs are the same
+    fields1, apex = comm.bcast((fields1, ax.apex) if comm.rank == 0 else None, root=0)
+
+    def run(V, ffun, idx):
+        fs = []
+        for j in range(fields1.shape[1]):
+            f = dolfinx.fem.Function(V)
+            f.x.array[:] = fields1[idx, j]
+            fs.append(f)
+        info: dict = {}
+        base = boundary_dofs(V, ffun, [b.base])
+        ab = apicobasal_on(V, *fs, base, apex, petsc_options=DIRECT, info=info)
+        return ab, info
+
+    x1 = dof_coordinates(V1)
+    ab1, info1 = run(V1, ffun1, np.arange(len(x1)))
+
+    mesh, ffun, _ = biv_fine
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    d, idx = cKDTree(x1).query(dof_coordinates(V))
+    assert comm.allreduce(float(d.max(initial=0.0)), op=MPI.MAX) == 0.0
+    ab, info = run(V, ffun, idx)
+
+    n = V.dofmap.index_map.size_local
+    diff = comm.allreduce(float(np.abs(ab.x.array[:n] - ab1.x.array[idx[:n]]).max(initial=0.0)),
+                          op=MPI.MAX)  # fmt: skip
+    assert info["num_curves"] == info1["num_curves"]
+    assert info["lambda0"] == info1["lambda0"], (info["lambda0"], info1["lambda0"])
+    assert diff < 1e-13, diff
+
+
 def _check_sanity(V, ffun, b, ax, ab, spearman, base_min=0.98):
     """Finite, in [0, 1], about 0 at the apex (and >= ``base_min`` on BASE unless None), monotone
     along the long axis."""
@@ -332,9 +389,11 @@ def test_runs():
     assert [r.tolist() for r in _runs(np.ones(3, dtype=bool), True)] == [[0, 1, 2]]
 
 
+@pytest.mark.mpi
 def test_extrapolation_retry(flat, monkeypatch, caplog):
     """With a failing default solver (one CG iteration) every default solve is retried directly,
-    the ab extrapolation too (warm-started, GMRES + LU), and ab is unchanged."""
+    the ab extrapolation too (warm-started, GMRES + LU), and ab is unchanged. The retry is
+    collective and logged once, on rank 0."""
     import logging
 
     import cardiac_coordinates.solvers as solvers
@@ -347,7 +406,9 @@ def test_extrapolation_retry(flat, monkeypatch, caplog):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # the documented lambda fallback on this mesh
             ab2 = apicobasal(V, ffun, b, t, r, ax)
-    assert any("solve ab_extrapolation" in rec.getMessage() for rec in caplog.records)
+    comm = mesh.comm
+    logged = any("solve ab_extrapolation" in rec.getMessage() for rec in caplog.records)
+    assert comm.bcast(logged, root=0)
     assert np.abs(ab2.x.array - ab.x.array).max() < 1e-6
 
 

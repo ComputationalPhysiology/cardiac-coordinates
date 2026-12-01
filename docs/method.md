@@ -124,3 +124,24 @@ Results do not depend on the number of MPI ranks, up to solver tolerance. Every 
 are broken by exact coordinates or global indices, not by the local numbering. The geometric steps
 (axes, curves, splines, shortest paths) work on small surface or curve data gathered on every rank;
 the volume work stays distributed.
+
+Results agree across rank counts, but they are not bit-identical. The steps between the solves are
+partition-independent: given the same inputs, the apicobasal step (contours keyed by exact
+coordinates, point location, exact sums) gives the same values on any number of ranks up to the
+last bits of the parallel PETSc products. The solves themselves are not: the GAMG preconditioner
+and MUMPS's ordering depend on the partition, and later steps amplify the difference. Two sources
+remain:
+
+- **Solver tolerance** (`ksp_rtol` 1e-10). The Laplace solutions differ by up to about 5e-8
+  between rank counts. Downstream this reaches about 2e-4 in `tm` on a coarse, one-cell-thick
+  mesh, and about 2e-6 in `ab` on a patient mesh (CHD0017001).
+- **Contour duplicate tolerance** (`DUPLICATE_TOL` = 1e-4 mean edge lengths, MATLAB's value).
+  Contour points just above this distance apart make the smoothing spline nearly interpolating,
+  which amplifies round-off in the contour points by up to about 1e7. On CHD0017001 this leaves
+  `ab` differences of about 2e-6 even with direct solves.
+
+Serial runs are bit-reproducible. Parallel runs are not, even on the same number of ranks, because
+MUMPS's scheduling is not deterministic. For tighter agreement of the Laplace solutions, `tm` and
+`rt`, pass `petsc_options` with a smaller `ksp_rtol` (for example 1e-14, at about the same cost on
+the meshes we tried) or with a direct solver (MUMPS LU, about twice the time and memory at 160 000
+vertices).

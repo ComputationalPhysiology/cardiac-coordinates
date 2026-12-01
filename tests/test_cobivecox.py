@@ -136,6 +136,75 @@ def test_dof_coordinates_exact():
         assert np.array_equal(owned_to_ghosts(V, x[:, j]), x[:, j])
 
 
+@pytest.mark.mpi
+def test_exact_sum_partition_independent():
+    """The correctly rounded sum (math.fsum of all values), whatever the split over the ranks;
+    a plain sum of the same values in another order differs."""
+    import math
+
+    from cardiac_coordinates.parallel import exact_sum
+
+    comm = MPI.COMM_WORLD
+    rng = np.random.default_rng(3)
+    v = rng.standard_normal((1000, 2)) * 10.0 ** rng.integers(-12, 12, size=(1000, 2))
+    want = [math.fsum(v[:, j]) for j in range(2)]
+    assert np.cumsum(v[::-1, 0])[-1] != np.cumsum(v[:, 0])[-1]  # the order matters for a plain sum
+    for cuts in ([0, 1000], [0, 0, 7, 1000], [0, 500, 999, 1000]):
+        # this rank's part of the split (rank r takes part r; the last rank also takes the rest)
+        parts = np.split(v, cuts[1:-1])
+        mine = parts[comm.rank] if comm.rank < len(parts) else v[:0]
+        if comm.rank == comm.size - 1:
+            mine = np.vstack([mine, *parts[comm.size :]])
+        assert np.array_equal(exact_sum(comm, mine), want)
+        assert exact_sum(comm, mine[:, 0]) == want[0]
+    assert exact_sum(comm, np.zeros(0)) == 0.0
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize(
+    "bad, want",
+    [([np.nan], np.nan), ([np.inf], np.inf), ([-np.inf, np.inf], np.nan), ([1e308, 1e308], np.inf)],
+)
+def test_exact_sum_non_finite_on_one_rank(bad, want):
+    """A NaN, an inf or an overflowing sum on the last rank only: every rank returns the same
+    non-finite total (as a plain sum would), instead of one rank looping or raising while the
+    others wait in the gather."""
+    from cardiac_coordinates.parallel import exact_sum
+
+    comm = MPI.COMM_WORLD
+    mine = np.array(bad if comm.rank == comm.size - 1 else [1.0, 2.0])
+    out = exact_sum(comm, mine)
+    assert np.isnan(out) if np.isnan(want) else out == want
+    two = exact_sum(comm, np.column_stack([mine, np.ones_like(mine)]))
+    assert (np.isnan(two[0]) if np.isnan(want) else two[0] == want) and np.isfinite(two[1])
+    assert comm.allreduce(1) == comm.size  # every rank got here
+
+
+@pytest.mark.mpi
+def test_canonical_ids():
+    """The ids number all vertices in the order of their exact coordinates, ghosts included."""
+    from cardiac_coordinates.parallel import canonical_ids, dof_coordinates, gather, owned_to_ghosts
+
+    _, V = _cube(4)
+    n = V.dofmap.index_map.size_local
+    ids = canonical_ids(V)
+    x = dof_coordinates(V)
+    g = gather(MPI.COMM_WORLD, ids[:n])
+    assert np.array_equal(np.sort(g), np.arange(V.dofmap.index_map.size_global))
+    xs = np.empty((len(g), 3))
+    xs[g] = gather(MPI.COMM_WORLD, x[:n])
+    assert np.array_equal(np.lexsort(xs.T[::-1]), np.arange(len(g)))
+    assert np.array_equal(owned_to_ghosts(V, ids.astype(float)), ids)
+
+
+@pytest.mark.mpi
+def test_mean_edge_length_partition_independent(biv_fine, biv_fine_serial):
+    """The mean edge length has the same bits on any number of ranks (exact sum)."""
+    from cardiac_coordinates.parallel import mean_edge_length
+
+    assert mean_edge_length(biv_fine[0]) == mean_edge_length(biv_fine_serial[0])
+
+
 # --- reference cases (slow) --------------------------------------------------------------------
 
 
