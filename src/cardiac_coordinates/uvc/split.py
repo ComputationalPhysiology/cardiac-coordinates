@@ -68,6 +68,10 @@ logger = logging.getLogger("cardiac_coordinates")
 #: a vertex is in the LV when the Laplace solution is below this value (``@uvc``, Bayer 2018
 #: Fig. 1; the paper's text says 0.5)
 THRESHOLD = 0.51
+#: Private switch of the paper-versus-``@uvc`` investigation (Task 10), not an interface:
+#: ``"lv_rule"`` ``"lt_0.51"`` (``@uvc``, Fig. 1: LV where the solution < 0.51) or ``"le_0.5"``
+#: (Bayer 2018 §2.3 text: LV where the solution <= 0.5).
+_SWITCHES: dict[str, Any] = {"lv_rule": "lt_0.51"}
 
 
 @dataclass(frozen=True)
@@ -263,7 +267,10 @@ def split(
             info["septum_empty"] = True
     u = _laplace(V, [(lv, 0.0), (sept, 0.5), (fw, 1.0)], petsc_options, name="nu_laplace")
     # @uvc: round(lap - 0.01) == 0 is the LV, i.e. lap < 0.51
-    side = np.where(u.x.array < THRESHOLD, -1, 1).astype(np.int8)
+    if _SWITCHES["lv_rule"] == "le_0.5":
+        side = np.where(u.x.array <= 0.5, -1, 1).astype(np.int8)
+    else:
+        side = np.where(u.x.array < THRESHOLD, -1, 1).astype(np.int8)
     nu = dolfinx.fem.Function(V, name="nu")
     nu.x.array[:] = side
 

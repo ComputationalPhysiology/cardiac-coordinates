@@ -32,6 +32,11 @@ from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets, fill
 
 __all__ = ["rho"]
 
+#: Private switch of the paper-versus-``@uvc`` investigation (Task 10), not an interface:
+#: ``"rv_apex_free"`` True leaves a vertex at ``"apex"`` (a point) free in the RV solve, as
+#: ``@uvc`` does with its class-5 input apex (its RV epicardium is class 2 only).
+_SWITCHES: dict = {"rv_apex_free": False, "apex": None}
+
 
 def _boundary_dofs(sub: Submesh) -> np.ndarray:
     """Bool per local dof of ``sub.V`` (owned and ghost): on the boundary of the submesh."""
@@ -78,6 +83,13 @@ def rho(
     # RV: 0 on the free wall, 1 on the epicardium (epi wins at a rim vertex, base is free)
     rv = split.rv
     one = epi[rv.parent_dofs] & ~base[rv.parent_dofs]
+    if _SWITCHES["rv_apex_free"] and _SWITCHES["apex"] is not None:
+        from ..parallel import dof_coordinates, mean_edge_length
+        from .apicobasal import APEX_VERTEX_TOL
+
+        xa = dof_coordinates(V)[rv.parent_dofs]
+        tol = APEX_VERTEX_TOL * mean_edge_length(mesh)
+        one &= np.linalg.norm(xa - np.asarray(_SWITCHES["apex"]), axis=1) >= tol
     zero = fw[rv.parent_dofs] & ~one
     u_rv = _laplace(
         rv.V,

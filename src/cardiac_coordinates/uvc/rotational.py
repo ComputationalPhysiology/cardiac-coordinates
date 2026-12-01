@@ -87,10 +87,18 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from ..parallel import Submesh, canonical_ids, dof_coordinates, gather, mean_edge_length, nearest
+from ..parallel import (
+    Submesh,
+    canonical_ids,
+    dof_coordinates,
+    gather,
+    mean_edge_length,
+    nearest,
+    num_dofs,
+)
 from ..solvers import laplace as _laplace
 from ..surfaces import vertex_to_dof
-from .apicobasal import APEX_VERTEX_TOL, _apex_vertices, _global_by_canon
+from .apicobasal import APEX_VERTEX_TOL, _apex_nodes, _apex_vertices, _global_by_canon
 from .inputs import UVCBoundaries
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
@@ -117,6 +125,38 @@ VALUES: dict[str, float] = {
 }
 
 _CURVES = {"epi": "epicardial", "endo": "endocardial"}
+
+#: Private switches of the paper-versus-``@uvc`` investigation (Task 10), not an interface. The
+#: defaults are the port of ``@uvc``; the other values are alternatives under study:
+#:
+#: - ``tie``: the fallback's start among junction points of equal lowest z Laplace:
+#:   ``"canonical"`` (lowest canonical id), ``"input"`` (lowest input index of the mesh,
+#:   ``geometry.input_global_indices``), ``"geometry"`` (lowest local geometry node index: serial
+#:   only, the vertex order of an exported ``heart.vtu``), ``"cell"`` / ``"cell_original"`` (the
+#:   vertex in the lowest local / input cell: serial only), ``"centroid"``
+#:   (the tied point nearest their centroid).
+#: - ``junction_split``: ``"uvc"`` (threshold loop on one curve, else the PCA plane),
+#:   ``"pca"`` (always the PCA plane), ``"pieces"`` (a curve of two or more pieces whose second
+#:   largest has more than a quarter of the points is split into its two largest pieces).
+#: - ``septal_cut``: the cut of the first zero surface, ``"pca_line"`` (``@uvc``) or
+#:   ``"apex_band"`` (Bayer 2018 §2.6: at the apical boundary of z, Fig. 2A).
+#: - ``junction_epi``: the non-endocardial +1 nodes of lap3/lap4, ``"uvc"`` (class 6, and the
+#:   class-0 triangles for lap4) or ``"paper"`` (every LV surface node but base and LV endo with
+#:   lap2 between the means of lap2 on the posterior and anterior junction of that solve).
+#: - ``rv_split``: the RV ±π/2 sets, ``"lap2"`` (``@uvc``) or ``"apex"`` (Bayer 2018 §2.6:
+#:   interface nodes anterior / posterior of the epicardial apex point along ``antToPost``).
+#: - ``start``: ``{"epi": point, "endo": point}`` forces the fallback's start (nearest curve
+#:   point), as `_pca_split`'s ``start``.
+_SWITCHES: dict[str, Any] = {
+    "tie": "canonical",
+    "junction_split": "uvc",
+    "septal_cut": "pca_line",
+    "junction_epi": "uvc",
+    "rv_split": "lap2",
+    "start": None,
+}
+#: investigation: when a dict, `_rotational_lv` and `phi_rv` record intermediate data in it
+_TRACE: dict[str, Any] | None = None
 
 
 # --- VTK-filter equivalents on gathered cells (rows of canonical vertex ids) ------------------
@@ -203,6 +243,7 @@ def _pca_split(
     x: np.ndarray,
     base_point: np.ndarray,
     start: np.ndarray | None = None,
+    order: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``@uvc``'s fallback: the curve's points on either side (inclusive) of the plane through its
     point of lowest z Laplace, normal to ``cross(apex - base_point, PCA normal)``; a part is the
@@ -210,9 +251,13 @@ def _pca_split(
 
     ``start`` (a point, for the tests) replaces the point of lowest z Laplace by the curve's point
     nearest to it: on the apex band the z Laplace is 0 at several points of the curve and ``@uvc``
-    takes the first in its own point order, which we do not reproduce."""
+    takes the first in its own point order, which we do not reproduce. ``order`` (investigation,
+    `_SWITCHES` ``tie``): a key by canonical id that breaks the tie instead (lowest key wins)."""
     pts = np.unique(edges)
-    if start is None:
+    if start is None and order is not None:
+        tied = pts[ab[pts] == ab[pts].min()]
+        apex = x[tied[np.argmin(order[tied])]]
+    elif start is None:
         apex = x[pts[np.argmin(ab[pts])]]  # pts sorted: a tie to the lowest canonical id
     else:
         apex = x[pts[np.argmin(np.linalg.norm(x[pts] - np.asarray(start), axis=1))]]
@@ -224,6 +269,40 @@ def _pca_split(
 
 
 # --- data on the LV submesh ---------------------------------------------------------------------
+
+
+def _input_index_g(
+    V: dolfinx.fem.FunctionSpace, canon: np.ndarray, geometry_order: bool = False
+) -> np.ndarray:
+    """The input index of every vertex (``geometry.input_global_indices``) by canonical id, on
+    every rank (investigation: `_SWITCHES` ``tie``). Collective."""
+    mesh = V.mesh
+    tdim = mesh.topology.dim
+    n_cells = mesh.topology.index_map(tdim).size_local + mesh.topology.index_map(tdim).num_ghosts
+    nv = V.dofmap.list.shape[1]
+    idx = np.full(num_dofs(V), -1, dtype=np.int64)
+    geo = np.asarray(mesh.geometry.dofmap)[:n_cells, :nv]
+    inp = np.asarray(mesh.geometry.input_global_indices)
+    if geometry_order:  # the local geometry node index (serial: the order of an exported vtu)
+        inp = np.arange(inp.size)
+    idx[V.dofmap.list[:n_cells]] = inp[geo]
+    return _global_by_canon(V, canon, idx)
+
+
+def _first_cell_g(V: dolfinx.fem.FunctionSpace, canon: np.ndarray, original: bool) -> np.ndarray:
+    """The lowest cell index of the cells of every vertex by canonical id (investigation:
+    `_SWITCHES` ``tie`` ``"cell"``: the local cell index, ``"cell_original"``: the index of the
+    cell in the input; serial only: ghost cells and ranks are not reduced). Collective."""
+    mesh = V.mesh
+    tdim = mesh.topology.dim
+    n_cells = mesh.topology.index_map(tdim).size_local
+    key = np.arange(n_cells, dtype=np.int64)
+    if original:
+        key = np.asarray(mesh.topology.original_cell_index)[:n_cells].astype(np.int64)
+    idx = np.full(num_dofs(V), np.iinfo(np.int64).max, dtype=np.int64)
+    dofs = V.dofmap.list[:n_cells]
+    np.minimum.at(idx, dofs.ravel(), np.repeat(key, dofs.shape[1]))
+    return _global_by_canon(V, canon, idx)
 
 
 def _lv_surface(lv: Submesh, canon_lv: np.ndarray) -> np.ndarray:
@@ -297,6 +376,7 @@ class _RotationalLV:
     left_to_right: np.ndarray
     cls_g: np.ndarray  # the surface class of each parent vertex by canonical id (0: inside)
     x_g: np.ndarray  # the parent vertex coordinates by canonical id
+    epi_apex: np.ndarray | None = None  # the epicardial LV-RV apex point
 
 
 def _rotational_lv(
@@ -336,7 +416,7 @@ def _rotational_lv(
     lv_endo[lv_d] = True
     fw = np.zeros(base.size, dtype=bool)
     fw[fw_d] = True
-    epi_apex, lv_apex, _, _ = _apex_vertices(V, canon, epi, lv_endo, fw, split, apex, h)
+    epi_apex, lv_apex, rv_apex, _ = _apex_vertices(V, canon, epi, lv_endo, fw, split, apex, h)
 
     cls_g = _global_by_canon(V, canon, cls)
     x_g = _global_by_canon(V, canon, dof_coordinates(V))
@@ -356,12 +436,28 @@ def _rotational_lv(
     junc = _single_faces(tris[tri_cls == 0], 2)
     if junc.size == 0:
         raise ValueError("UVC rotational: the LV submesh has no interface to the RV")
+    if _TRACE is not None:  # investigation: class pairs of the interface boundary edges
+        pairs, counts = np.unique(np.sort(cls_g[junc], axis=1), axis=0, return_counts=True)
+        _TRACE["junction_edge_class_pairs"] = {
+            f"{a}-{b}": int(c) for (a, b), c in zip(pairs.tolist(), counts)
+        }
+        _TRACE["interface_triangles"] = int(np.sum(tri_cls == 0))
+        _TRACE["junction_edges"] = junc
+        _TRACE["junction_edge_ab"] = ab_g[junc]
+        _TRACE["junction_edge_cls"] = cls_g[junc]
+        _TRACE["h"] = float(h)
     junc_mean = x_g[np.unique(junc)].mean(axis=0)
     # the fallback's base point: the LV base vertices (@uvc), or the whole base if the LV has none
     lv_base = sur[sur_cls == 1]
     base_point = x_g[lv_base if lv_base.size else cls_g == 1].mean(axis=0)
 
     # 2. anterior/posterior parts
+    sw = _SWITCHES
+    order = None
+    if sw["tie"] in ("input", "geometry"):
+        order = _input_index_g(V, canon, sw["tie"] == "geometry")
+    elif sw["tie"] in ("cell", "cell_original"):
+        order = _first_cell_g(V, canon, sw["tie"] == "cell_original")
     parts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     fallback: dict[str, bool] = {}
     reasons: dict[str, str] = {}
@@ -371,13 +467,41 @@ def _rotational_lv(
         if not pieces:
             raise ValueError(f"UVC rotational: no {_CURVES[curve]} junction curve")
         split_parts = None
-        if len(pieces) == 1:
+        if _TRACE is not None:
+            _TRACE[f"{curve}_curve"] = np.unique(edges)
+            _TRACE[f"{curve}_curve_ab"] = ab_g[np.unique(edges)]
+            _TRACE[f"{curve}_pieces"] = [
+                (int(q.size), float(ab_g[q].min()), float(ab_g[q].max())) for q in pieces
+            ]
+        if sw["junction_split"] == "pca":
+            reason = "forced (investigation)"
+        elif len(pieces) == 1:
             split_parts = _threshold_split(edges, ab_g)
             reason = "the z Laplace threshold loop did not split it"
         else:
             reason = f"it is not one connected curve ({len(pieces)} pieces)"
+            if (
+                sw["junction_split"] == "pieces"
+                and pieces[1].size > sum(q.size for q in pieces) / 4
+            ):
+                split_parts = (pieces[0], pieces[1])
         if split_parts is None:
-            split_parts = _pca_split(edges, ab_g, x_g, base_point)
+            start = None if sw["start"] is None else sw["start"].get(curve)
+            key = order
+            if sw["tie"] == "centroid":
+                pts_c = np.unique(edges)
+                tied = pts_c[ab_g[pts_c] == ab_g[pts_c].min()]
+                key = np.full(n, np.inf)
+                key[tied] = np.linalg.norm(x_g[tied] - x_g[tied].mean(axis=0), axis=1)
+            extra = {}  # investigation switches; none set: the plain call of the production path
+            if start is not None:
+                extra["start"] = start
+            if key is not None:
+                extra["order"] = key
+            split_parts = _pca_split(edges, ab_g, x_g, base_point, **extra)
+            if _TRACE is not None:
+                pts_c = np.unique(edges)
+                _TRACE[f"{curve}_tied"] = pts_c[ab_g[pts_c] == ab_g[pts_c].min()]
             reasons[curve] = reason
             if comm.rank == 0:
                 logger.warning(
@@ -412,15 +536,27 @@ def _rotational_lv(
     pieces = _components(cells)
     if not pieces:
         raise ValueError("UVC rotational: the first Laplace solution does not change sign")
+    if _TRACE is not None:
+        _TRACE["zero_pieces"] = [
+            (int(q.size), float(ab_g[q].min()), float(ab_g[q].max())) for q in pieces
+        ]
     cells = _all_in(cells, _flags(n, pieces[0]))
-    apical = np.unique(_all_in(cells, ab_g <= APEX_LINE_Z))
-    normal = _pca_normal(x_g[apical])
-    proj = np.outer(normal, normal)
-    lv_apex_vec = lv_apex - epi_apex
-    apex_vec = lv_apex_vec - lv_apex_vec @ proj
-    q = x_g[apical] - (x_g[apical] - epi_apex) @ proj
-    d = np.linalg.norm(np.cross(q - epi_apex, apex_vec), axis=1) / np.linalg.norm(apex_vec)
-    on_line = _flags(n, apical[d < APEX_LINE_BAND * h])
+    if sw["septal_cut"] == "apex_band":
+        # Bayer 2018 §2.6: divided "at the LV-RV apical boundary shown in Fig. 2A" (z's apex nodes)
+        band = _apex_nodes(x_g, epi_apex, lv_apex, h) | _apex_nodes(x_g, epi_apex, rv_apex, h)
+        on_line = band & (cls_g != 1)
+    else:
+        apical = np.unique(_all_in(cells, ab_g <= APEX_LINE_Z))
+        normal = _pca_normal(x_g[apical])
+        proj = np.outer(normal, normal)
+        lv_apex_vec = lv_apex - epi_apex
+        apex_vec = lv_apex_vec - lv_apex_vec @ proj
+        q = x_g[apical] - (x_g[apical] - epi_apex) @ proj
+        d = np.linalg.norm(np.cross(q - epi_apex, apex_vec), axis=1) / np.linalg.norm(apex_vec)
+        on_line = _flags(n, apical[d < APEX_LINE_BAND * h])
+    if _TRACE is not None:
+        _TRACE["zero_surface_points"] = np.unique(cells)
+        _TRACE["cut_points"] = np.intersect1d(np.unique(cells), np.flatnonzero(on_line))
     cells = cells[~np.any(on_line[cells], axis=1)]
     pieces = _components(cells)
     if len(pieces) < 2:
@@ -445,10 +581,21 @@ def _rotational_lv(
     not_base = sur[sur_cls != 1]
     interface = np.unique(tris[tri_cls == 0])
 
+    outer = sur[(sur_cls != 1) & (sur_cls != 3)]
+
     def plus_minus(ant: np.ndarray, post: np.ndarray, extra: list[np.ndarray]):
         lo, hi = lap2_g[post].mean(), lap2_g[ant].mean()
         band = c3[(lap2_g[c3] > lo) & (lap2_g[c3] < hi)]
-        plus = np.unique(np.concatenate([band, c6, *extra]))
+        if sw["junction_epi"] == "paper":
+            epi_band = outer[(lap2_g[outer] > lo) & (lap2_g[outer] < hi)]
+            plus = np.unique(np.concatenate([band, epi_band]))
+            if _TRACE is not None:
+                uvc_plus = np.unique(np.concatenate([c6, *extra]))
+                _TRACE.setdefault("junction_epi", []).append(
+                    (epi_band.size, uvc_plus.size, np.setxor1d(epi_band, uvc_plus).size)
+                )
+        else:
+            plus = np.unique(np.concatenate([band, c6, *extra]))
         return [(1.0, plus), (-1.0, np.setdiff1d(not_base, plus))]
 
     def surface(lap: dolfinx.fem.Function, flags: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -509,6 +656,7 @@ def _rotational_lv(
         left_to_right=left_to_right,
         cls_g=cls_g,
         x_g=x_g,
+        epi_apex=epi_apex,
     )
 
 
@@ -570,6 +718,18 @@ def phi_rv(
     lap2_pts = np.full(n, np.nan)
     lap2_pts[pts] = lap2[src]
     plus, minus = _rv_interface_sets(tris0, lap2_pts)
+    if _SWITCHES["rv_split"] == "apex":  # Bayer 2018 §2.6: anterior / posterior of the apex
+        s = (lv.x_g[pts] - lv.epi_apex) @ lv.ant_to_post
+        plus_p, minus_p = pts[s < 0], pts[s > 0]
+        if _TRACE is not None:
+            _TRACE["rv_split"] = (
+                plus.size,
+                minus.size,
+                plus_p.size,
+                minus_p.size,
+                np.setxor1d(plus, plus_p).size,
+            )
+        plus, minus = plus_p.astype(np.int64), minus_p.astype(np.int64)
     sets = [(np.pi / 2, plus), (-np.pi / 2, minus)]
     phi = _solve(rv, canon_rv, sets, petsc_options, "phi_rv")
     if info is not None:

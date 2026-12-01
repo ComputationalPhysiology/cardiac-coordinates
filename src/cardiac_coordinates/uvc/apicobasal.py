@@ -86,6 +86,24 @@ APEX_VERTEX_TOL = 1e-9
 #: an apex point farther than this many mean edge lengths from the surface gets a warning
 APEX_FAR = 3.0
 
+#: Private switches of the paper-versus-``@uvc`` investigation (Task 10), not an interface:
+#:
+#: - ``fronts``: `geodesic.fast_marching`'s ``fronts``, ``"per_source"`` (``@uvc``) or
+#:   ``"single"`` (the true distance to the base, Bayer 2018 "the shortest geodesic").
+#: - ``start``: the epicardial apex point, ``"uvc"`` (a vertex at the apex is skipped),
+#:   ``"include"`` (it is not skipped) or a point (the RV epicardial vertex nearest it).
+#: - ``start_radius``: 0 (one geodesic) or r: the table is the mean of the tables of the
+#:   geodesics from every RV epicardial vertex within r mean edge lengths of the start.
+#: - ``table``: ``"unique"`` (``@uvc``) or ``"cummax"`` (the distances made non-decreasing).
+_SWITCHES: dict[str, Any] = {
+    "fronts": "per_source",
+    "start": "uvc",
+    "start_radius": 0.0,
+    "table": "unique",
+}
+#: investigation: when a dict, `_apicobasal` records the geodesic tables in it
+_TRACE: dict[str, Any] | None = None
+
 
 def apex_point(
     V: dolfinx.fem.FunctionSpace,
@@ -200,6 +218,12 @@ def _apex_vertices(
     ``epi``, ``lv_endo``, ``fw``: bool per local dof. Collective; the same on every rank."""
     x = dof_coordinates(V)
     at_apex = np.linalg.norm(x - apex, axis=1) < APEX_VERTEX_TOL * h
+    start = _SWITCHES["start"]
+    if isinstance(start, str) and start == "include":
+        at_apex = np.zeros_like(at_apex)
+    elif not isinstance(start, str):
+        at_apex = np.zeros_like(at_apex)
+        apex = np.asarray(start, dtype=float).reshape(3)
     excluded = bool(V.mesh.comm.allreduce(int(np.any(at_apex & epi & (split.side == 1)))))
     epi_apex = _nearest_of(V, canon, epi & (split.side == 1) & ~at_apex, apex, "RV epicardium")
     lv_apex = _nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")
@@ -222,9 +246,12 @@ def _table(laplace_path: np.ndarray, dist: np.ndarray) -> tuple[np.ndarray, np.n
     """The Laplace-to-distance table: the distinct sampled values (sorted) with the distance
     where each first occurs, padded at both ends (``@uvc``: ``unique``, then ``PAD``)."""
     ab, first = np.unique(laplace_path, return_index=True)
+    d = dist[first]
+    if _SWITCHES["table"] == "cummax":
+        d = np.maximum.accumulate(d)
     return (
         np.concatenate([[-PAD], ab, [1.0 + PAD]]),
-        np.concatenate([[-PAD], dist[first], [1.0 + PAD]]),
+        np.concatenate([[-PAD], d, [1.0 + PAD]]),
     )
 
 
@@ -310,7 +337,9 @@ def _apicobasal(
     incomplete = None
     if comm.rank == 0:
         try:  # an error here must reach every rank (they wait in the broadcast)
-            d = geodesic.fast_marching(surf.points, surf.triangles, np.flatnonzero(base_all))
+            d = geodesic.fast_marching(
+                surf.points, surf.triangles, np.flatnonzero(base_all), fronts=_SWITCHES["fronts"]
+            )
             if not np.isfinite(d[target]):
                 error = "the apex point is not connected to the base on the surface"
             else:
@@ -329,7 +358,17 @@ def _apicobasal(
                         error = "the geodesic does not reach the base"
         except Exception as e:  # pragma: no cover - a defect, reported on every rank
             error = f"the geodesic failed: {type(e).__name__}: {e}"
-    path, error, incomplete = comm.bcast((path, error, incomplete), root=0)
+    extra = []
+    if comm.rank == 0 and error is None and _SWITCHES["start_radius"] > 0.0:
+        rv_epi = _global_by_canon(V, canon, epi & (split.side == 1))[surf.canon]
+        near = np.linalg.norm(surf.points - epi_apex, axis=1) < _SWITCHES["start_radius"] * h
+        for t in np.flatnonzero(rv_epi & near):
+            if t != target and np.isfinite(d[t]):
+                p = geodesic.trace_geodesic(surf.points, surf.triangles, d, int(t))
+                if float(p.interpolate(d)[-1]) > 0.0:
+                    p = geodesic.descend_on_vertices(surf.triangles, d, p)
+                extra.append(p)
+    path, error, incomplete, extra = comm.bcast((path, error, incomplete, extra), root=0)
     if error is not None:
         raise ValueError(f"UVC apicobasal: {error}")
     assert path is not None
@@ -354,6 +393,18 @@ def _apicobasal(
     table = _table(lap_path, dist)
     out = dolfinx.fem.Function(V, name="z")
     out.x.array[:] = np.interp(lap.x.array, *table)
+    tables = [table]
+    for p in extra:  # investigation: the mean over the geodesics of several starts
+        q = p.interpolate(surf.points)
+        s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))])
+        tables.append(_table(p.interpolate(lap_surf), s / s[-1]))
+        out.x.array[:] += np.interp(lap.x.array, *tables[-1])
+    if extra:
+        out.x.array[:] /= len(tables)
+    if _TRACE is not None:
+        _TRACE["tables"] = tables
+        _TRACE["path_laplace"] = lap_path
+        _TRACE["path_distance"] = dist
     if info is not None:
         info["apex_epi"] = [float(v) for v in epi_apex]
         info["apex_vertex_excluded"] = excluded
