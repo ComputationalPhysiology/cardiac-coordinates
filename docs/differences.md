@@ -102,6 +102,10 @@ vertex must reach the same decision, and the result must not depend on the parti
   lexicographically smallest centroid.
 - The midpoint values of `regions` are means of the vertex values summed in sorted order, so a cell
   gets the same value on every rank.
+- The apicobasal step keys and orients its contour edges by canonical vertex ids (the order of the
+  exact coordinates), not by global dof numbers, and sums exactly (`parallel.exact_sum`, also for the
+  mean edge length), so given the same inputs it does not depend on the partition. The cut points are
+  interpolated from the end with the smaller id, which moves serial `ab` in the last bits only.
 
 Serial results change only at exact ties. Each rule is described with its step below.
 
@@ -217,7 +221,8 @@ cells only.
   contour points (`Mcs`). Here all fields live on the same P1 space and are interpolated along the cut edges
   of the isosurface like the coordinates.
 - VTK filters: the contour, connectivity and threshold filters are replaced by `contours.isosurface` (each
-  rank contours its owned cells, merged by global edge keys), `contours.connected_components` (per tm value)
+  rank contours its owned cells, merged by edge keys made of canonical vertex ids, the order of the exact
+  coordinates, so that the points and their order do not depend on the partition), `contours.connected_components` (per tm value)
   and `contours.isolines`. Cutting the lines within `3 * meanEdgLen` of the apex point keeps the runs of
   consecutive kept points with at least two points (`vtkThreshold` keeps a line cell only when both end
   points pass); a closed loop wraps around.
@@ -235,10 +240,13 @@ cells only.
   Lengths are normalised by the line length first, so the result is scale-free. If even the straight line
   meets the tolerance, the limit of a very large `lam` is used. Lines with fewer than five points after
   removing duplicates (none seen) are interpolated linearly instead (`make_smoothing_spline` needs five).
-- Point evaluation `M` (`baryInterpMat`): a curve point belongs to the lowest rank with an owned cell holding
-  it (bounding-box tree candidates, then barycentric coordinates of the P1 vertices >= -1e-10). Points in no
-  cell take the cell with the nearest centroid over all ranks and its extrapolating barycentric coordinates,
-  as MATLAB.
+- Point evaluation `M` (`baryInterpMat`): of the cells holding a curve point (bounding-box tree candidates,
+  then barycentric coordinates of the P1 vertices >= -1e-10) over all ranks, the one with the
+  lexicographically smallest centroid takes it. Points in no cell take the cell with the nearest centroid
+  over all ranks (ties: the smallest centroid) and its extrapolating barycentric coordinates, as MATLAB.
+  Centroids and barycentric coordinates are computed from the exact coordinates with each cell's vertices in
+  sorted order, and the sums that feed the spline misfit and the lambda search are exact, so the step does
+  not depend on the partition (see [Parallel runs](method.md#parallel-runs)).
 - Smoothness operator: `L = massMat \ cotmatrix` with gptoolbox's Voronoi mass matrix. Here the mass is the
   row-sum lumped P1 mass (cell volume / 4 per vertex) and the stiffness is the P1 stiffness matrix (equal to
   `-cotmatrix`); `L'L = K diag(1/m^2) K` is formed with PETSc `matMult`.

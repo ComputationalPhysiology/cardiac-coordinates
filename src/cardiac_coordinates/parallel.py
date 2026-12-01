@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from mpi4py import MPI
@@ -13,7 +14,9 @@ from scipy.spatial import cKDTree
 __all__ = [
     "TIE_RTOL",
     "Submesh",
+    "canonical_ids",
     "dof_coordinates",
+    "exact_sum",
     "gather",
     "global_dofs",
     "mean_edge_length",
@@ -113,7 +116,11 @@ def submesh(mesh: dolfinx.mesh.Mesh, cells: np.ndarray) -> Submesh:
 
 
 def mean_edge_length(mesh: dolfinx.mesh.Mesh) -> float:
-    """Mean edge length of the whole (distributed) mesh, each edge counted once."""
+    """Mean edge length of the whole (distributed) mesh, each edge counted once.
+
+    The lengths are summed exactly (`exact_sum`), so the result has the same bits on any number of
+    ranks (an edge's length does not depend on the partition: ``geometry.x`` is the input).
+    """
     mesh.topology.create_entities(1)
     mesh.topology.create_connectivity(1, 0)
     mesh.topology.create_connectivity(1, mesh.topology.dim)
@@ -122,7 +129,7 @@ def mean_edge_length(mesh: dolfinx.mesh.Mesh) -> float:
     dofs = dolfinx.mesh.entities_to_geometry(mesh, 1, edges)
     x = mesh.geometry.x[dofs]
     length = np.linalg.norm(x[:, 0] - x[:, 1], axis=1)
-    total = mesh.comm.allreduce(float(length.sum()))
+    total = float(exact_sum(mesh.comm, length))
     count = mesh.comm.allreduce(int(n_owned))
     return total / count
 
@@ -185,3 +192,79 @@ def dof_coordinates(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
     if np.isnan(out).any():
         raise RuntimeError("a P1 dof without a cell")
     return out
+
+
+def _exact_terms(values: list[float]) -> list[float]:
+    """Floats whose sum is exactly ``sum(values)`` (non-overlapping, largest first).
+
+    Each term is the correctly rounded (`math.fsum`) remainder of the previous ones; the remainder
+    is a multiple of the smallest subnormal, so it rounds to 0 only when it is 0. Two or three
+    terms for values of similar size.
+    """
+    terms: list[float] = []
+    while True:
+        r = math.fsum(values + [-t for t in terms])
+        if r == 0.0:
+            return terms
+        terms.append(r)
+
+
+def exact_sum(comm: MPI.Comm, values: np.ndarray) -> np.ndarray:
+    """Sum of ``values`` over all ranks, correctly rounded, so the same bits on any partition.
+
+    ``values`` is (n,) or (n, k) (summed over the rows, per column). Each rank reduces its values
+    to a few floats with the same exact sum (`_exact_terms`); these are gathered on every rank and
+    summed with `math.fsum`, which is exact and then rounds once: the order of the values (rank
+    order, local order) cannot change the result. Collective. Returns a float, or a (k,) array.
+
+    A column with a NaN or inf on any rank, or whose partial sums overflow, gets the plain sum of
+    the gathered values instead (NaN or inf, as an allreduce would give), the same on every rank:
+    no rank loops, raises or warns while the others wait in the gather. (Such a plain sum is not
+    exact and can depend on the partition.)
+    """
+    values = np.asarray(values, dtype=float)
+    cols = values.T if values.ndim == 2 else values.reshape(1, -1)
+    mine: list[list[float] | None] = []
+    for c in cols:
+        if not np.isfinite(c).all():
+            mine.append(None)
+            continue
+        try:
+            mine.append(_exact_terms(c.tolist()))
+        except OverflowError:  # an intermediate sum beyond the float range
+            mine.append(None)
+    # the plain sums travel with the terms, for the columns that cannot be summed exactly
+    with np.errstate(all="ignore"):  # a warning raised as an error here would be rank-local
+        plain = [float(np.sum(c)) for c in cols]
+    parts = comm.allgather((mine, plain))
+    out = np.empty(len(cols))
+    for j in range(len(cols)):
+        terms = [p[0][j] for p in parts]
+        with np.errstate(all="ignore"):
+            if any(t is None for t in terms):
+                out[j] = float(np.sum([p[1][j] for p in parts]))
+                continue
+            try:
+                out[j] = math.fsum(t for ts in terms for t in ts)
+            except OverflowError:  # a partial sum beyond the float range
+                out[j] = float(np.sum([t for ts in terms for t in ts]))
+    return out if values.ndim == 2 else out[0]
+
+
+def canonical_ids(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
+    """Canonical id of every local P1 dof (owned and ghost): its position among all vertices of
+    the mesh sorted by exact coordinates (`dof_coordinates`; x, then y, then z).
+
+    The id does not depend on the partition or on the dof numbering, unlike the global dof index,
+    so it can key and orient edges in partition-independent work. Collective (one allgather of
+    the owned coordinates). Coincident vertices (not in a conforming mesh) keep the gathered
+    (rank) order among themselves.
+    """
+    comm = V.mesh.comm
+    n = V.dofmap.index_map.size_local
+    g = global_dofs(V).astype(np.int64)
+    x = gather(comm, dof_coordinates(V)[:n])
+    order = np.lexsort(x.T[::-1])
+    canon = np.empty(V.dofmap.index_map.size_global, dtype=np.int64)
+    canon[gather(comm, g[:n])[order]] = np.arange(order.size)
+    return canon[g]

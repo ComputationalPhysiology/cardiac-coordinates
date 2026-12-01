@@ -17,9 +17,17 @@ with ``lambda`` found by the secant method so that the rms misfit at the curve p
 ``ab_extrap_smooth / 100``.
 
 Parallel layout: each rank contours its owned cells; the pieces are gathered and merged by their
-global edge keys, so every rank holds the same surfaces in a canonical (partition-independent)
-order. The curve processing is repeated on every rank (the splines are split over the ranks and
-gathered). The extrapolation is a distributed PETSc system.
+edge keys, so every rank holds the same surfaces. The curve processing is repeated on every rank
+(the splines are split over the ranks and gathered). The extrapolation is a distributed PETSc
+system.
+
+Partition independence: given the same input fields, everything before the PETSc solves has the
+same bits on any number of ranks. The edges are keyed and oriented by canonical vertex ids (the
+order of the exact coordinates, `parallel.canonical_ids`), not by global dof numbers; points come
+from the exact coordinates (`parallel.dof_coordinates`); a curve point is located in a cell chosen
+by its centroid, not by rank or local order (`_locate`); and the sums that set the spline misfit,
+the mean edge length and the misfit of the lambda search are exact (`parallel.exact_sum`). Only
+the parallel PETSc products and solves remain (last bits).
 """
 
 from __future__ import annotations
@@ -45,7 +53,15 @@ from scipy.spatial import cKDTree
 from .axes import HeartAxes
 from .contours import connected_components, isolines, isosurface, merge
 from .markers import Boundaries
-from .parallel import gather, global_dofs, mean_edge_length, num_dofs
+from .parallel import (
+    canonical_ids,
+    dof_coordinates,
+    exact_sum,
+    gather,
+    global_dofs,
+    mean_edge_length,
+    num_dofs,
+)
 from .rotational import Rotational
 from .solvers import retry_petsc_options, solve_with_retry
 from .transmural import Transmural
@@ -116,10 +132,13 @@ class Curves:
 # --- global P1 values and contour surfaces --------------------------------------------------------
 
 
-def _global_values(V: dolfinx.fem.FunctionSpace, *fields: dolfinx.fem.Function) -> np.ndarray:
-    """(N, k) array of the fields at every global dof, on every rank."""
+def _global_values(
+    V: dolfinx.fem.FunctionSpace, ids: np.ndarray, *fields: dolfinx.fem.Function
+) -> np.ndarray:
+    """(N, k) array of the fields at every vertex, on every rank, in the order of the canonical
+    ``ids`` of the local dofs (`parallel.canonical_ids`)."""
     n = V.dofmap.index_map.size_local
-    g = gather(V.mesh.comm, global_dofs(V)[:n].astype(np.int64))
+    g = gather(V.mesh.comm, ids[:n])
     out = np.empty((V.dofmap.index_map.size_global, len(fields)))
     for j, f in enumerate(fields):
         out[g, j] = gather(V.mesh.comm, f.x.array[:n])
@@ -132,17 +151,22 @@ def _canonical_triangles(triangles: np.ndarray) -> np.ndarray:
     return t[np.lexsort(t.T[::-1])]
 
 
-def _contour_surfaces(V, tm, values_global):
-    """For every tm value: (points, triangles, fields at the points), the same on every rank."""
+def _contour_surfaces(V, tm, values_global, ids):
+    """For every tm value: (points, triangles, fields at the points), the same bits on every rank
+    and on any partition.
+
+    The cut edges are keyed and oriented by the canonical ``ids`` (so the points come in the same
+    order and each is interpolated from the same end), and the points are computed from the exact
+    coordinates. ``values_global`` is indexed by canonical id (`_global_values`).
+    """
     mesh = V.mesh
     comm = mesh.comm
     n_cells = mesh.topology.index_map(mesh.topology.dim).size_local
-    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    x = dof_coordinates(V)
     tets = V.dofmap.list[:n_cells]
-    keys = global_dofs(V).astype(np.int64)
     out = []
     for level in tm_values():
-        piece = isosurface(x, tets, tm.x.array[: num_dofs(V)], float(level), keys=keys)
+        piece = isosurface(x, tets, tm.x.array[: num_dofs(V)], float(level), keys=ids)
         cs = merge(comm.allgather(piece))
         t = cs.t[:, None]
         fields = (1 - t) * values_global[cs.edges[:, 0]] + t * values_global[cs.edges[:, 1]]
@@ -404,14 +428,54 @@ def secant(
 # --- extrapolation --------------------------------------------------------------------------------
 
 
+def _sorted_cells(x: np.ndarray, cell_dofs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Partition-independent form of tetrahedra: their (k, 4) dofs sorted by the coordinates
+    ``x`` (x, then y, then z) and their (k, 3) centroids, summed in that order."""
+    X = x[cell_dofs]  # (k, 4, 3)
+    o = np.lexsort((X[:, :, 2], X[:, :, 1], X[:, :, 0]), axis=-1)
+    Xs = np.take_along_axis(X, o[:, :, None], axis=1)
+    mid = ((Xs[:, 0] + Xs[:, 1]) + (Xs[:, 2] + Xs[:, 3])) / 4.0
+    return np.take_along_axis(cell_dofs, o, axis=1), mid
+
+
+def _nearest_cells(mid: np.ndarray, points: np.ndarray, k: int = 16):
+    """Per point the nearest of the centroids ``mid``, ties to the smallest centroid (x, then y,
+    then z): (distances, indices). The distances are computed here, in the same way on every rank,
+    so they can be compared between ranks."""
+    if len(points) == 0 or len(mid) == 0:
+        return np.full(len(points), np.inf), np.full(len(points), -1, dtype=np.int64)
+    k = min(k, len(mid))
+    tree = cKDTree(mid)
+    idx = np.asarray(tree.query(points, k=k)[1]).reshape(len(points), k)
+
+    def dist(cand, p):
+        return np.sqrt(np.sum((mid[cand] - p) ** 2, axis=-1))
+
+    D = dist(idx, points[:, None])
+    C = mid[idx]
+    best = np.lexsort((C[..., 2], C[..., 1], C[..., 0], D), axis=-1)[:, 0]
+    out_d = D[np.arange(len(points)), best]
+    out_i = idx[np.arange(len(points)), best].astype(np.int64)
+    # more ties than k (rare): every centroid within reach
+    for q in np.flatnonzero((D <= out_d[:, None]).all(axis=1) & (k < len(mid))):
+        cand = np.asarray(tree.query_ball_point(points[q], out_d[q] * (1 + 1e-12) + 1e-300))
+        dc = dist(cand, points[q])
+        b = np.lexsort((mid[cand, 2], mid[cand, 1], mid[cand, 0], dc))[0]
+        out_d[q], out_i[q] = dc[b], cand[b]
+    return out_d, out_i
+
+
 def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
     """Owner, cell and barycentric coordinates of ``points`` (the same array on every rank).
 
-    A point belongs to the lowest rank with an owned cell containing it (``dolfinx.geometry``).
-    A point in no cell (``baryInterpMat``): the cell with the nearest centroid over all ranks
-    (ties: lowest rank), with extrapolating barycentric coordinates. Returns the indices of the
-    points owned here, their local cells and their (k, 4) barycentric coordinates with respect to
-    the P1 dofs ``V.dofmap.list[cell]``.
+    The choice does not depend on the partition. Among the owned cells of all ranks that contain a
+    point (P1 barycentric coordinates all >= -BARY_TOL), the one with the smallest centroid (x,
+    then y, then z) takes it. A point in no cell (``baryInterpMat``) goes to the cell with the
+    nearest centroid (ties: the smallest centroid), with extrapolating barycentric coordinates.
+    Centroids and barycentric coordinates are computed from the exact coordinates with the cell's
+    vertices in sorted order (`_sorted_cells`). Returns the indices of the points owned here, the
+    (k, 4) local P1 dofs of their cells (in sorted order) and their (k, 4) barycentric
+    coordinates with respect to these dofs.
     """
     mesh = V.mesh
     comm = mesh.comm
@@ -419,41 +483,42 @@ def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
     n_cells = mesh.topology.index_map(tdim).size_local
     owned = np.arange(n_cells, dtype=np.int32)
     npts = len(points)
-    cell = np.full(npts, -1, dtype=np.int32)
-    x = V.tabulate_dof_coordinates()[: num_dofs(V)]
+    x = dof_coordinates(V)
+    cell = np.full(npts, -1, dtype=np.int64)
+    dist = np.full(npts, np.inf)  # 0 for a containing cell, else the distance to the centroid
+    centre = np.full((npts, 3), np.inf)
     if n_cells:
-        # candidates from the bounding-box tree, then the first candidate (in the tree's order)
-        # whose P1 barycentric coordinates are all >= -BARY_TOL (vectorised; the same test as
+        cds, mid = _sorted_cells(x, V.dofmap.list[:n_cells])
+        # candidates from the bounding-box tree; the barycentric test vectorised (the same test as
         # compute_colliding_cells for affine cells, much faster for many points)
         tree = dolfinx.geometry.bb_tree(mesh, tdim, entities=owned)
         cand = dolfinx.geometry.compute_collisions_points(tree, points)
-        counts = np.diff(cand.offsets)
-        pid = np.repeat(np.arange(npts), counts)
+        pid = np.repeat(np.arange(npts), np.diff(cand.offsets))
         cid = cand.array.astype(np.int32)
-        inside = _barycentric(x, V.dofmap.list[cid], points[pid]).min(axis=1) >= -BARY_TOL
-        hit_p, first = np.unique(pid[inside], return_index=True)
-        cell[hit_p] = cid[inside][first]
-    big = np.iinfo(np.int32).max
-    rank_of = np.where(cell >= 0, comm.rank, big).astype(np.int32)
+        inside = _barycentric(x, cds[cid], points[pid]).min(axis=1) >= -BARY_TOL
+        pid, cid = pid[inside], cid[inside]
+        c = mid[cid]
+        srt = np.lexsort((c[:, 2], c[:, 1], c[:, 0], pid))  # per point the smallest centroid
+        hit, first = np.unique(pid[srt], return_index=True)
+        cell[hit] = cid[srt][first]
+        dist[hit] = 0.0
+        miss = np.flatnonzero(cell < 0)
+        dist[miss], cell[miss] = _nearest_cells(mid, points[miss])
+        centre = mid[cell]
+    # the smallest (distance, centroid) over the ranks: one MIN reduction per key, each among the
+    # ranks that tie in the keys before it (a cell is owned by one rank, so one rank is left)
+    tied = np.ones(npts, dtype=bool)
+    for key in (dist, centre[:, 0], centre[:, 1], centre[:, 2]):
+        low = np.empty(npts)
+        comm.Allreduce(np.where(tied, key, np.inf), low, op=MPI.MIN)
+        tied &= key == low
+    rank_of = np.where(tied, comm.rank, np.iinfo(np.int32).max).astype(np.int32)
     owner = np.empty_like(rank_of)
-    comm.Allreduce(rank_of, owner, op=MPI.MIN)
-
-    lost = np.flatnonzero(owner == big)
-    if lost.size:
-        dist = np.full(lost.size, np.inf)
-        near = np.full(lost.size, -1, dtype=np.int32)
-        if n_cells:
-            mid = dolfinx.mesh.compute_midpoints(mesh, tdim, owned)
-            dist, idx = cKDTree(mid).query(points[lost])
-            near = owned[idx]
-        all_dist = np.stack(comm.allgather(dist))
-        win = np.argmin(all_dist, axis=0)  # first minimum: lowest rank
-        owner[lost] = win
-        cell[lost] = np.where(win == comm.rank, near, -1)
+    comm.Allreduce(rank_of, owner, op=MPI.MIN)  # coincident cells (not in a conforming mesh)
 
     mine = np.flatnonzero(owner == comm.rank)
-    cells = cell[mine]
-    return mine, cells, _barycentric(x, V.dofmap.list[cells], points[mine])
+    cell_dofs = cds[cell[mine]] if n_cells else np.zeros((0, 4), dtype=np.int32)
+    return mine, cell_dofs, _barycentric(x, cell_dofs, points[mine])
 
 
 def _barycentric(x: np.ndarray, cell_dofs: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -464,11 +529,12 @@ def _barycentric(x: np.ndarray, cell_dofs: np.ndarray, points: np.ndarray) -> np
     return np.column_stack([1.0 - lam.sum(axis=1), lam])
 
 
-def _point_matrix(V, cells, bary, n_rows_local):
-    """PETSc AIJ matrix M (rows: the points owned here, columns: P1 dofs)."""
+def _point_matrix(V, cell_dofs, bary, n_rows_local):
+    """PETSc AIJ matrix M (rows: the points owned here, columns: P1 dofs): row i holds the
+    barycentric coordinates ``bary[i]`` at the local dofs ``cell_dofs[i]``."""
     comm = V.mesh.comm
     im = V.dofmap.index_map
-    cols = global_dofs(V)[V.dofmap.list[cells]].astype(PETSc.IntType)
+    cols = global_dofs(V)[cell_dofs].astype(PETSc.IntType)
     indptr = np.arange(0, 4 * n_rows_local + 1, 4, dtype=PETSc.IntType)
     M = PETSc.Mat().createAIJ(
         size=((n_rows_local, PETSc.DETERMINE), (im.size_local, im.size_global)),
@@ -534,8 +600,8 @@ def extrapolate(
     comm = V.mesh.comm
     im = V.dofmap.index_map
     n = im.size_local
-    mine, cells, bary = _locate(V, points)
-    M = _point_matrix(V, cells, bary, len(mine))
+    mine, cell_dofs, bary = _locate(V, points)
+    M = _point_matrix(V, cell_dofs, bary, len(mine))
 
     nbase = comm.allreduce(int(np.sum(base_dofs < n)))
     ncl = len(values)
@@ -557,8 +623,8 @@ def extrapolate(
     M.multTranspose(ab_cl, rhs)
     rhs.array[owned_base] += eta
 
-    # initial guess: nearest-neighbour interpolation from the curve points
-    x = V.tabulate_dof_coordinates()[:n]
+    # initial guess: nearest-neighbour interpolation from the curve points (exact coordinates)
+    x = dof_coordinates(V)[:n]
     ab = rhs.duplicate()
     ab.array[:] = values[cKDTree(points).query(x)[1]] if len(x) else 0.0
 
@@ -567,7 +633,8 @@ def extrapolate(
     misfit = ab_extrap_smooth / 100.0
 
     options: Any = PETSc.Options()
-    ksp = PETSc.KSP().create(comm)
+    # petsc4py accepts an mpi4py communicator; the nightly stubs only allow PETSc.Comm
+    ksp = PETSc.KSP().create(comm)  # type: ignore[arg-type]
     # the options in use (prefix, dict); None until the first solve. With petsc_options None, a
     # failed default solve is retried once with a direct solve (solvers.solve_with_retry), which
     # is then kept for the later solves of the lambda search
@@ -612,7 +679,9 @@ def extrapolate(
             used["fixed"] = used["opts"]  # retried: keep the direct solve
         M.mult(ab, res)
         res.axpy(-1.0, ab_cl)
-        rms = float(np.sqrt(res.dot(res) / ncl))
+        # exact sum of squares (not PETSc's dot): the same bits for the same residual on any
+        # partition, so the lambda search takes the same decisions
+        rms = float(np.sqrt(exact_sum(comm, res.array**2) / ncl))
         history.append((float(lam), rms))
         return rms - misfit
 
@@ -711,21 +780,22 @@ def apicobasal_on(
     """
     comm = V.mesh.comm
     h = mean_edge_length(V.mesh)
-    values = _global_values(V, ab_laplace, rt_sin, rt_cos)
-    surfaces = _contour_surfaces(V, tm, values)
+    ids = canonical_ids(V)
+    values = _global_values(V, ids, ab_laplace, rt_sin, rt_cos)
+    surfaces = _contour_surfaces(V, tm, values, ids)
     curves = contour_curves(surfaces, h, apex)
 
     base = np.asarray(base_dofs, dtype=np.int32)
     mbase = base if misfit_base_dofs is None else np.asarray(misfit_base_dofs, dtype=np.int32)
     n = V.dofmap.index_map.size_local
-    x = V.tabulate_dof_coordinates()[:n]
+    x = dof_coordinates(V)[:n]
     if comm.allreduce(int(np.sum(base < n))) == 0:
         raise ValueError("no base vertices")
     owned_mbase = mbase[mbase < n]
     nmbase = comm.allreduce(int(owned_mbase.size))
     if nmbase == 0:
         raise ValueError("no vertices for the spline misfit (BASE)")
-    base_mean = comm.allreduce(x[owned_mbase].sum(axis=0)) / nmbase
+    base_mean = exact_sum(comm, x[owned_mbase]) / nmbase  # exact: the same on any partition
     spline_misfit = SPLINE_MISFIT * float(
         np.linalg.norm(base_mean - curves.apex_points.mean(axis=0))
     )

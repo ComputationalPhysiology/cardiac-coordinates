@@ -293,9 +293,12 @@ def test_compute_cobivecox_case(reference_zip, tmp_path_factory):
 #: direct solves everywhere: iterative (CG + GAMG) noise alone differs by up to 1.5e-6 between
 #: partitions on a reference case (rtCos, measured), which would hide the partition dependence
 DIRECT = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
-#: ab differs by up to 1.6e-6 at about 30 vertices on CHD0017001 (1 vs 2 ranks, direct solves):
-#: the contour curves of the extrapolation come out in a partition-dependent order (same curves),
-#: so its sums run in a different order. Open: canonical curve order in apicobasal.contour_curves.
+#: ab differs by up to 2e-6 on CHD0017001 (1 vs 2 or 3 ranks, direct solves; two runs on the same
+#: 2 ranks differ by 1.7e-6). The apicobasal step itself no longer depends on the partition
+#: (test_apicobasal_on_partition_independent: 3e-15 with identical inputs). What remains is its
+#: input: MUMPS leaves about 1e-14 in the Laplace solutions (not reproducible even run to run), and
+#: the smoothing spline amplifies round-off in the contour points by up to 1e7 where two points lie
+#: just above DUPLICATE_TOL (1e-4 h, MATLAB's value) apart. Neither is changed (author's decision).
 AB_TOL = 1e-5
 
 
