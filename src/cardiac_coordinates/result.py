@@ -17,7 +17,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from dataclasses import fields as dataclass_fields
+from typing import Any, ClassVar, Self
 
 import dolfinx
 import numpy as np
@@ -26,6 +27,18 @@ from .axes import HeartAxes
 from .markers import Variant
 
 __all__ = ["FIBER_METHODS", "METHODS", "CardiacCoordinates", "Coordinates", "compute"]
+
+
+def array(a: np.ndarray) -> dict[str, list]:
+    """An array as a JSON-able ``{"shape", "data"}`` (float64; JSON keeps every bit)."""
+    a = np.asarray(a, dtype=np.float64)
+    return {"shape": list(a.shape), "data": a.ravel().tolist()}
+
+
+def from_array(d: dict[str, list]) -> np.ndarray:
+    """The float64 array `array` stored."""
+    return np.asarray(d["data"], dtype=np.float64).reshape(d["shape"])
+
 
 #: the fiber methods whose Laplace solutions `compute` can add (``fiber_methods``)
 FIBER_METHODS = ("bayer", "doste")
@@ -64,6 +77,29 @@ class CardiacCoordinates(ABC):
     def fields(self) -> dict[str, dolfinx.fem.Function]:
         """The coordinates under their output names."""
 
+    @abstractmethod
+    def attributes(self) -> dict[str, Any]:
+        """What `io.save` stores besides the base's fields: JSON-able values by attribute name
+        (arrays as ``{"shape", "data"}``, see `array`)."""
+
+    def facet_tags(self) -> dict[str, dolfinx.mesh.MeshTags]:
+        """Facet tags `io.save` stores besides ``ffun``, by name (default: none)."""
+        return {}
+
+    @classmethod
+    @abstractmethod
+    def from_file(
+        cls,
+        common: dict[str, Any],
+        fields: dict[str, dolfinx.fem.Function],
+        attributes: dict[str, Any],
+        tags: dict[str, dolfinx.mesh.MeshTags],
+    ) -> Self:
+        """Rebuild the result `io.load` read: ``common`` holds the base's fields (``mesh``,
+        ``ffun``, ``markers``, ``laplace``, ``options``, ``version``, ``regions``), ``fields``
+        the functions by output name, ``attributes`` what `attributes` returned (as JSON read
+        it back) and ``tags`` what `facet_tags` returned (by name)."""
+
 
 #: the result class of each method, by `CardiacCoordinates.method` (read by `io.load`)
 METHODS: dict[str, type[CardiacCoordinates]] = {}
@@ -73,7 +109,7 @@ METHODS: dict[str, type[CardiacCoordinates]] = {}
 class Coordinates(CardiacCoordinates):
     """The coordinates of a biventricular mesh and everything they were computed from.
 
-    A `CardiacCoordinates` with ``method = "cobiveco"``; the base's fields are documented there,
+    A `CardiacCoordinates` with ``method = "cobiveco"`` (the base's fields are documented there);
     those specific to Cobiveco and CobivecoX are:
 
     - ``variant``: ``"cobiveco"`` (flat base) or ``"cobivecox"`` (four valves).
@@ -96,16 +132,13 @@ class Coordinates(CardiacCoordinates):
     - ``axes``: the heart axes and the apex.
     - ``valve_centres``: CobivecoX only (else empty): centre of each valve (``mv``, ``av``, ``tv``,
       ``pv``).
-    - ``options``: the options of the call (``variant`` as resolved, ``names``,
+    - ``options``: (``variant`` as resolved, ``names``,
       ``petsc_options``, ``trajectory_petsc_options``, ``fiber_methods``; None means the package
       defaults, see `solvers`), and ``doste_apex``: with ``"doste"`` the apices used
       (`fiber_laplace.find_apex`) as ``{"lv": [x, y, z], "rv": [x, y, z] or None}`` in plain
       floats, else None.
-    - ``version``: the package version.
-    - ``regions``: None from `compute`; the cell tags and markers of `regions.regions` when they
-      were saved with the result (`io.save` ``regions=``) and read back by `io.load`. Loaded tags
-      cover the ghost cells as well (io4dolfinx's ``read_meshtags``), whereas `regions.regions`
-      returns the owned cells only.
+    - ``regions``: loaded tags cover the ghost cells as well (io4dolfinx's ``read_meshtags``),
+      whereas `regions.regions` returns the owned cells only.
     """
 
     method: ClassVar[str] = "cobiveco"
@@ -135,6 +168,39 @@ class Coordinates(CardiacCoordinates):
         if self.bridge is not None:
             out["bridge"] = self.bridge
         return out
+
+    def attributes(self) -> dict[str, Any]:
+        """``variant``, ``axes`` and ``valve_centres`` (arrays as `array`)."""
+        return {
+            "variant": self.variant,
+            "axes": {
+                f.name: array(getattr(self.axes, f.name)) for f in dataclass_fields(HeartAxes)
+            },
+            "valve_centres": {k: array(v) for k, v in self.valve_centres.items()},
+        }
+
+    @classmethod
+    def from_file(
+        cls,
+        common: dict[str, Any],
+        fields: dict[str, dolfinx.fem.Function],
+        attributes: dict[str, Any],
+        tags: dict[str, dolfinx.mesh.MeshTags],
+    ) -> Self:
+        """The result `io.load` read (see `CardiacCoordinates.from_file`)."""
+        return cls(
+            **common,
+            variant=attributes["variant"],
+            tv=fields["tv"],
+            tm=fields["tm"],
+            ab=fields["ab"],
+            rt=fields["rt"],
+            rt_sin=fields["rtSin"],
+            rt_cos=fields["rtCos"],
+            bridge=fields.get("bridge"),
+            axes=HeartAxes(**{k: from_array(v) for k, v in attributes["axes"].items()}),
+            valve_centres={k: from_array(v) for k, v in attributes["valve_centres"].items()},
+        )
 
 
 METHODS[Coordinates.method] = Coordinates
