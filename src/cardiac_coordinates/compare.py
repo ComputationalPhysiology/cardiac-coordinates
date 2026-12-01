@@ -299,6 +299,9 @@ UVC_FIELDS = {
 #: error levels counted per field by `uvc_error_stats` (``n_above``)
 UVC_THRESHOLDS = (1e-4, 1e-3, 1e-2, 1e-1)
 
+#: per field, the error above which a vertex is listed in ``outliers`` (at most 50, largest first)
+UVC_OUTLIER_LEVEL = {"nu": 0.5, "z": 1e-3, "rho": 1e-2, "phi": 0.1}
+
 
 def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
     """Error statistics of our `uvc.UVC` against the ``result.vtu`` of Cobiveco's ``@uvc``
@@ -311,9 +314,11 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
     compared as -1 (LV) / +1 (RV), ``@uvc``'s ``tv`` (0, 1) being mapped; ``phi`` as the angle
     difference wrapped to [-pi, pi]. ``phi_lv`` and ``phi_rv`` are ``phi`` on the vertices of
     each side (by our ``nu``). Each field also has ``n_above``: the number of vertices with an
-    error above 1e-4, 1e-3, 1e-2 and 1e-1, and ``max_at``: the position of its largest error
-    (``x``, ours, theirs, the distance to the septum and to the apex in h). Vertices where either
-    code gives NaN are left out of the statistics and counted in ``n_nan`` (per field). Also
+    error above 1e-4, 1e-3, 1e-2 and 1e-1, ``outliers``: the vertices (at most 50) above 1e-3 (z),
+    1e-2 (rho), 0.1 (phi) with their error and distances to the septum and apex in h, and
+    ``max_at``: the position of its largest error (``x``, ours, theirs, the distances to the septum
+    and the apex in h). Vertices where either code gives NaN are left out of the statistics and
+    counted in ``n_nan`` (per field). Also
     ``n_nodes``, ``nu_mismatch`` (the vertices with another side), ``h``.
 
     ``h`` is the mean edge length (`parallel.mean_edge_length`); the vertices of ``result_vtu``
@@ -343,13 +348,23 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
     d_septum = cKDTree(septal).query(x)[0] if len(septal) else np.full(len(x), np.inf)
     d_apex = np.linalg.norm(x - np.asarray(ours.apex, dtype=float), axis=1)
 
-    def stats(d: np.ndarray, mask: np.ndarray | None = None) -> dict:
+    def stats(d: np.ndarray, mask: np.ndarray | None = None, level: float = 1.0) -> dict:
         """Statistics of the finite errors ``d`` (a NaN of ``@uvc``'s is counted, not compared)."""
         keep = np.isfinite(d) if mask is None else (mask & np.isfinite(d))
         d, ds, da, xs = d[keep], d_septum[keep], d_apex[keep], x[keep]
         out = error_stats(d, np.zeros_like(d), distance=ds, h=h)
         out["apex_bands"] = error_stats(d, np.zeros_like(d), distance=da, h=h)["bands"]
         out["n_above"] = {f"{t:g}": int(np.sum(d > t)) for t in UVC_THRESHOLDS}
+        worst = np.argsort(-d)[:50]
+        out["outliers"] = [
+            {
+                "error": float(d[i]),
+                "distance_septum_h": float(ds[i] / h),
+                "distance_apex_h": float(da[i] / h),
+            }
+            for i in worst
+            if d[i] > level
+        ]
         if d.size:
             i = int(np.argmax(d))
             out["max_at"] = {
@@ -370,11 +385,11 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
         if circular:
             d = (d + np.pi) % (2 * np.pi) - np.pi
         diffs[k] = np.abs(d)
-        out[k] = stats(diffs[k])
+        out[k] = stats(diffs[k], None, UVC_OUTLIER_LEVEL[k])
         out[k]["n_nan"] = int(np.sum(~np.isfinite(diffs[k])))
         if k != "nu" and "max_at" in out[k]:
             i = int(np.nanargmax(diffs[k]))
             out[k]["max_at"].update(ours=float(mine[k][i]), theirs=float(theirs[k][i]))
     for name, side in (("phi_lv", mine["nu"] < 0), ("phi_rv", mine["nu"] > 0)):
-        out[name] = stats(diffs["phi"], side)
+        out[name] = stats(diffs["phi"], side, UVC_OUTLIER_LEVEL["phi"])
     return out

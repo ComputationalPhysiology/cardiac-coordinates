@@ -52,10 +52,12 @@ every band of the distance to the septum. The outliers are few and have a cause:
 - **ρ at one vertex next to the septum** on five patients (CHD0017001 0.089, CHD7552902 0.11,
   CHD3568301 0.029, CHD5287101 0.025, CHD4918401 0.014; 0.8 to 1.2h from the septal surface, not on
   the surface). Not traced further; at most 2 vertices per mesh are above 1e-2.
-- **z within 3h of the apex** (geo1 8.7e-3, CHD4918401 9.3e-3, CHD3667101 6.4e-3 at the apex
-  vertex): `@uvc` samples 8.5e-17 where the Laplace solution is 0 at the apex band and that adds an
-  entry to its interpolation table (Task 6 on geo1). Elsewhere z is within 4.6e-4: `@uvc`'s
-  barycentric re-location of the geodesic drops a point. At most 6 vertices per mesh are above 1e-3.
+- **z near the apex** (geo1 8.7e-3, CHD4918401 9.3e-3, CHD3667101 6.4e-3 at the apex vertex):
+  `@uvc` samples 8.5e-17 where the Laplace solution is 0 at the apex band and that adds an entry to
+  its interpolation table (Task 6 on geo1). Every vertex above 1e-3 on any mesh is within 4.1h of
+  the apex (the farthest are two on CHD3667101: 4.3e-3 at 4.0h and 2.5e-3 at 4.1h). Elsewhere z is
+  within 4.6e-4: `@uvc`'s barycentric re-location of the geodesic drops a point. At most 6 vertices
+  per mesh are above 1e-3.
 - **`@uvc`'s z is NaN** at 2 to 6 vertices on four patients (outside its interpolation table, where
   `interp1` gives NaN); ours is clamped to the table and finite. They are left out of the
   statistics and counted (`n_nan`).
@@ -101,5 +103,5 @@ break, not an error of one of the two codes: the split is arbitrary among equiva
 
 `scripts/uvc_reference/README.md` has the commands. Octave takes 15 s (geo1) to 3 minutes per mesh
 and `compute` 1 to 26 s. The slow test `tests/reference/test_uvc_reference.py` compares with the
-`@uvc` results stored in the release asset `test-data-v2` (56.8 MB, `uvc_reference.tar.gz`) and
-sets every tolerance from the table above, with the measured value and the margin in its comments.
+`@uvc` results stored in the release asset `test-data-v2` (16.1 MB, `uvc_reference.tar.gz`: per mesh the values `tv`, `tm`, `ab`, `rt` of `@uvc` in the mesh's vertex order, with a checksum of the vertices; the UKB mean shape is not in it) and
+sets z, ρ and φ bounds per mesh from the table above (about twice the measured value; outlier counts as measured) and checks the location of each outlier vertex, with the measured values in its comments.

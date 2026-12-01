@@ -24,22 +24,25 @@ python3 scripts/uvc_reference/compare_all.py --work /home/paper/uvc_work \
 ```
 
 The meshes are `geo1` (Cobiveco's example; its own septum, class 6, and its own apex), `biv_fine`
-(the pinned `biv_fine.msh` of release `test-data-v1`), `ukb_mean` (the UKB mean shape, 5 mm) and
-the ten CobivecoX patients. Octave takes 15 s (geo1) to 3 minutes (the patients) per mesh. The
+(the pinned `biv_fine.msh` of release `test-data-v1`), `ukb_mean` (the UKB mean shape, 5 mm; neither
+code gives a UVC for it, so it is recorded as a failure and is not in the asset) and the ten
+CobivecoX patients. Octave takes 15 s (geo1) to 3 minutes (the patients) per mesh. The
 statistics (`docs/results/uvc_reference.json`) and what they show are in `docs/uvc.md`.
 
 ## The asset of the slow test
 
 `tests/reference/test_uvc_reference.py` compares with `@uvc`'s results, which it does not run:
-`uvc_reference.tar.gz` holds, per mesh, `<mesh>.vtu`: the vertices of `@uvc`'s `result.vtu` and its
-point data `tv`, `tm`, `ab`, `rt` (float32, no cells). It is released as `test-data-v2`; its URL,
+`uvc_reference.tar.gz` holds, per mesh (geo1, biv_fine, the ten patients; not ukb_mean), `<mesh>.npz`:
+`@uvc`'s point data `tv` (uint8), `tm`, `ab`, `rt` (float32) in the vertex order of the exported
+`heart.vtu` (`result.vtu` keeps it, which `pack` checks), and `points_sha256`, the sha256 of those
+vertices (float64 bytes), which the test compares with its own mesh's `geometry.x`: the same order. It is released as `test-data-v2`; its URL,
 size and sha256 are pinned in `tests/conftest.py`.
 
 ```bash
 gh release create test-data-v2 /home/paper/.superpowers/sdd/2026-12-01-uvc/assets/uvc_reference.tar.gz \
     --repo ComputationalPhysiology/cardiac-coordinates --prerelease \
     --title "Test data v2: @uvc reference results" \
-    --notes "Outputs of Cobiveco's @uvc (Octave 8.4) on geo1, biv_fine, the UKB mean shape and the 10 CobivecoX patients, for tests/reference/test_uvc_reference.py. Made by scripts/uvc_reference/compare_all.py --archive."
+    --notes "Outputs of Cobiveco's @uvc (Octave 8.4) on geo1, biv_fine and the 10 CobivecoX patients, for tests/reference/test_uvc_reference.py. Made by scripts/uvc_reference/compare_all.py --archive."
 ```
 
 The test downloads it once to `~/.cache/cardiac-coordinates/`. Without it the test is skipped

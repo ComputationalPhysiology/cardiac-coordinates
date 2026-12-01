@@ -15,7 +15,6 @@ import json
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -67,7 +66,12 @@ def load(name: str, work: Path):
             create_fibers=False,
             comm=COMM,
         )
-        return geo.mesh, geo.ffun, {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}, None
+        return (
+            geo.mesh,
+            geo.ffun,
+            {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2},
+            None,
+        )
     from cardiac_coordinates.inputs import from_cobiveco_folder
 
     folder = datasets.extract_case(datasets.cobivecox_zip(), name, work / "_cases")
@@ -76,7 +80,7 @@ def load(name: str, work: Path):
 
 def one(name: str, work: Path, reuse: bool = False) -> dict:
     """Our UVC, ``@uvc`` on the same inputs and their comparison for one mesh. Each code can fail
-    on its own: ``@uvc`` is run on the inputs `export_inputs.inputs_for` finds even if ours fails."""
+    on its own: ``@uvc`` runs on the inputs `export_inputs.inputs_for` finds even if ours fails."""
     entry: dict = {"mesh": name}
     stage = "load"
     ours = None
@@ -107,7 +111,9 @@ def one(name: str, work: Path, reuse: bool = False) -> dict:
         else:
             result.unlink(missing_ok=True)
             tic = time.perf_counter()
-            run = subprocess.run([str(HERE / "run_uvc.sh"), str(folder)], capture_output=True, text=True)
+            run = subprocess.run(
+                [str(HERE / "run_uvc.sh"), str(folder)], capture_output=True, text=True
+            )
             entry["seconds_uvc"] = time.perf_counter() - tic
             log = run.stdout
             if run.returncode:
@@ -133,25 +139,36 @@ def one(name: str, work: Path, reuse: bool = False) -> dict:
 
 
 def pack(archive: Path, work: Path, names: list[str]) -> None:
-    """The reference values of every mesh that ran: ``<mesh>.vtu`` with the vertices of ``@uvc``'s
-    result and its point data ``tv``, ``tm``, ``ab``, ``rt`` (float32, as in the file) and no
-    cells (the test needs no more, and the full results are 150 MB)."""
-    import pyvista
-    import vtk
+    """The reference values of every mesh that ran: ``<mesh>.npz`` with ``@uvc``'s point data
+    ``tv`` (uint8), ``tm``, ``ab``, ``rt`` (float32, as in the file) in the vertex order of the
+    exported ``heart.vtu`` (which ``result.vtu`` keeps), and ``points_sha256``: the sha256 of those
+    vertices as float64 bytes, so the test can check that its mesh has the same order. No points:
+    the full results are 150 MB."""
+    import hashlib
+    import io
 
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "w:gz") as t:
+    import pyvista
+
+    with tarfile.open(archive, "w:gz") as t:
         for name in names:
             full = pyvista.read(work / name / "result" / "result.vtu")
-            grid = vtk.vtkUnstructuredGrid()
-            grid.SetPoints(full.GetPoints())
-            small = pyvista.wrap(grid)
-            for f in RESULT_FIELDS:
-                small.point_data[f] = np.asarray(full.point_data[f], dtype=np.float32)
-            small.save(Path(tmp) / f"{name}.vtu")
-            info = t.gettarinfo(Path(tmp) / f"{name}.vtu", arcname=f"{name}.vtu")
-            info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
-            with open(Path(tmp) / f"{name}.vtu", "rb") as fh:
-                t.addfile(info, fh)
+            heart = pyvista.read(work / name / "heart.vtu")
+            points = np.ascontiguousarray(full.points, dtype=np.float64)
+            if not np.array_equal(points, np.asarray(heart.points, dtype=np.float64)):
+                raise ValueError(f"{name}: result.vtu does not keep the vertex order of heart.vtu")
+            buf = io.BytesIO()
+            np.savez_compressed(
+                buf,
+                tv=np.asarray(full.point_data["tv"]).astype(np.uint8),
+                tm=np.asarray(full.point_data["tm"], dtype=np.float32),
+                ab=np.asarray(full.point_data["ab"], dtype=np.float32),
+                rt=np.asarray(full.point_data["rt"], dtype=np.float32),
+                points_sha256=np.array(hashlib.sha256(points.tobytes()).hexdigest()),
+            )
+            info = tarfile.TarInfo(f"{name}.npz")
+            info.size = buf.tell()
+            buf.seek(0)
+            t.addfile(info, buf)
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -198,13 +198,24 @@ def _threshold_split(
 
 
 def _pca_split(
-    edges: np.ndarray, ab: np.ndarray, x: np.ndarray, base_point: np.ndarray
+    edges: np.ndarray,
+    ab: np.ndarray,
+    x: np.ndarray,
+    base_point: np.ndarray,
+    start: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``@uvc``'s fallback: the curve's points on either side (inclusive) of the plane through its
     point of lowest z Laplace, normal to ``cross(apex - base_point, PCA normal)``; a part is the
-    points of the edges wholly on its side."""
+    points of the edges wholly on its side.
+
+    ``start`` (a point, for the tests) replaces the point of lowest z Laplace by the curve's point
+    nearest to it: on the apex band the z Laplace is 0 at several points of the curve and ``@uvc``
+    takes the first in its own point order, which we do not reproduce."""
     pts = np.unique(edges)
-    apex = x[pts[np.argmin(ab[pts])]]  # pts sorted: a tie to the lowest canonical id
+    if start is None:
+        apex = x[pts[np.argmin(ab[pts])]]  # pts sorted: a tie to the lowest canonical id
+    else:
+        apex = x[pts[np.argmin(np.linalg.norm(x[pts] - np.asarray(start), axis=1))]]
     normal = np.cross(apex - base_point, _pca_normal(x[pts]))
     normal = normal / np.linalg.norm(normal)
     d = np.full(x.shape[0], np.nan)

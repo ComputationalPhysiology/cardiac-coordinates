@@ -136,15 +136,17 @@ def _pinned_meshes_archive():
         pytest.skip(f"pinned biv_fine meshes not available: {e}")
 
 
-# The results of Cobiveco's ``@uvc`` (Octave) on geo1, biv_fine, the UKB mean shape and the ten
-# CobivecoX patients, made by scripts/uvc_reference/compare_all.py --archive: per mesh
-# ``<mesh>.vtu`` with the vertices and the point data tv, tm, ab, rt of ``@uvc``'s result.vtu.
+# The results of Cobiveco's ``@uvc`` (Octave) on geo1, biv_fine and the ten CobivecoX patients (the
+# UKB mean shape has no UVC from either code, so it is not in it), made by
+# scripts/uvc_reference/compare_all.py --archive: per mesh ``<mesh>.npz`` with the point data tv
+# (uint8), tm, ab, rt (float32) of ``@uvc``'s result.vtu in the vertex order of the mesh
+# (``mesh.geometry.x``), and ``points_sha256``, the sha256 of those vertices (float64 bytes).
 UVC_REFERENCE_URL = (
     "https://github.com/ComputationalPhysiology/cardiac-coordinates/releases/download/"
     "test-data-v2/uvc_reference.tar.gz"
 )
-UVC_REFERENCE_SIZE = 56_814_287
-UVC_REFERENCE_SHA256 = "cf43a92c468b558212da5970b8d21efe791ad9f044e1ff31675dfdbd0bc7655c"
+UVC_REFERENCE_SIZE = 16_101_942
+UVC_REFERENCE_SHA256 = "f12171a5a7e75ba74bea4b49c4e0c4b327419d1b4d0c9bb057009487d5a59668"
 
 
 @pytest.fixture(scope="session")
