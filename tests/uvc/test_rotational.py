@@ -1,0 +1,185 @@
+import json
+import logging
+
+from mpi4py import MPI
+
+import numpy as np
+import pytest
+
+from cardiac_coordinates.axes import heart_axes
+from cardiac_coordinates.markers import detect_variant
+from cardiac_coordinates.parallel import canonical_ids, dof_coordinates, gather
+from cardiac_coordinates.transventricular import transventricular
+from cardiac_coordinates.uvc import rotational
+from cardiac_coordinates.uvc.rotational import VALUES, _rotational_lv, phi_lv
+
+from .test_apicobasal import _z
+
+# 1 vs 2 and 3 ranks, by canonical id: the boundary sets are computed on gathered, canonically
+# ordered data and are identical; only the Laplace solves differ (Krylov tolerance). Measured max
+# |dphi|: 8.2e-10 (biv_fine, 2 ranks), 7.9e-10 (3), 5.4e-10 (geo1, 2), 4.8e-10 (3). No vertex
+# value lies within 1e-8 of a threshold of the set construction (task 7 report).
+PHI_TOL = 1e-7
+
+# biv_flat (char_length 0.4) has no LV/RV junction: its septum is one cell thick, so no vertex of
+# the cut interface lies inside the mesh (no class-0 triangle, see test_no_junction_raises)
+FIXTURES = ["biv_fine", "geo1"]
+
+_cache: dict = {}
+
+
+def _phi(name, request):
+    key = (name, MPI.COMM_WORLD.size)
+    if key not in _cache:
+        V, ffun, b, septum, s, apex, r, _ = _z(name, request)
+        info: dict = {}
+        out = _rotational_lv(s, ffun, b, septum, r.laplace, apex, None, info)
+        _cache[key] = (V, ffun, b, septum, s, apex, out, info)
+    return _cache[key]
+
+
+def _lv_by_canon(s, out, values):
+    """Owned LV values of all ranks ordered by the parent canonical id (every rank alike):
+    (canonical ids, values)."""
+    n = s.lv.V.dofmap.index_map.size_local
+    comm = s.lv.V.mesh.comm
+    c = gather(comm, out.canon_lv[:n])
+    v = gather(comm, np.asarray(values)[:n])
+    o = np.argsort(c)
+    return c[o], v[o]
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_phi_takes_its_values_on_the_boundary_sets(name, request):
+    """phi = 0, +-pi/2.5, +-pi/2, +-pi exactly on the seven disjoint, non-empty sets."""
+    V, ffun, b, septum, s, apex, out, info = _phi(name, request)
+    comm = V.mesh.comm
+    names = list(VALUES)
+    assert len(names) == 7
+    for i, k in enumerate(names):
+        ids = out.sets[k]
+        assert ids.size > 0, k
+        for other in names[i + 1 :]:
+            assert np.intersect1d(ids, out.sets[other]).size == 0, (k, other)
+        on = np.isin(out.canon_lv, ids)
+        assert comm.allreduce(int(on.sum())) > 0
+        assert np.all(out.phi[on] == VALUES[k]), k
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_intermediate_solutions_on_their_sets(name, request):
+    """lap1 = +-1 on the junctions, lap2 = 0, +-pi on the zero-crossing parts, lap3/lap4 = +-1."""
+    V, ffun, b, septum, s, apex, out, info = _phi(name, request)
+    for lap, sets in (
+        (out.lap1, out.lap1_sets),
+        (out.lap2, out.lap2_sets),
+        (out.lap3, out.lap3_sets),
+        (out.lap4, out.lap4_sets),
+    ):
+        for value, ids in sets:
+            on = np.isin(out.canon_lv, ids)
+            assert np.all(lap.x.array[on] == value)
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_phi_range(name, request):
+    V, ffun, b, septum, s, apex, out, info = _phi(name, request)
+    comm = V.mesh.comm
+    lo = comm.allreduce(float(out.phi.min()), op=MPI.MIN)
+    hi = comm.allreduce(float(out.phi.max()), op=MPI.MAX)
+    assert lo >= -np.pi and hi <= np.pi, (lo, hi)
+    assert np.all(np.isfinite(out.phi))
+    assert out.phi.shape == (s.lv.V.dofmap.index_map.size_local + s.lv.V.dofmap.index_map.num_ghosts,)
+
+
+def _anterior_fraction(V, ffun, b, s, phi):
+    """Among the clearly anterior LV vertices by Cobiveco's heart axes (the anterior third of the
+    LV along ``ant_post``), the fraction with phi > 0; and among the clearly posterior ones, the
+    fraction with phi < 0."""
+    ax = heart_axes(V, ffun, b, transventricular(V, ffun, b), detect_variant(b))
+    x = dof_coordinates(V)[s.lv.parent_dofs]
+    n = s.lv.V.dofmap.index_map.size_local
+    t = gather(V.mesh.comm, x[:n] @ ax.ant_post)
+    p = gather(V.mesh.comm, np.asarray(phi)[:n])
+    lo, hi = np.quantile(t, [1 / 3, 2 / 3])
+    return float(np.mean(p[t < lo] > 0)), float(np.mean(p[t > hi] < 0))
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_anterior_is_positive(name, request):
+    V, ffun, b, septum, s, apex, out, info = _phi(name, request)
+    ant, post = _anterior_fraction(V, ffun, b, s, out.phi)
+    assert ant > 0.95 and post > 0.95, (ant, post)
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_info_records_the_junction_splits(name, request):
+    V, ffun, b, septum, s, apex, out, info = _phi(name, request)
+    fb = info["junction_fallback"]
+    assert set(fb) == {"epi", "endo"}
+    assert all(isinstance(v, bool) for v in fb.values())
+    assert set(info.get("junction_fallback_reason", {})) == {k for k, v in fb.items() if v}
+    json.dumps(info)
+
+
+def test_geo1_junctions_split_by_the_threshold_loop(request):
+    """As ``@uvc`` on the same inputs (point classes exported from our tags): both junction
+    curves are one connected curve and the threshold loop splits them. (With geo1's shipped
+    classes ``@uvc`` takes the fallback for the epicardial curve: there the class-5 apex vertex
+    lies on it and cuts it in two.)"""
+    *_, info = _phi("geo1", request)
+    assert info["junction_fallback"] == {"epi": False, "endo": False}
+    assert "junction_fallback_reason" not in info
+
+
+def test_no_junction_raises(request):
+    """biv_flat: no class-0 triangle on the LV surface, so no junction curve (``@uvc`` would
+    fail on the empty curve as well): a ValueError on every rank."""
+    V, ffun, b, septum, s, apex, r, _ = _z("biv_flat", request)
+    with pytest.raises(ValueError, match="no interface"):
+        phi_lv(s, ffun, b, septum, r.laplace, apex)
+
+
+def test_phi_lv_returns_the_lv_values(request):
+    V, ffun, b, septum, s, apex, out, info = _phi("biv_fine", request)
+    *_, r, _ = _z("biv_fine", request)
+    phi = phi_lv(s, ffun, b, septum, r.laplace, apex)
+    assert phi.shape == out.phi.shape
+    assert np.abs(phi - out.phi).max() < 1e-12
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_forced_fallback_warns_once_and_keeps_anterior_positive(name, request, caplog, monkeypatch):
+    """[RF 5] With the threshold loop made to fail, every junction curve takes the PCA-plane
+    fallback: one warning (rank 0) per curve, recorded in info, anterior still phi > 0."""
+    V, ffun, b, septum, s, apex, r, _ = _z(name, request)
+    monkeypatch.setattr(rotational, "_threshold_split", lambda *a, **k: None)
+    info: dict = {}
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        out = _rotational_lv(s, ffun, b, septum, r.laplace, apex, None, info)
+    assert info["junction_fallback"] == {"epi": True, "endo": True}
+    msgs = [m for m in caplog.messages if "fallback" in m]
+    assert len(msgs) == (2 if MPI.COMM_WORLD.rank == 0 else 0), msgs
+    assert any("epicardial" in m for m in msgs) or MPI.COMM_WORLD.rank != 0
+    ant, post = _anterior_fraction(V, ffun, b, s, out.phi)
+    assert ant > 0.95 and post > 0.95, (ant, post)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("name", FIXTURES)
+def test_phi_same_on_any_number_of_ranks(name, request):
+    V, ffun, b, septum, s, apex, par, _ = _phi(name, request)
+    _, _, _, _, ss, _, ser, _ = _phi(name + "_serial", request)
+    for k in VALUES:
+        assert np.array_equal(par.sets[k], ser.sets[k]), k
+    cp, vp = _lv_by_canon(s, par, par.phi)
+    cs, vs = _lv_by_canon(ss, ser, ser.phi)
+    # the serial canonical ids are those of the serial mesh: the same coordinates sort the same
+    assert np.array_equal(cp, cs)
+    d = np.abs(vp - vs)
+    assert d.max() < PHI_TOL, d.max()
+
+
+def test_canonical_ids_used_for_the_lv(request):
+    V, ffun, b, septum, s, apex, out, info = _phi("biv_fine", request)
+    assert np.array_equal(out.canon_lv, canonical_ids(V)[s.lv.parent_dofs])

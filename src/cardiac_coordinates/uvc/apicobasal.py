@@ -184,6 +184,29 @@ def _nearest_of(
     return x[o][nearest(x[o], point.reshape(1, 3))[0]]
 
 
+def _apex_vertices(
+    V: dolfinx.fem.FunctionSpace,
+    canon: np.ndarray,
+    epi: np.ndarray,
+    lv_endo: np.ndarray,
+    fw: np.ndarray,
+    split: Split,
+    apex: np.ndarray,
+    h: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Step 1 of the module docstring: the epicardial LV-RV apex point (RV epicardial vertex
+    nearest ``apex``, other than a vertex at ``apex``), the LV endocardial (``lv_endo``) and RV
+    free-wall (``fw``) vertices nearest it, and whether a vertex at ``apex`` was skipped.
+    ``epi``, ``lv_endo``, ``fw``: bool per local dof. Collective; the same on every rank."""
+    x = dof_coordinates(V)
+    at_apex = np.linalg.norm(x - apex, axis=1) < APEX_VERTEX_TOL * h
+    excluded = bool(V.mesh.comm.allreduce(int(np.any(at_apex & epi & (split.side == 1)))))
+    epi_apex = _nearest_of(V, canon, epi & (split.side == 1) & ~at_apex, apex, "RV epicardium")
+    lv_apex = _nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")
+    rv_apex = _nearest_of(V, canon, fw, epi_apex, "RV endocardium")
+    return epi_apex, lv_apex, rv_apex, excluded
+
+
 def _apex_nodes(x: np.ndarray, epi: np.ndarray, endo: np.ndarray, h: float) -> np.ndarray:
     """Bool per row of ``x``: within `APEX_BAND` * h of the line epi -> endo, from h before
     ``epi`` to h beyond ``endo`` (``@uvc``'s d1 < 1.5 h, -h < d2 < d3 + h)."""
@@ -262,11 +285,9 @@ def _apicobasal(
             )
         if info is not None:
             info["apex_far_from_surface"] = to_surface
-    at_apex = np.linalg.norm(x - apex, axis=1) < APEX_VERTEX_TOL * h
-    excluded = bool(comm.allreduce(int(np.any(at_apex & epi & (split.side == 1)))))
-    epi_apex = _nearest_of(V, canon, epi & (split.side == 1) & ~at_apex, apex, "RV epicardium")
-    lv_apex = _nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")
-    rv_apex = _nearest_of(V, canon, fw, epi_apex, "RV endocardium")
+    epi_apex, lv_apex, rv_apex, excluded = _apex_vertices(
+        V, canon, epi, lv_endo, fw, split, apex, h
+    )
 
     # 2. apex nodes, 3. Laplace 0 on them, 1 on the base
     band = _apex_nodes(x, epi_apex, lv_apex, h) | _apex_nodes(x, epi_apex, rv_apex, h)

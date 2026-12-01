@@ -24,3 +24,4 @@ header comment and are changed (ported to Python/dolfinx):
 - src/cardiac_coordinates/uvc/split.py (computeTransventricular.m, splitMesh.m)
 - src/cardiac_coordinates/uvc/transmural.py (computeTransmural.m)
 - src/cardiac_coordinates/uvc/apicobasal.py (computeApicobasal.m)
+- src/cardiac_coordinates/uvc/rotational.py (computeRotational.m)
