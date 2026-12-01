@@ -7,7 +7,8 @@ As ``@uvc`` (``computeApicobasal.m``), with ``@uvc``'s surface classes as in `sp
 valves, 2 epicardium, 3 LV endocardium, 4 RV free wall; the lowest class wins at a rim vertex):
 
 1. The epicardial LV-RV apex point: the RV epicardial vertex (class 2, ν = +1) nearest the given
-   apex (`apex_point`), other than a vertex at the given apex itself (``@uvc``'s given apex is
+   apex (`apex_point`), other than a vertex at the given apex itself (within `APEX_VERTEX_TOL`
+   mean edge lengths; ``info["apex_vertex_excluded"]``; ``@uvc``'s given apex is
    class 5, so its search among class 2 never returns it); then the LV endocardial (class 3) and
    RV free-wall (class 4) vertices nearest it. The exclusion matters: on geo1 the apex is a
    vertex, the next RV epicardial vertex is one edge away, and the geodesics from the two run
@@ -21,7 +22,11 @@ valves, 2 epicardium, 3 LV endocardium, 4 RV free wall; the lowest class wins at
 4. The shortest geodesic on the surface of the mesh (all exterior facets) from the base vertices
    to the epicardial apex point (`geodesic.fast_marching` from every base vertex, then
    `geodesic.trace_geodesic` from the apex point; the same method as ``@uvc``'s
-   ``perform_fast_marching_mesh`` and ``compute_geodesic_mesh(..., 'continuous')``).
+   ``perform_fast_marching_mesh`` and ``compute_geodesic_mesh(..., 'continuous')``). Where
+   ``@uvc``'s trace would stop above the base, `geodesic.trace_geodesic` steps on from a lower
+   vertex; if it still ends above the base (or runs out of steps), the path is continued along
+   vertices to the base (`geodesic.descend_on_vertices`), with one warning (rank 0) and
+   ``info["geodesic_incomplete"]``.
 5. The Laplace solution sampled along the geodesic and the normalised distance along it from the
    apex point (0) to the base (1). z is the distance at which the geodesic has a vertex's Laplace
    value: linear interpolation in the table of the distinct sampled values (each with the
@@ -34,6 +39,8 @@ on the surface again (``vtkBarycentricInterpMat``, which can miss points; those 
 there, 3 on geo1). A base vertex inside the apex band (``@uvc``'s ``solveLaplace`` stops on such
 a duplicate) stays on the base: one warning (rank 0) and ``info["apex_band_on_base"]``. Outside
 the padded table (a Krylov value below -1e-10) z is clamped to [0, 1] where ``interp1`` gives NaN.
+An apex point farther than `APEX_FAR` mean edge lengths from the surface gets one warning and
+``info["apex_far_from_surface"]`` (its distance).
 
 Parallel layout: the surface is gathered in canonical order (triangles keyed by the canonical
 ids of their vertices, `parallel.canonical_ids`, with the exact coordinates), rank 0 computes the
@@ -65,7 +72,7 @@ from . import geodesic
 from .inputs import UVCBoundaries
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
-__all__ = ["APEX_BAND", "PAD", "apex_point", "z"]
+__all__ = ["APEX_BAND", "APEX_FAR", "APEX_VERTEX_TOL", "PAD", "apex_point", "z"]
 
 logger = logging.getLogger("cardiac_coordinates")
 
@@ -73,6 +80,11 @@ logger = logging.getLogger("cardiac_coordinates")
 APEX_BAND = 1.5
 #: the end padding of the Laplace-to-distance table (``@uvc``)
 PAD = 1e-10
+#: an RV epicardial vertex closer than this many mean edge lengths to the given apex is the apex
+#: vertex itself, which the search for the epicardial apex point skips (as ``@uvc``)
+APEX_VERTEX_TOL = 1e-9
+#: an apex point farther than this many mean edge lengths from the surface gets a warning
+APEX_FAR = 3.0
 
 
 def apex_point(
@@ -239,14 +251,24 @@ def _apicobasal(
 
     # 1. the epicardial LV-RV apex point and the nearest endocardial vertices
     apex = np.asarray(apex, dtype=float).reshape(3)
-    epi_apex = _nearest_of(
-        V, canon, epi & (split.side == 1) & ~np.all(x == apex, axis=1), apex, "RV epicardium"
-    )
+    h = mean_edge_length(mesh)
+    surf = _surface(V, canon)
+    to_surface = float(np.min(np.linalg.norm(surf.points - apex, axis=1)))
+    if to_surface > APEX_FAR * h:
+        if comm.rank == 0:
+            logger.warning(
+                "UVC apicobasal: the apex point is %.3g mean edge lengths from the surface",
+                to_surface / h,
+            )
+        if info is not None:
+            info["apex_far_from_surface"] = to_surface
+    at_apex = np.linalg.norm(x - apex, axis=1) < APEX_VERTEX_TOL * h
+    excluded = bool(comm.allreduce(int(np.any(at_apex & epi & (split.side == 1)))))
+    epi_apex = _nearest_of(V, canon, epi & (split.side == 1) & ~at_apex, apex, "RV epicardium")
     lv_apex = _nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")
     rv_apex = _nearest_of(V, canon, fw, epi_apex, "RV endocardium")
 
     # 2. apex nodes, 3. Laplace 0 on them, 1 on the base
-    h = mean_edge_length(mesh)
     band = _apex_nodes(x, epi_apex, lv_apex, h) | _apex_nodes(x, epi_apex, rv_apex, h)
     overlap = comm.allreduce(int(np.sum((band & base)[: V.dofmap.index_map.size_local])))
     if overlap:
@@ -260,11 +282,11 @@ def _apicobasal(
     lap = _laplace(V, [(apex_dofs, 0.0), (base_dofs, 1.0)], petsc_options, name="z_laplace")
 
     # 4. the geodesic on the gathered surface (rank 0, broadcast)
-    surf = _surface(V, canon)
     base_all = _global_by_canon(V, canon, base)[surf.canon]
     target = int(np.flatnonzero(np.all(surf.points == epi_apex, axis=1))[0])
     path = None
     error = None
+    incomplete = None
     if comm.rank == 0:
         try:  # an error here must reach every rank (they wait in the broadcast)
             d = geodesic.fast_marching(surf.points, surf.triangles, np.flatnonzero(base_all))
@@ -272,12 +294,34 @@ def _apicobasal(
                 error = "the apex point is not connected to the base on the surface"
             else:
                 path = geodesic.trace_geodesic(surf.points, surf.triangles, d, target)
+                left = float(path.interpolate(d)[-1])
+                if left > 0.0:
+                    n_traced = len(path.edges)
+                    path = geodesic.descend_on_vertices(surf.triangles, d, path)
+                    incomplete = {
+                        "stop": path.stop,
+                        "distance_left": left,
+                        "relative_distance_left": left / float(d[target]),
+                        "vertex_steps": len(path.edges) - n_traced,
+                    }
+                    if float(path.interpolate(d)[-1]) > 0.0:
+                        error = "the geodesic does not reach the base"
         except Exception as e:  # pragma: no cover - a defect, reported on every rank
             error = f"the geodesic failed: {type(e).__name__}: {e}"
-    path, error = comm.bcast((path, error), root=0)
+    path, error, incomplete = comm.bcast((path, error, incomplete), root=0)
     if error is not None:
         raise ValueError(f"UVC apicobasal: {error}")
     assert path is not None
+    if incomplete is not None:
+        if comm.rank == 0:
+            logger.warning(
+                "UVC apicobasal: the geodesic trace stopped (%s) at %.3g of the apex's distance "
+                "to the base; continued along vertices to the base",
+                incomplete["stop"],
+                incomplete["relative_distance_left"],
+            )
+        if info is not None:
+            info["geodesic_incomplete"] = incomplete
 
     # 5. the Laplace solution along it against the normalised distance
     lap_surf = _global_by_canon(V, canon, lap.x.array)[surf.canon]
@@ -291,6 +335,7 @@ def _apicobasal(
     out.x.array[:] = np.interp(lap.x.array, *table)
     if info is not None:
         info["apex_epi"] = [float(v) for v in epi_apex]
+        info["apex_vertex_excluded"] = excluded
         info["apex_nodes"] = int(comm.allreduce(int(np.sum(band[: V.dofmap.index_map.size_local]))))
         info["geodesic_length"] = length
         info["geodesic_points"] = int(pts.shape[0])
@@ -329,8 +374,11 @@ def z(
     endocardium.
 
     ``info`` (if given) gets ``"apex_epi"`` (the epicardial LV-RV apex vertex, ``[x, y, z]``),
+    ``"apex_vertex_excluded"`` (whether a vertex at ``apex`` was skipped),
     ``"apex_nodes"`` (their number), ``"geodesic_length"``, ``"geodesic_points"`` and, if base
-    vertices fall in the apex band, ``"apex_band_on_base"`` (their number).
+    vertices fall in the apex band, ``"apex_band_on_base"`` (their number); with the fallbacks of
+    the module docstring, ``"geodesic_incomplete"`` (``stop``, ``distance_left``,
+    ``relative_distance_left``, ``vertex_steps``) and ``"apex_far_from_surface"``.
 
     Raises
     ------

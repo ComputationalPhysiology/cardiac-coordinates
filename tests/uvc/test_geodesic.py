@@ -5,6 +5,7 @@ from scipy.sparse.csgraph import dijkstra
 
 from cardiac_coordinates.uvc.geodesic import (
     Path,
+    descend_on_vertices,
     fast_marching,
     surface_geodesic,
     trace_geodesic,
@@ -119,3 +120,65 @@ def test_surface_geodesic_on_a_sheared_grid():
     length = np.linalg.norm(np.diff(line, axis=0), axis=1).sum()
     straight = np.linalg.norm(pts[target] - pts[src])
     assert straight - 1e-12 <= length < 1.02 * straight, (length, straight)
+
+
+@pytest.mark.parametrize("fronts", ["per_source", "single"])
+def test_point_source_on_a_right_angled_grid(fronts):
+    """Right angles (cos = 0) count as acute (no division by cos): a point source in the middle
+    of a right-angled grid gives a distance between the Euclidean and the edge-path distance,
+    within 6% of the Euclidean one (measured 5.8%; edge paths: 41%)."""
+    pts, tri = _grid(21, 21)
+    src = 220
+    exact = np.linalg.norm(pts - pts[src], axis=1)
+    d = fast_marching(pts, tri, [src], fronts=fronts)
+    assert np.all(d >= exact - 1e-12)
+    assert np.all(d <= _graph_distance(pts, tri, [src]) + 1e-12)
+    assert np.abs(d - exact).max() / exact.max() < 0.06
+
+
+def test_single_right_triangle_with_two_sources():
+    """The two sources of a right triangle form one planar front (``single``): the distance at
+    the right angle is the height, 1/sqrt(2); with a front per source, the edge length 1."""
+    p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    t = np.array([[0, 1, 2]])
+    assert np.isclose(fast_marching(p, t, [1, 2], fronts="single")[0], np.sqrt(0.5), atol=1e-15)
+    assert fast_marching(p, t, [1, 2])[0] == 1.0
+
+
+@pytest.mark.parametrize("fronts", ["per_source", "single"])
+def test_triangle_with_coincident_vertices(fronts):
+    """A degenerate triangle (vertices 0 and 3 coincide) gives edge updates only."""
+    p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]])
+    t = np.array([[0, 1, 2], [0, 3, 1]])
+    assert np.allclose(fast_marching(p, t, [1], fronts=fronts), [1.0, 0.0, np.sqrt(2.0), 1.0])
+    assert np.allclose(fast_marching(p, t, [3], fronts=fronts), [0.0, 1.0, 1.0, 0.0])
+
+
+def test_trace_reaches_the_source_where_level_sets_run_along_edges():
+    """Distance x on a right-angled grid (sources on x = 0): ``compute_geodesic_mesh`` stops after
+    3 points at distance 5 (the fallback vertex has the same distance as the point); the trace
+    goes on from the lower neighbour and ends at distance 0."""
+    pts, tri = _grid(12, 9, hx=0.5, hy=0.7)
+    src = np.flatnonzero(pts[:, 0] == 0.0)
+    for fronts in ("single", "per_source"):
+        d = fast_marching(pts, tri, src, fronts=fronts)
+        path = trace_geodesic(pts, tri, d, len(pts) - 1)
+        assert path.stop == "source"
+        assert path.interpolate(d)[-1] == 0.0
+        assert np.all(np.diff(path.interpolate(d)) <= 0.0)
+
+
+def test_max_steps_is_reported_and_descend_finishes_the_path():
+    pts, tri = _grid(31, 31, shear=0.5, hx=0.05, hy=0.05)
+    d = fast_marching(pts, tri, [0])
+    path = trace_geodesic(pts, tri, d, len(pts) - 1, max_steps=3)
+    assert path.stop == "max_steps" and len(path.edges) == 3
+    assert path.interpolate(d)[-1] > 0.0
+    done = descend_on_vertices(tri, d, path)
+    assert done.stop == "max_steps"
+    assert np.array_equal(done.edges[:3], path.edges)
+    assert done.interpolate(d)[-1] == 0.0
+    assert np.all(np.diff(done.interpolate(d)) <= 0.0)
+    full = trace_geodesic(pts, tri, d, len(pts) - 1)
+    assert full.stop == "source"
+    assert descend_on_vertices(tri, d, full) is full

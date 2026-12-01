@@ -1,3 +1,5 @@
+import logging
+
 from mpi4py import MPI
 
 import numpy as np
@@ -147,6 +149,27 @@ def test_geo1_geodesic_as_uvc(request):
     assert not np.array_equal(r.epi_apex, apex)
     assert len(r.path_points) == 148
     assert abs(info["geodesic_length"] - 107.92132788941029) < 1e-9
+    assert info["apex_vertex_excluded"] is True
+    assert "geodesic_incomplete" not in info and "apex_far_from_surface" not in info
+
+
+def test_apex_far_from_the_surface_warns(request, caplog):
+    """A user apex 5 mean edge lengths off the surface: one warning and its distance in info;
+    no vertex lies at it, so none is excluded."""
+    V, ffun, b, septum, s, apex, r, _ = _z("biv_flat", request)
+    h = mean_edge_length(V.mesh)
+    c = V.mesh.comm.allreduce(dof_coordinates(V).sum(axis=0)) / V.mesh.comm.allreduce(
+        len(dof_coordinates(V))
+    )
+    out = (apex - c) / np.linalg.norm(apex - c)  # away from the heart
+    far = apex + out * 5.0 * h
+    info: dict = {}
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        z(V, ffun, b, s, far, info=info, septum_facets=septum)
+    msgs = [m for m in caplog.messages if "from the surface" in m]
+    assert len(msgs) == (1 if MPI.COMM_WORLD.rank == 0 else 0)
+    assert info["apex_far_from_surface"] > 3.0 * h
+    assert info["apex_vertex_excluded"] is False
 
 
 @pytest.mark.mpi

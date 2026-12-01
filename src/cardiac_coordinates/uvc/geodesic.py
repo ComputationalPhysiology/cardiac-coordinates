@@ -15,14 +15,20 @@ code (numerical-tours has no licence file):
   ``perform_fast_marching_mesh``, the updates use every vertex that has a value (tentative or
   final), and every source starts its own front: a triangle update from two vertices needs both
   to be reached from the same source (otherwise the edge updates are used). See
-  ``fronts`` of `fast_marching`.
+  ``fronts`` of `fast_marching`. The vertex found by unfolding is used whatever its front, as
+  in the reference (deliberate, for parity). Degenerate triangles (a zero-length edge) give edge
+  updates only; a right angle (cos = 0) counts as acute, as in the reference.
 - `trace_geodesic`: the path of steepest descent of the distance, from a vertex down to a source,
   through the triangles: in each triangle the gradient of the linear interpolant of the
   distance is followed from the current point on an edge to the edge where it leaves the
   triangle; when it leaves through a vertex or the triangle's far side cannot be reached, the
   path jumps to the lower vertex of the edge and steps to its neighbour of smallest distance
   (``compute_geodesic_mesh``'s ``'continuous'`` method). It stops at a point of distance 0 or
-  when the distance stops decreasing.
+  when the distance stops decreasing. One change: where that fallback vertex is no lower than
+  the current point (``compute_geodesic_mesh`` stops there, above the source, e.g. when the
+  level sets run along edges), the path goes on from its lowest neighbour if that is lower. Where
+  the reference reaches the source the path is unchanged. `Path.stop` says why a trace ended,
+  and `descend_on_vertices` finishes a trace that did not reach a source.
 
 Everything is deterministic for given arrays (ties go to the lower vertex index), so callers can
 run it on surface data gathered in a canonical order and get the same result on any number of
@@ -37,7 +43,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["MAX_UNFOLD", "Path", "fast_marching", "surface_geodesic", "trace_geodesic"]
+__all__ = [
+    "MAX_UNFOLD",
+    "Path",
+    "descend_on_vertices",
+    "fast_marching",
+    "surface_geodesic",
+    "trace_geodesic",
+]
 
 #: the unfolding of an obtuse triangle crosses at most this many triangles (then the obtuse
 #: triangle is used as it is)
@@ -52,10 +65,14 @@ class Path:
 
     Point ``k`` is ``weights[k] * points[edges[k, 0]] + (1 - weights[k]) * points[edges[k, 1]]``,
     so a value given at the vertices is interpolated along the path the same way.
+
+    ``stop``: why the trace ended: ``"source"`` (a point of distance 0), ``"stalled"`` (the
+    distance stopped decreasing before reaching 0) or ``"max_steps"``.
     """
 
     edges: np.ndarray
     weights: np.ndarray
+    stop: str = "source"
 
     def interpolate(self, values: np.ndarray) -> np.ndarray:
         """Values at the path points of a field given per vertex ((n,) or (n, k))."""
@@ -76,7 +93,8 @@ class _Topology:
         key = e[:, 0] * n + e[:, 1]
         o = np.argsort(key, kind="stable")
         key, tri_of = key[o], tri_of[o]
-        # edge -> its triangles (the first two; a manifold surface has at most two)
+        # edge -> its triangles: the first two (a manifold surface has at most two; at a
+        # non-manifold edge the others are ignored)
         self.edge_tris: dict[int, tuple[int, int]] = {}
         start = 0
         for i in range(1, key.size + 1):
@@ -115,6 +133,13 @@ def _two_point_update(d1: float, d2: float, a: float, b: float, cos: float) -> f
     it reaches C from inside the triangle (Kimmel & Sethian 1998, eq. for the acute triangle),
     else the smaller edge update."""
     u = d2 - d1
+
+    def below_upper(r: float) -> bool:
+        # r < a / cos without dividing by cos (a / 0 = +inf, as in the C++ of the reference)
+        if cos > 0.0:
+            return r * cos < a
+        return cos == 0.0 or r * cos > a
+
     sin2 = max(1.0 - cos * cos, 0.0)
     f2 = a * a + b * b - 2.0 * a * b * cos
     f1 = b * u * (a * cos - b)
@@ -125,12 +150,14 @@ def _two_point_update(d1: float, d2: float, a: float, b: float, cos: float) -> f
         if abs(f2) > 1e-9:
             r = math.sqrt(disc)
             t = (-f1 - r) / f2
-            if t < u or (t != 0.0 and (b * (t - u) / t < a * cos or a / cos < b * (t - u) / t)):
+            if t < u or (
+                t != 0.0 and (b * (t - u) / t < a * cos or not below_upper(b * (t - u) / t))
+            ):
                 t = (-f1 + r) / f2
         elif f1 != 0.0:
             t = -f0 / f1
     # upwind: the front comes from inside the triangle
-    if t > u and t != 0.0 and a * cos < b * (t - u) / t < a / cos:
+    if t > u and t != 0.0 and a * cos < b * (t - u) / t and below_upper(b * (t - u) / t):
         return t + d1
     return min(b + d1, a + d2)
 
@@ -164,6 +191,8 @@ def _unfold(
         lb = float(np.linalg.norm(x3[v] - x3[b]))
         ab = p2 - p1
         lab = float(np.linalg.norm(ab))
+        if lab == 0.0:  # coincident vertices: no unfolding
+            return None
         ex = ab / lab
         ey = np.array([-ex[1], ex[0]])
         if ey @ (prev - p1) > 0.0:
@@ -174,6 +203,8 @@ def _unfold(
         # acute with both edges: p . d1 > 0 and p . d2 > 0
         if p @ d1 > 0.0 and p @ d2 > 0.0:
             r = float(np.linalg.norm(p))
+            if r == 0.0:
+                return None
             return v, r, float(p @ d1) / r, float(p @ d2) / r
         if p @ d1 <= 0.0:
             # beyond the normal of c-v1 on the v2 side: continue across (a, v)
@@ -235,6 +266,8 @@ def fast_marching(
             return d2 + a
         if not (ok1 and ok2):
             return math.inf
+        if a == 0.0 or b == 0.0:  # a degenerate triangle: edge updates only
+            return min(d1 + b, d2 + a)
         p, q, r = xs[c], xs[v1], xs[v2]
         cos = (
             (q[0] - p[0]) * (r[0] - p[0])
@@ -292,7 +325,7 @@ def trace_geodesic(
     """The path of steepest descent of ``distance`` (per vertex, e.g. from `fast_marching`) from
     vertex ``start`` down to a point of distance 0, as a `Path` whose first point is ``start``
     (see the module docstring). Stops after ``max_steps`` points (default 10 times the number of
-    vertices)."""
+    vertices); `Path.stop` says why it stopped."""
     x3 = np.asarray(points, dtype=float).reshape(-1, 3)
     d = np.asarray(distance, dtype=float)
     n = x3.shape[0]
@@ -306,6 +339,7 @@ def trace_geodesic(
     d_prev = d[start]
     if d_prev == 0.0:
         return Path(np.array(edges, dtype=np.int64), np.array(weights))
+    stop = "max_steps"
     while len(edges) < max_steps:
         i, j = edges[-1]
         k = top.third(tri, i, j)
@@ -319,7 +353,10 @@ def trace_geodesic(
         v = x3[j] - x3[k]
         g = np.array([[u @ u, u @ v], [u @ v, v @ v]])
         with np.errstate(divide="ignore", invalid="ignore"):
-            gx, gy = np.linalg.solve(g, np.array([a - c, b - c]))
+            try:
+                gx, gy = np.linalg.solve(g, np.array([a - c, b - c]))
+            except np.linalg.LinAlgError:  # a degenerate triangle: step from a vertex
+                gx = gy = math.nan
             # the descent line s0 + eta*gx, t0 + eta*gy (eta < 0) meets t = 0 (edge i-k) or
             # s = 0 (edge j-k)
             eta_s = -t0 / gy
@@ -336,16 +373,53 @@ def trace_geodesic(
             tri = t_jk
         else:
             z = i if a <= b else j
+            if d[z] >= d_prev:
+                # z is no lower than the current point (it is the point, or an edge of equal
+                # distance): ``compute_geodesic_mesh`` stops here, above the source; continue
+                # from the lowest neighbour of z instead, if it is lower
+                w, _ = _step_from_vertex(top, d, z)
+                if d[w] < d_prev:
+                    z = w
             w, tri = _step_from_vertex(top, d, z)
             edges.append((z, w))
             weights.append(1.0)
         p = weights[-1]
         e0, e1 = edges[-1]
         d_new = d[e0] * p + d[e1] * (1.0 - p)
-        if d_new == 0.0 or d_new == d_prev:
+        if d_new == 0.0:
+            stop = "source"
+            break
+        if d_new == d_prev:
+            stop = "stalled"
             break
         d_prev = d_new
-    return Path(np.array(edges, dtype=np.int64), np.array(weights))
+    return Path(np.array(edges, dtype=np.int64), np.array(weights), stop)
+
+
+def descend_on_vertices(triangles: np.ndarray, distance: np.ndarray, path: Path) -> Path:
+    """``path`` continued to a source along vertices: from its last point to the lower vertex of
+    its edge, then to the neighbour of smallest distance (ties: the lowest index) while that
+    lowers the distance, until the distance is 0. The ``stop`` of ``path`` is kept. Unchanged
+    when ``path`` ends at distance 0."""
+    d = np.asarray(distance, dtype=float)
+    edges = [tuple(int(v) for v in e) for e in path.edges]
+    weights = [float(w) for w in path.weights]
+    if path.interpolate(d)[-1] == 0.0:
+        return path
+    top = _Topology(d.size, triangles)
+    i, j = edges[-1]
+    v = i if d[i] <= d[j] else j
+    while True:
+        edges.append((v, v))
+        weights.append(1.0)
+        if d[v] == 0.0:
+            break
+        nb = top.nbrs[v]
+        w = nb[int(np.argmin(d[nb]))]
+        if not d[w] < d[v]:  # no lower neighbour (not a fast-marching distance)
+            break
+        v = w
+    return Path(np.array(edges, dtype=np.int64), np.array(weights), path.stop)
 
 
 def surface_geodesic(
