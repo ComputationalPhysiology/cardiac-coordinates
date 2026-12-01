@@ -231,3 +231,21 @@ def test_same_split_and_fill_on_any_number_of_ranks(name, request):
                 flags[getattr(res, c).parent_dofs[getattr(res, a)]] = 1
                 got.append(_by_canon(V, or_reduce(V, flags > 0)))
             assert np.array_equal(*got)
+
+
+def test_empty_septum_warns_once_and_is_recorded(request, caplog):
+    """No RV-septum Dirichlet vertex (an empty septum): the split still works (0 and 1 only),
+    with one warning on rank 0 and ``info["septum_empty"]``."""
+    import logging
+
+    V, ffun, b, septum = _inputs("biv_fine", request)
+    info: dict = {}
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        s = split(V, ffun, b, np.empty(0, dtype=np.int32), None, info)
+    assert info["septum_empty"] is True
+    msgs = [m for m in caplog.messages if "septum" in m]
+    assert len(msgs) == (1 if MPI.COMM_WORLD.rank == 0 else 0), msgs
+    assert np.all(np.isfinite(s.laplace.x.array))
+    ok: dict = {}
+    split(V, ffun, b, septum, None, ok)
+    assert "septum_empty" not in ok

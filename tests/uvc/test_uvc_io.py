@@ -28,7 +28,7 @@ def _septum_facets(mesh, ffun, markers):
     return np.sort(idx[idx < n]).astype(np.int32)
 
 
-def _build(biv_flat, with_bridge):
+def _build(biv_flat, with_bridge, empty_septum=False):
     mesh, ffun, markers = biv_flat
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
     x = V.tabulate_dof_coordinates()
@@ -45,7 +45,9 @@ def _build(biv_flat, with_bridge):
         options={"threshold": 0.51},
         version="0.0",
         bridge=funcs["bridge"] if with_bridge else None,
-        septum_facets=_septum_facets(mesh, ffun, markers),
+        septum_facets=(
+            np.empty(0, dtype=np.int32) if empty_septum else _septum_facets(mesh, ffun, markers)
+        ),
         apex=np.array([0.1, -0.2, 0.3]),
         info=dict(INFO),
         **{k: funcs[k] for k in NAMES},
@@ -100,6 +102,42 @@ def test_uvc_roundtrip(biv_flat, shared_tmp, with_bridge):
     assert d.version == c.version
     assert len(_septum_centres(c)) > 0
     assert np.array_equal(_septum_centres(c), _septum_centres(d))
+
+
+@pytest.mark.mpi
+def test_uvc_roundtrip_with_an_empty_septum(biv_flat, shared_tmp):
+    """No septum facets on any rank: saved and loaded as such (`split` warns about it)."""
+    c = _build(biv_flat, False, empty_septum=True)
+    fn = shared_tmp / "uvc_empty.vtkhdf"
+    save(c, fn)
+    d = load(fn)
+    assert type(d) is UVC
+    assert d.mesh.comm.allreduce(len(d.septum_facets)) == 0
+    assert d.septum_facets.dtype == np.int32
+    ga, gb = _gathered(c), _gathered(d)
+    for k in ga:
+        assert np.array_equal(ga[k][1], gb[k][1]), k
+
+
+@pytest.mark.mpi
+def test_uvc_roundtrip_on_another_number_of_ranks(biv_flat, shared_tmp):
+    """Written on COMM_WORLD, read whole by rank 0 on COMM_SELF."""
+    c = _build(biv_flat, True)
+    fn = shared_tmp / "uvc_ranks.vtkhdf"
+    save(c, fn)
+    ga = _gathered(c)
+    centres = _septum_centres(c)
+    MPI.COMM_WORLD.Barrier()
+    if MPI.COMM_WORLD.rank == 0:
+        d = load(fn, comm=MPI.COMM_SELF)
+        assert d.mesh.comm.size == 1
+        gb = _gathered(d)
+        assert set(ga) == set(gb)
+        for k in ga:
+            assert np.array_equal(ga[k][0], gb[k][0]), k
+            assert np.array_equal(ga[k][1], gb[k][1]), k
+        assert np.array_equal(centres, _septum_centres(d))
+        assert d.info == c.info and np.array_equal(d.apex, c.apex)
 
 
 def test_uvc_roundtrip_adios2(biv_flat, shared_tmp):

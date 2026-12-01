@@ -38,7 +38,9 @@ owned vertices, whose values are then sent to the ghosts.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
+from typing import Any
 
 import dolfinx
 import numpy as np
@@ -60,6 +62,8 @@ from ..solvers import laplace as _laplace
 from .inputs import UVCBoundaries
 
 __all__ = ["THRESHOLD", "Split", "fill", "split"]
+
+logger = logging.getLogger("cardiac_coordinates")
 
 #: a vertex is in the LV when the Laplace solution is below this value (``@uvc``, Bayer 2018
 #: Fig. 1; the paper's text says 0.5)
@@ -228,10 +232,14 @@ def split(
     b: UVCBoundaries,
     septum_facets: np.ndarray,
     petsc_options: dict | None = None,
+    info: dict[str, Any] | None = None,
 ) -> Split:
     """ν and the LV/RV submeshes on the P1 space ``V`` (see the module docstring). Collective.
 
-    ``septum_facets``: the owned local facets of the RV septum (`septum.rv_septum`).
+    ``septum_facets``: the owned local facets of the RV septum (`septum.rv_septum`). When no
+    vertex is a septum Dirichlet vertex (an empty septum; the Laplace solution then has only the
+    0 and 1 sets), one warning is logged (rank 0) and ``info`` (if given) gets
+    ``"septum_empty": True``.
 
     Raises
     ------
@@ -245,6 +253,14 @@ def split(
     for name, dofs in (("LV endocardium", lv), ("RV free wall", fw)):
         if comm.allreduce(int(dofs.size)) == 0:
             raise ValueError(f"UVC split: no vertex on the {name} (LV_ENDO / RV_ENDO markers)")
+    if comm.allreduce(int(sept.size)) == 0:
+        if comm.rank == 0:
+            logger.warning(
+                "UVC split: the RV septum has no vertex (no septum facet, or all on the base or "
+                "the epicardium); the LV/RV split uses the LV and RV free-wall surfaces only"
+            )
+        if info is not None:
+            info["septum_empty"] = True
     u = _laplace(V, [(lv, 0.0), (sept, 0.5), (fw, 1.0)], petsc_options, name="nu_laplace")
     # @uvc: round(lap - 0.01) == 0 is the LV, i.e. lap < 0.51
     side = np.where(u.x.array < THRESHOLD, -1, 1).astype(np.int8)

@@ -33,7 +33,9 @@ def vertex_to_dof(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
     tdim = mesh.topology.dim
     mesh.topology.create_connectivity(tdim, 0)
     vmap = mesh.topology.index_map(0)
-    c2v = mesh.topology.connectivity(tdim, 0).array.reshape(V.dofmap.list.shape[0], -1)
+    c2v = mesh.topology.connectivity(tdim, 0).array.reshape(
+        V.dofmap.list.shape
+    )  # also with 0 cells
     out = np.full(vmap.size_local + vmap.num_ghosts, -1, dtype=np.int32)
     out[c2v] = V.dofmap.list
     return out

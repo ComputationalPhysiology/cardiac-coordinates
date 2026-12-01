@@ -3,7 +3,7 @@
 # Copyright (c) 2021 Steffen Schuler, KIT (Cobiveco @uvc, Apache 2.0); changed: ported to
 # Python/dolfinx, MPI-parallel and rank-independent, the VTK filters replaced by numpy on
 # gathered data, the PCA-plane fallback also when the threshold loop fails (warn over crash).
-"""φ in the LV, the rotational coordinate (Bayer 2018 §2.6, Fig. 4 and 5).
+"""φ in the LV and in the RV, the rotational coordinate (Bayer 2018 §2.6, Fig. 4 and 5).
 
 As ``@uvc`` (``computeRotational.m``), on the LV submesh of `split.split`. ``@uvc``'s surface
 classes of the LV surface (``o.lv.sur``, the boundary of the LV submesh) are the parent vertex
@@ -45,6 +45,17 @@ class 0 is the cut interface without its triangles that lie wholly on the mesh s
 7. **φ**: the Laplace solution with the seven values (`VALUES`); a point in several sets takes
    the value of the set listed last in `VALUES` (``@uvc``'s ``setdiff`` chain).
 
+8. **φ in the RV** (`phi_rv`, ``@uvc``'s "final Laplace solution in the RV"). The RV
+   submesh's surface triangles of class 0 (the cut interface, classes as above; the RV surface
+   has the same parent classes) give the interface points. Each takes the lap2 value of the
+   *nearest vertex of the LV submesh* (``vtkMapPointIds`` is a nearest-point search: the RV
+   interface is one cell layer from the LV's, so these are different vertices); ``lap2 >= 0`` is
+   +π/2, ``lap2 <= 0`` is -π/2, as sets of whole triangles: the points of the interface triangles
+   whose three points all have ``lap2 >= 0`` (``<= 0``), and a point in both sets (``lap2 == 0``
+   all around it) is removed from both. The
+   Laplace solution on the RV with these two sets is φ there. `split.fill` completes φ on the
+   vertices outside the submesh of their side (the nearest vertex of the same side).
+
 VTK semantics matched (vtkToolbox and VTK 9.1, as in the ``cardiac-octave`` image):
 ``vtkThreshold(..., 'points', ...)`` keeps a cell when *all* its points pass (VTK's default
 ``AllScalars``; vtkToolbox's ``vtkThreshold.cxx`` does not change it), with inclusive bounds
@@ -76,14 +87,14 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from ..parallel import Submesh, canonical_ids, dof_coordinates, gather, mean_edge_length
+from ..parallel import Submesh, canonical_ids, dof_coordinates, gather, mean_edge_length, nearest
 from ..solvers import laplace as _laplace
 from ..surfaces import vertex_to_dof
 from .apicobasal import APEX_VERTEX_TOL, _apex_vertices, _global_by_canon
 from .inputs import UVCBoundaries
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
-__all__ = ["APEX_LINE_BAND", "APEX_LINE_Z", "TOL", "VALUES", "phi_lv"]
+__all__ = ["APEX_LINE_BAND", "APEX_LINE_Z", "TOL", "VALUES", "phi_lv", "phi_rv"]
 
 logger = logging.getLogger("cardiac_coordinates")
 
@@ -273,6 +284,8 @@ class _RotationalLV:
     junctions: dict[str, np.ndarray]
     ant_to_post: np.ndarray
     left_to_right: np.ndarray
+    cls_g: np.ndarray  # the surface class of each parent vertex by canonical id (0: inside)
+    x_g: np.ndarray  # the parent vertex coordinates by canonical id
 
 
 def _rotational_lv(
@@ -457,8 +470,9 @@ def _rotational_lv(
     }
     names = list(VALUES)
     sets = {
-        k: np.setdiff1d(raw[k], np.concatenate([raw[j] for j in names[i + 1 :]] + [[]]))
-        .astype(np.int64)
+        k: np.setdiff1d(
+            raw[k], np.concatenate([raw[j] for j in names[i + 1 :]] + [np.empty(0, np.int64)])
+        ).astype(np.int64)
         for i, k in enumerate(names)
     }
     phi = _solve(lv, canon_lv, [(VALUES[k], sets[k]) for k in names], petsc_options, "phi_lv")
@@ -482,7 +496,77 @@ def _rotational_lv(
         },
         ant_to_post=ant_to_post,
         left_to_right=left_to_right,
+        cls_g=cls_g,
+        x_g=x_g,
     )
+
+
+def _rv_interface_sets(tris: np.ndarray, lap2: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The points of the RV interface triangles (rows of canonical ids) that are +π/2 and -π/2:
+    ``vtkThreshold(..., 'points', 'lap2', [0 inf])`` keeps a triangle when *all* its points have
+    ``lap2 >= 0`` (``[-inf 0]``: ``<= 0``), and the points of the kept triangles are the set; a
+    point in both sets (all around ``lap2 == 0``) is in neither. ``lap2``: by canonical id (NaN
+    where not given). Sorted int64 arrays."""
+    plus = np.unique(_all_in(tris, lap2 >= 0.0)).astype(np.int64)
+    minus = np.unique(_all_in(tris, lap2 <= 0.0)).astype(np.int64)
+    both = np.intersect1d(plus, minus)
+    return np.setdiff1d(plus, both), np.setdiff1d(minus, both)
+
+
+def phi_rv(
+    split: Split,
+    lv: _RotationalLV,
+    petsc_options: dict | None = None,
+    info: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """φ in the RV: values per local dof of ``split.rv.V`` (owned and ghost), see the module
+    docstring; `split.fill` puts them on the whole mesh. ``lv``: what `_rotational_lv` returned
+    (the LV lap2 and the surface classes). Collective.
+
+    ``info`` (if given) gets ``"rv_interface_points"`` (the points of the class-0 triangles),
+    ``"rv_interface_plus"`` and ``"rv_interface_minus"`` (the numbers of +π/2 and -π/2 vertices;
+    the others are free) and
+    ``"rv_interface_lap2_distance"`` (the largest distance from an RV interface point to the LV
+    vertex it took lap2 from, in mean edge lengths).
+
+    Raises
+    ------
+    ValueError
+        When the RV submesh has no surface triangle of class 0 (on every rank: decided on
+        gathered data).
+    """
+    V = split.nu.function_space
+    comm = V.mesh.comm
+    rv = split.rv
+    canon = canonical_ids(V)
+    n = V.dofmap.index_map.size_global
+    canon_rv = canon[rv.parent_dofs]
+    h = mean_edge_length(V.mesh)
+
+    tris = _lv_surface(rv, canon_rv)
+    tri_cls = lv.cls_g[tris].min(axis=1)
+    tris0 = tris[tri_cls == 0]
+    pts = np.unique(tris0)
+    if pts.size == 0:
+        raise ValueError("UVC rotational: the RV submesh has no interface to the LV")
+    # lap2 of the nearest LV vertex (canonical order, ties to the lowest id)
+    ns = split.lv.V.dofmap.index_map.size_local
+    lv_ids = np.sort(gather(comm, lv.canon_lv[:ns]))
+    lap2 = _lv_global(split.lv, lv.canon_lv, lv.lap2.x.array, n)
+    j = nearest(lv.x_g[lv_ids], lv.x_g[pts])
+    src = lv_ids[j]
+    dist = np.linalg.norm(lv.x_g[src] - lv.x_g[pts], axis=1)
+    lap2_pts = np.full(n, np.nan)
+    lap2_pts[pts] = lap2[src]
+    plus, minus = _rv_interface_sets(tris0, lap2_pts)
+    sets = [(np.pi / 2, plus), (-np.pi / 2, minus)]
+    phi = _solve(rv, canon_rv, sets, petsc_options, "phi_rv")
+    if info is not None:
+        info["rv_interface_plus"] = int(plus.size)
+        info["rv_interface_minus"] = int(minus.size)
+        info["rv_interface_points"] = int(pts.size)
+        info["rv_interface_lap2_distance"] = float(dist.max() / h)
+    return phi.x.array.copy()
 
 
 def phi_lv(

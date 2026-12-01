@@ -11,7 +11,13 @@ from cardiac_coordinates.markers import detect_variant
 from cardiac_coordinates.parallel import canonical_ids, dof_coordinates, gather
 from cardiac_coordinates.transventricular import transventricular
 from cardiac_coordinates.uvc import rotational
-from cardiac_coordinates.uvc.rotational import VALUES, _rotational_lv, phi_lv
+from cardiac_coordinates.uvc.rotational import (
+    VALUES,
+    _rotational_lv,
+    _rv_interface_sets,
+    phi_lv,
+    phi_rv,
+)
 
 from .test_apicobasal import _z
 
@@ -89,7 +95,9 @@ def test_phi_range(name, request):
     hi = comm.allreduce(float(out.phi.max()), op=MPI.MAX)
     assert lo >= -np.pi and hi <= np.pi, (lo, hi)
     assert np.all(np.isfinite(out.phi))
-    assert out.phi.shape == (s.lv.V.dofmap.index_map.size_local + s.lv.V.dofmap.index_map.num_ghosts,)
+    assert out.phi.shape == (
+        s.lv.V.dofmap.index_map.size_local + s.lv.V.dofmap.index_map.num_ghosts,
+    )
 
 
 def _anterior_fraction(V, ffun, b, s, phi):
@@ -153,6 +161,9 @@ def test_forced_fallback_warns_once_and_keeps_anterior_positive(name, request, c
     """[RF 5] With the threshold loop made to fail, every junction curve takes the PCA-plane
     fallback: one warning (rank 0) per curve, recorded in info, anterior still phi > 0."""
     V, ffun, b, septum, s, apex, r, _ = _z(name, request)
+    # biv_fine falls back by itself (both curves are two pieces, so the threshold loop is not
+    # even tried: info["junction_fallback"] is all True without the monkeypatch), and the forced
+    # case changes nothing there; on geo1 the threshold loop is what is switched off
     monkeypatch.setattr(rotational, "_threshold_split", lambda *a, **k: None)
     info: dict = {}
     with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
@@ -172,6 +183,9 @@ def test_phi_same_on_any_number_of_ranks(name, request):
     _, _, _, _, ss, _, ser, _ = _phi(name + "_serial", request)
     for k in VALUES:
         assert np.array_equal(par.sets[k], ser.sets[k]), k
+    assert set(par.junctions) == {"epi_ant", "epi_post", "endo_ant", "endo_post"}
+    for k in par.junctions:
+        assert np.array_equal(par.junctions[k], ser.junctions[k]), k
     cp, vp = _lv_by_canon(s, par, par.phi)
     cs, vs = _lv_by_canon(ss, ser, ser.phi)
     # the serial canonical ids are those of the serial mesh: the same coordinates sort the same
@@ -183,3 +197,91 @@ def test_phi_same_on_any_number_of_ranks(name, request):
 def test_canonical_ids_used_for_the_lv(request):
     V, ffun, b, septum, s, apex, out, info = _phi("biv_fine", request)
     assert np.array_equal(out.canon_lv, canonical_ids(V)[s.lv.parent_dofs])
+
+
+# --- phi in the RV -------------------------------------------------------------------------------
+
+_rv_cache: dict = {}
+
+
+def _rv(name, request):
+    key = (name, MPI.COMM_WORLD.size)
+    if key not in _rv_cache:
+        V, ffun, b, septum, s, apex, out, _ = _phi(name, request)
+        info: dict = {}
+        _rv_cache[key] = (phi_rv(s, out, None, info), info)
+    return _rv_cache[key]
+
+
+def test_rv_interface_sets_are_whole_triangles_of_one_sign():
+    """+pi/2: the points of the triangles all of whose points have lap2 >= 0; -pi/2 likewise with
+    <= 0 (vtkThreshold on points keeps cells with all points passing); a point in both sets
+    (lap2 == 0 all around it) is in neither."""
+    tris = np.array([[0, 1, 2], [2, 3, 4], [3, 4, 5], [6, 7, 8], [6, 8, 9], [1, 2, 9]])
+    lap2 = np.full(11, np.nan)
+    lap2[:6] = [1.0, 2.0, 0.5, -1.0, -3.0, -0.1]
+    lap2[6:10] = [0.0, 0.0, 0.0, 0.0]
+    plus, minus = _rv_interface_sets(tris, lap2)
+    # [0,1,2] and [1,2,9] are plus, [2,3,4] mixed, [3,4,5] minus, [6,7,8] and [6,8,9] both (all
+    # zero): 6-9 are in both sets and dropped from both (9 is also in the plus triangle [1,2,9])
+    assert plus.tolist() == [0, 1, 2] and minus.tolist() == [3, 4, 5]
+    assert plus.dtype == np.int64 and minus.dtype == np.int64
+    plus, minus = _rv_interface_sets(tris[:0], lap2)
+    assert plus.size == 0 and minus.size == 0
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_phi_rv_has_plus_minus_half_pi_on_the_interface(name, request):
+    """+-pi/2 exactly on the RV interface points, by the sign of lap2 at the nearest LV vertex
+    (computed here on gathered coordinates); phi inside lies between them."""
+    from scipy.spatial import cKDTree
+
+    V, ffun, b, septum, s, apex, out, _ = _phi(name, request)
+    vals, info = _rv(name, request)
+    comm = V.mesh.comm
+    assert vals.shape == (s.rv.V.dofmap.index_map.size_local + s.rv.V.dofmap.index_map.num_ghosts,)
+    assert np.all(np.isfinite(vals))
+    assert np.abs(vals).max() <= np.pi / 2 + 1e-9
+    n = s.rv.V.dofmap.index_map.size_local
+    on = np.abs(vals[:n]) == np.pi / 2
+    assert comm.allreduce(int(on.sum())) == info["rv_interface_plus"] + info["rv_interface_minus"]
+    assert info["rv_interface_plus"] > 0 and info["rv_interface_minus"] > 0
+    assert info["rv_interface_plus"] + info["rv_interface_minus"] <= info["rv_interface_points"]
+    # the sign: the nearest LV vertex's lap2
+    nl = s.lv.V.dofmap.index_map.size_local
+    xl = gather(comm, dof_coordinates(s.lv.V)[:nl])
+    l2 = gather(comm, out.lap2.x.array[:nl])
+    xr = dof_coordinates(s.rv.V)[:n][on]
+    _, idx = cKDTree(xl).query(xr)
+    bad = np.sign(l2[idx]) * np.sign(vals[:n][on])
+    assert comm.allreduce(int(np.sum(bad < 0))) == 0
+    json.dumps(info)
+
+
+def test_phi_rv_raises_without_an_interface(request):
+    """(biv_flat raises in phi_lv before; here an RV interface-free case is a ValueError too.)"""
+    V, ffun, b, septum, s, apex, out, _ = _phi("biv_fine", request)
+    import dataclasses
+
+    bare = dataclasses.replace(out, cls_g=np.where(out.cls_g == 0, 1, out.cls_g))
+    with pytest.raises(ValueError, match="interface"):
+        phi_rv(s, bare)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("name", FIXTURES)
+def test_phi_rv_same_on_any_number_of_ranks(name, request):
+    V, ffun, b, septum, s, apex, par, _ = _phi(name, request)
+    _, _, _, _, ss, _, ser, _ = _phi(name + "_serial", request)
+    vp, ip = _rv(name, request)
+    vs, is_ = _rv(name + "_serial", request)
+    assert ip == is_
+    Vs = ss.nu.function_space
+    n = s.rv.V.dofmap.index_map.size_local
+    nser = ss.rv.V.dofmap.index_map.size_local
+    cp = gather(V.mesh.comm, canonical_ids(V)[s.rv.parent_dofs][:n])
+    cs = gather(Vs.mesh.comm, canonical_ids(Vs)[ss.rv.parent_dofs][:nser])
+    op, os_ = np.argsort(cp), np.argsort(cs)
+    assert np.array_equal(cp[op], cs[os_])
+    d = np.abs(gather(V.mesh.comm, vp[:n])[op] - gather(Vs.mesh.comm, vs[:nser])[os_])
+    assert d.max() < PHI_TOL, d.max()
