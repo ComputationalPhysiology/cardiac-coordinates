@@ -14,9 +14,10 @@ valves), without the remeshing steps (``prepareMesh1``, ``prepareMesh2``):
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, ClassVar
 
 import dolfinx
 import numpy as np
@@ -24,17 +25,57 @@ import numpy as np
 from .axes import HeartAxes
 from .markers import Variant
 
-__all__ = ["FIBER_METHODS", "Coordinates", "compute"]
+__all__ = ["FIBER_METHODS", "METHODS", "CardiacCoordinates", "Coordinates", "compute"]
 
 #: the fiber methods whose Laplace solutions `compute` can add (``fiber_methods``)
 FIBER_METHODS = ("bayer", "doste")
 
 
 @dataclass
-class Coordinates:
-    """The coordinates of a biventricular mesh and everything they were computed from.
+class CardiacCoordinates(ABC):
+    """What every coordinate method's result holds, and what `io.save` and `io.load` need.
 
     - ``mesh``, ``ffun``, ``markers``: the input (``markers`` as ``name -> tuple`` of ints).
+    - ``laplace``: the Laplace solutions (P1 or of the geometry's degree) by key.
+    - ``options``: the options of the call.
+    - ``version``: the package version.
+    - ``regions``: None from the compute functions; the cell tags and markers of
+      `regions.regions` when they were saved with the result (`io.save` ``regions=``) and read
+      back by `io.load`.
+
+    ``method`` names the coordinate method (the class attribute of each subclass, also the
+    key in `METHODS` and the ``method`` attribute of a saved file). `fields` returns the
+    coordinates under their output names.
+    """
+
+    method: ClassVar[str]
+
+    mesh: dolfinx.mesh.Mesh
+    ffun: dolfinx.mesh.MeshTags
+    markers: dict[str, tuple[int, ...]]
+    laplace: dict[str, dolfinx.fem.Function]
+    options: dict[str, Any]
+    version: str
+    regions: tuple[dolfinx.mesh.MeshTags, dict[str, tuple[int, int]]] | None = field(
+        default=None, kw_only=True
+    )
+
+    @abstractmethod
+    def fields(self) -> dict[str, dolfinx.fem.Function]:
+        """The coordinates under their output names."""
+
+
+#: the result class of each method, by `CardiacCoordinates.method` (read by `io.load`)
+METHODS: dict[str, type[CardiacCoordinates]] = {}
+
+
+@dataclass
+class Coordinates(CardiacCoordinates):
+    """The coordinates of a biventricular mesh and everything they were computed from.
+
+    A `CardiacCoordinates` with ``method = "cobiveco"``; the base's fields are documented there,
+    those specific to Cobiveco and CobivecoX are:
+
     - ``variant``: ``"cobiveco"`` (flat base) or ``"cobivecox"`` (four valves).
     - ``tv``, ``tm``, ``ab``, ``rt``, ``rt_sin``, ``rt_cos``: the coordinates, P1 functions on the
       mesh vertices (also on a higher-order mesh), with the names and conventions of the authors'
@@ -67,9 +108,8 @@ class Coordinates:
       returns the owned cells only.
     """
 
-    mesh: dolfinx.mesh.Mesh
-    ffun: dolfinx.mesh.MeshTags
-    markers: dict[str, tuple[int, ...]]
+    method: ClassVar[str] = "cobiveco"
+
     variant: Variant
     tv: dolfinx.fem.Function
     tm: dolfinx.fem.Function
@@ -78,12 +118,8 @@ class Coordinates:
     rt_sin: dolfinx.fem.Function
     rt_cos: dolfinx.fem.Function
     bridge: dolfinx.fem.Function | None
-    laplace: dict[str, dolfinx.fem.Function]
     axes: HeartAxes
     valve_centres: dict[str, np.ndarray]
-    options: dict[str, Any]
-    version: str
-    regions: tuple[dolfinx.mesh.MeshTags, dict[str, tuple[int, int]]] | None = None
 
     def fields(self) -> dict[str, dolfinx.fem.Function]:
         """The coordinates under their output names: ``tv``, ``tm``, ``ab``, ``rt``, ``rtSin``,
@@ -99,6 +135,9 @@ class Coordinates:
         if self.bridge is not None:
             out["bridge"] = self.bridge
         return out
+
+
+METHODS[Coordinates.method] = Coordinates
 
 
 def _named(f: dolfinx.fem.Function, name: str) -> dolfinx.fem.Function:

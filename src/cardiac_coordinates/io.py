@@ -11,9 +11,10 @@ Everything goes through io4dolfinx. The file holds:
   (CobivecoX's ``ab`` and ``ab_ventricles``) is written once; the keys are restored as the same
   Function;
 - the attributes in the group ``cardiac_coordinates``, each a JSON string: ``format``,
-  ``variant``, ``version``, ``markers``, ``options``, ``axes`` and ``valve_centres`` (arrays as
-  ``{"shape", "data"}``; JSON keeps every float64 bit), and ``functions`` (output name or
-  Laplace key -> array name and Lagrange degree), which is how `load` finds the arrays.
+  ``method``, ``version``, ``markers``, ``options`` and, for Cobiveco, ``variant``, ``axes`` and
+  ``valve_centres`` (arrays as ``{"shape", "data"}``; JSON keeps every float64 bit), and
+  ``functions`` (output name or Laplace key -> array name and Lagrange degree), which is how
+  `load` finds the arrays.
 
 Backends:
 
@@ -46,7 +47,7 @@ import io4dolfinx
 import numpy as np
 
 from .axes import HeartAxes
-from .result import Coordinates
+from .result import METHODS, CardiacCoordinates, Coordinates
 
 __all__ = ["BACKENDS", "FACET_TAGS", "REGIONS", "save", "load"]
 
@@ -119,7 +120,7 @@ def _degree(f: dolfinx.fem.Function) -> int:
     return int(f.function_space.element.basix_element.degree)
 
 
-def _layout(coords: Coordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.Function]]:
+def _layout(coords: CardiacCoordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.Function]]:
     """The ``functions`` attribute (``{"fields": {name: entry}, "laplace": {key: entry}}``, an
     entry ``{"array": name in the file, "degree": Lagrange degree}``) and the Functions to write
     by array name, each once."""
@@ -144,7 +145,7 @@ def _layout(coords: Coordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.
 
 
 def save(
-    coords: Coordinates,
+    coords: CardiacCoordinates,
     filename: Path | str,
     backend: str = "vtkhdf",
     regions: tuple[Any, ...] | None = None,
@@ -200,16 +201,18 @@ def save(
 
     attributes = {
         "format": FORMAT,
-        "variant": coords.variant,
+        "method": coords.method,
         "version": coords.version,
         "markers": {k: [int(t) for t in v] for k, v in coords.markers.items()},
         "options": coords.options,
-        "axes": {
-            fl.name: _array(getattr(coords.axes, fl.name)) for fl in dataclass_fields(HeartAxes)
-        },
-        "valve_centres": {k: _array(v) for k, v in coords.valve_centres.items()},
         "functions": layout,
     }
+    if isinstance(coords, Coordinates):
+        attributes["variant"] = coords.variant
+        attributes["axes"] = {
+            fl.name: _array(getattr(coords.axes, fl.name)) for fl in dataclass_fields(HeartAxes)
+        }
+        attributes["valve_centres"] = {k: _array(v) for k, v in coords.valve_centres.items()}
     if regions is not None:
         attributes["region_markers"] = {k: [int(t) for t in v] for k, v in region_markers.items()}
     abackend = _attribute_backend(backend)
@@ -286,9 +289,10 @@ def _reader(
 
 def load(
     filename: Path | str, comm: MPI.Comm = MPI.COMM_WORLD, backend: str = "vtkhdf"
-) -> Coordinates:
-    """Load a `Coordinates` result written by `save`, on any number of ranks. Collective on
-    ``comm``.
+) -> CardiacCoordinates:
+    """Load a result written by `save`: the class registered for the file's ``method`` (a
+    `Coordinates` for ``"cobiveco"``, which a file without the attribute is), on any number of
+    ranks. Collective on ``comm``.
 
     The mesh is distributed over ``comm`` (independently of the number of ranks it was saved
     on). Fields and Laplace solutions come back in Lagrange of the degree they were saved with
@@ -302,7 +306,7 @@ def load(
     ------
     ValueError
         For a backend that cannot read attributes or functions (e.g. ``"pyvista"``), or a file
-        not written by `save`.
+        not written by `save`, or of a method this version does not know.
     """
     backend = _check_backend(backend)
     filename = Path(filename)
@@ -318,6 +322,14 @@ def load(
         raise ValueError(
             f"{filename} was not written by cardiac_coordinates.save (file format {FORMAT})"
         )
+
+    method = attrs.get("method", Coordinates.method)  # files from before UVC have none
+    if method not in METHODS:
+        raise ValueError(
+            f"{filename} holds the coordinates of method {method!r}; this version reads "
+            f"{sorted(METHODS)}"
+        )
+    # every rank has the same attributes, so every rank raises above before any collective read
 
     mesh = io4dolfinx.read_mesh(filename, comm, backend=backend)
     ffun = io4dolfinx.read_meshtags(filename, mesh, FACET_TAGS, backend=backend)
