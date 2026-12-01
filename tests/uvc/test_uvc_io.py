@@ -1,9 +1,10 @@
 """Save and load of a hand-built `UVC`."""
 
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 import pytest
-from mpi4py import MPI
 
 from cardiac_coordinates import load, save
 from cardiac_coordinates.parallel import dof_coordinates, gather

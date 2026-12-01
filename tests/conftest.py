@@ -213,3 +213,104 @@ def ukb_mean(ukb_mean_geo):
     geo, _ = ukb_mean_geo
     markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
     return geo.mesh, geo.ffun, markers
+
+
+# Cobiveco's example geo1 (Apache 2.0, https://github.com/KIT-IBT/Cobiveco), pinned to a commit:
+# heart.vtu (tetrahedra) and heart_for_UVC.vtp (its surface, point data ``class``: 1 base, 2 epi,
+# 3 LV endo, 4 RV endo, 5 apex, 6 RV septum), the input of Cobiveco's own ``@uvc``.
+GEO1_COMMIT = "e66790bb42442d06d2bf43250a422d6a15d3d4fc"
+GEO1_URL = f"https://raw.githubusercontent.com/KIT-IBT/Cobiveco/{GEO1_COMMIT}/examples/geo1/"
+GEO1_SHA256 = {
+    "heart.vtu": "0db7eaa62bd346d67662f8e1d2f0bb1e6c9df1cc22f8bc0a2c6ad77cf3d03d08",
+    "heart_for_UVC.vtp": "04bae9f1a9b2e5b56f893f7e51e91d59128e975c1faa3afde321d99c2af21b25",
+}
+GEO1_TAGS = {"LV_ENDO": 1, "RV_ENDO": 2, "EPI": 3, "BASE": 4}
+
+
+def _geo1_folder():
+    """Folder with Cobiveco's geo1 files: ``CARDIAC_COORDINATES_GEO1`` (a folder) if set, else
+    ``~/.cache/cardiac-coordinates/cobiveco_geo1``, downloaded once and checked for sha256.
+    Skips when the files cannot be had, except on CI (``CI`` set)."""
+    import hashlib
+    import urllib.request
+    from pathlib import Path
+
+    def ok(p):
+        return p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == GEO1_SHA256[p.name]
+
+    env = os.environ.get("CARDIAC_COORDINATES_GEO1")
+    if env and all(ok(Path(env) / n) for n in GEO1_SHA256):
+        return Path(env)
+    folder = Path.home() / ".cache" / "cardiac-coordinates" / "cobiveco_geo1"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in GEO1_SHA256:
+            if not ok(folder / name):
+                part = folder / (name + ".part")
+                urllib.request.urlretrieve(GEO1_URL + name, part)  # noqa: S310 (fixed https URL)
+                if not ok(part.rename(folder / name)):
+                    raise ValueError(f"{name}: sha256 differs from the pinned geo1 file")
+    except Exception as e:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"Cobiveco geo1 not available: {e}")
+    return folder
+
+
+@pytest.fixture(scope="session")
+def geo1():
+    """Cobiveco's geo1 as (mesh, ffun, markers, septum): facet tags LV_ENDO, RV_ENDO (with the
+    septal part), EPI, BASE from the surface classes, and ``septum`` the owned facets of class 6
+    (Cobiveco's RV septum, the reference). A facet's class is the class of its three vertices;
+    a facet with mixed classes (on a rim) takes the largest (6 counts as 4 there, 5 as 2): the
+    lower class wins at a rim vertex in Cobiveco, so the largest is the facet's own surface."""
+    import basix.ufl
+    import dolfinx
+    import numpy as np
+    import ufl
+    from scipy.spatial import cKDTree
+
+    vtk = pytest.importorskip("vtk")
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    comm = MPI.COMM_WORLD
+    folder = comm.bcast(str(_geo1_folder()) if comm.rank == 0 else None, root=0)
+
+    r = vtk.vtkXMLUnstructuredGridReader()
+    r.SetFileName(os.path.join(folder, "heart.vtu"))
+    r.Update()
+    grid = r.GetOutput()
+    s = vtk.vtkXMLPolyDataReader()
+    s.SetFileName(os.path.join(folder, "heart_for_UVC.vtp"))
+    s.Update()
+    surf = s.GetOutput()
+    surf_x = vtk_to_numpy(surf.GetPoints().GetData()).astype(np.float64)
+    surf_class = vtk_to_numpy(surf.GetPointData().GetArray("class")).astype(np.int64)
+
+    if comm.rank == 0:
+        x = vtk_to_numpy(grid.GetPoints().GetData()).astype(np.float64)
+        cells = vtk_to_numpy(grid.GetCells().GetConnectivityArray()).astype(np.int64)
+        cells = cells.reshape(-1, 4)
+    else:
+        x, cells = np.empty((0, 3)), np.empty((0, 4), dtype=np.int64)
+    element = basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,))
+    mesh = dolfinx.mesh.create_mesh(comm, cells, ufl.Mesh(element), x)
+
+    fdim = mesh.topology.dim - 1
+    mesh.topology.create_connectivity(fdim, mesh.topology.dim)
+    facets = dolfinx.mesh.exterior_facet_indices(mesh.topology)
+    geom = dolfinx.mesh.entities_to_geometry(mesh, fdim, facets)
+    dist, idx = cKDTree(surf_x).query(mesh.geometry.x[geom.ravel()])
+    if dist.size and dist.max() > 1e-3:  # the vtp points are float32 copies of the vtu points
+        raise ValueError(f"geo1: a boundary vertex is {dist.max()} from the surface points")
+    vclass = surf_class[idx].reshape(-1, 3)
+    septum = facets[(vclass == 6).all(axis=1)]
+    fclass = np.where(vclass == 6, 4, np.where(vclass == 5, 2, vclass)).max(axis=1)
+    to_tag = {3: GEO1_TAGS["LV_ENDO"], 4: GEO1_TAGS["RV_ENDO"], 2: GEO1_TAGS["EPI"]}
+    to_tag[1] = GEO1_TAGS["BASE"]
+    values = np.array([to_tag[c] for c in fclass], dtype=np.int32)
+    order = np.argsort(facets)
+    ffun = dolfinx.mesh.meshtags(mesh, fdim, facets[order], values[order])
+    n_owned = mesh.topology.index_map(fdim).size_local
+    markers = {k: (v, 2) for k, v in GEO1_TAGS.items()}
+    return mesh, ffun, markers, np.sort(septum[septum < n_owned]).astype(np.int32)

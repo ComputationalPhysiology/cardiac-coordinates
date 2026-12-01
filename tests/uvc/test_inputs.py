@@ -28,6 +28,12 @@ def test_boundaries_names_remap_septum_and_list_markers():
     assert b.rv_septum == 9
 
 
+def test_boundaries_named_septum_missing_raises():
+    # a septum name given explicitly must exist (the default name may be absent)
+    with pytest.raises(ValueError, match="SEPT"):
+        boundaries(BASE, names={"rv_septum": "SEPT"})
+
+
 def test_boundaries_valves_without_base():
     b = boundaries({**NO_BASE, **VALVES})
     assert b.base is None

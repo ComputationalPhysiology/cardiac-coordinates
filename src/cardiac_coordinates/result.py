@@ -132,7 +132,7 @@ class Coordinates(CardiacCoordinates):
     - ``axes``: the heart axes and the apex.
     - ``valve_centres``: CobivecoX only (else empty): centre of each valve (``mv``, ``av``, ``tv``,
       ``pv``).
-    - ``options``: (``variant`` as resolved, ``names``,
+    - ``options``: the options of the call (``variant`` as resolved, ``names``,
       ``petsc_options``, ``trajectory_petsc_options``, ``fiber_methods``; None means the package
       defaults, see `solvers`), and ``doste_apex``: with ``"doste"`` the apices used
       (`fiber_laplace.find_apex`) as ``{"lv": [x, y, z], "rv": [x, y, z] or None}`` in plain

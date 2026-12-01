@@ -37,11 +37,20 @@ def boundaries(
     Raises
     ------
     ValueError
-        For a missing required marker, a partial valve set, an unknown key in ``names``, or a
-        mesh with neither a base nor the four valves. Raised before anything is computed.
+        For a missing required marker, a partial valve set, an unknown key in ``names``, a
+        ``names["rv_septum"]`` that is not among the markers, or a mesh with neither a base nor
+        the four valves. Raised before anything is computed (on every rank: it depends on the
+        arguments only).
     """
     names = dict(names or {})
+    named = "rv_septum" in names
     septum_name = names.pop("rv_septum", RV_SEPTUM)
+    if named and septum_name not in markers:
+        # a name given explicitly must exist; the default name may be absent
+        raise ValueError(
+            f"RV septum marker {septum_name!r} (names['rv_septum']) is not among the markers "
+            f"{sorted(markers)}"
+        )
     unknown = sorted(set(names) - set(DEFAULT_NAMES))
     if unknown:
         raise ValueError(
@@ -53,7 +62,9 @@ def boundaries(
             "UVC needs the base of the ventricles: a BASE marker, or the four valve markers "
             f"MV, AV, TV, PV (available: {sorted(markers)}); use `names` to remap"
         )
-    septum = _facet_tag("rv_septum", septum_name, markers[septum_name]) if (
-        septum_name in markers
-    ) else None
+    septum = (
+        _facet_tag("rv_septum", septum_name, markers[septum_name])
+        if (septum_name in markers)
+        else None
+    )
     return UVCBoundaries(**{f: getattr(b, f) for f in DEFAULT_NAMES}, rv_septum=septum)
