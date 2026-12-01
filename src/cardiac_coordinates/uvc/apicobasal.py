@@ -1,0 +1,343 @@
+# Ported from Cobiveco's @uvc (https://github.com/KIT-IBT/Cobiveco), computeApicobasal.m.
+# Copyright (c) 2021 Steffen Schuler, KIT (Cobiveco @uvc, Apache 2.0); changed: ported to
+# Python/dolfinx, MPI-parallel and rank-independent, the geodesic by `geodesic` (numpy).
+"""z, the apicobasal coordinate (Bayer 2018 §2.4), and the apex point it starts from.
+
+As ``@uvc`` (``computeApicobasal.m``), with ``@uvc``'s surface classes as in `split` (1 base and
+valves, 2 epicardium, 3 LV endocardium, 4 RV free wall; the lowest class wins at a rim vertex):
+
+1. The epicardial LV-RV apex point: the RV epicardial vertex (class 2, ν = +1) nearest the given
+   apex (`apex_point`), other than a vertex at the given apex itself (``@uvc``'s given apex is
+   class 5, so its search among class 2 never returns it); then the LV endocardial (class 3) and
+   RV free-wall (class 4) vertices nearest it. The exclusion matters: on geo1 the apex is a
+   vertex, the next RV epicardial vertex is one edge away, and the geodesics from the two run
+   down different sides of the heart (the apex is close to the cut locus of the distance from
+   the base), so z differs by up to 0.11 between them.
+2. The apex nodes: every vertex within 1.5 mean edge lengths (`APEX_BAND`,
+   `parallel.mean_edge_length`) of one of the two lines from the epicardial apex point to these
+   endocardial vertices, between one mean edge length before the epicardial point and one beyond
+   the endocardial one (``@uvc``'s ``d1``, ``d2``, ``d3``).
+3. A Laplace solution with 0 on the apex nodes and 1 on the base (class 1).
+4. The shortest geodesic on the surface of the mesh (all exterior facets) from the base vertices
+   to the epicardial apex point (`geodesic.fast_marching` from every base vertex, then
+   `geodesic.trace_geodesic` from the apex point; the same method as ``@uvc``'s
+   ``perform_fast_marching_mesh`` and ``compute_geodesic_mesh(..., 'continuous')``).
+5. The Laplace solution sampled along the geodesic and the normalised distance along it from the
+   apex point (0) to the base (1). z is the distance at which the geodesic has a vertex's Laplace
+   value: linear interpolation in the table of the distinct sampled values (each with the
+   distance where it first occurs, MATLAB's ``unique``), padded with (-1e-10, -1e-10) and
+   (1 + 1e-10, 1 + 1e-10) (``interp1``).
+
+Deviations from ``@uvc`` (same results up to round-off): the geodesic points lie on surface
+edges and the Laplace solution is interpolated along the edge, where ``@uvc`` locates each point
+on the surface again (``vtkBarycentricInterpMat``, which can miss points; those are dropped
+there, 3 on geo1). A base vertex inside the apex band (``@uvc``'s ``solveLaplace`` stops on such
+a duplicate) stays on the base: one warning (rank 0) and ``info["apex_band_on_base"]``. Outside
+the padded table (a Krylov value below -1e-10) z is clamped to [0, 1] where ``interp1`` gives NaN.
+
+Parallel layout: the surface is gathered in canonical order (triangles keyed by the canonical
+ids of their vertices, `parallel.canonical_ids`, with the exact coordinates), rank 0 computes the
+geodesic and broadcasts it, so the geodesic is the same on any number of ranks; nearest-vertex
+searches run on gathered vertices in canonical order (`parallel.nearest`). Only the Laplace solve
+differs between partitions (Krylov tolerance).
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+import dolfinx
+import numpy as np
+
+from ..parallel import (
+    canonical_ids,
+    dof_coordinates,
+    gather,
+    mean_edge_length,
+    nearest,
+    num_dofs,
+)
+from ..solvers import laplace as _laplace
+from ..surfaces import vertex_to_dof
+from . import geodesic
+from .inputs import UVCBoundaries
+from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
+
+__all__ = ["APEX_BAND", "PAD", "apex_point", "z"]
+
+logger = logging.getLogger("cardiac_coordinates")
+
+#: the apex nodes lie within this many mean edge lengths of the apex lines (Bayer 2018, ``@uvc``)
+APEX_BAND = 1.5
+#: the end padding of the Laplace-to-distance table (``@uvc``)
+PAD = 1e-10
+
+
+def apex_point(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: UVCBoundaries,
+    point: np.ndarray | None = None,
+    petsc_options: dict | None = None,
+    info: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """The apex z starts from, a point (3,): ``point`` if given, else Cobiveco's apex (a vertex
+    of the epicardial septal curve, `axes.heart_axes` with `transventricular.transventricular`
+    and the variant of `markers.detect_variant`).
+
+    ``info`` (if given) gets ``"apex_method"`` (``"user"`` or ``"cobiveco"``) and ``"apex"``
+    (``[x, y, z]``). Collective; the same point on every rank.
+
+    Raises
+    ------
+    ValueError
+        For a ``point`` that is not three finite numbers (on every rank).
+    """
+    from ..axes import heart_axes
+    from ..markers import detect_variant
+    from ..transventricular import transventricular
+
+    if point is not None:
+        p = np.asarray(point, dtype=float).ravel()
+        if p.shape != (3,) or not np.all(np.isfinite(p)):
+            raise ValueError(f"apex point must be three finite numbers, got {point!r}")
+        method = "user"
+    else:
+        septum = transventricular(V, ffun, b, petsc_options)
+        p = np.asarray(heart_axes(V, ffun, b, septum, detect_variant(b)).apex, dtype=float)
+        method = "cobiveco"
+    if info is not None:
+        info["apex_method"] = method
+        info["apex"] = [float(v) for v in p]
+    return p
+
+
+def _global_by_canon(V: dolfinx.fem.FunctionSpace, canon: np.ndarray, values: np.ndarray):
+    """Owned ``values`` of all ranks as one array indexed by canonical id (every rank)."""
+    n = V.dofmap.index_map.size_local
+    c = gather(V.mesh.comm, canon[:n])
+    v = gather(V.mesh.comm, np.asarray(values)[:n])
+    out = np.empty((V.dofmap.index_map.size_global,) + v.shape[1:], dtype=v.dtype)
+    out[c] = v
+    return out
+
+
+@dataclass(frozen=True)
+class _Surface:
+    """The exterior facets of the mesh, gathered: ``canon`` (n,) the canonical ids of the
+    vertices (sorted), ``points`` (n, 3), ``triangles`` (m, 3) indexing them (rows sorted)."""
+
+    canon: np.ndarray
+    points: np.ndarray
+    triangles: np.ndarray
+
+
+def _surface(V: dolfinx.fem.FunctionSpace, canon: np.ndarray) -> _Surface:
+    mesh = V.mesh
+    tdim = mesh.topology.dim
+    fdim = tdim - 1
+    mesh.topology.create_connectivity(fdim, tdim)
+    mesh.topology.create_connectivity(fdim, 0)
+    facets = dolfinx.mesh.exterior_facet_indices(mesh.topology)
+    facets = facets[facets < mesh.topology.index_map(fdim).size_local]
+    f2v = mesh.topology.connectivity(fdim, 0)
+    v2d = vertex_to_dof(V)
+    if facets.size:
+        dofs = v2d[np.vstack([f2v.links(f) for f in facets])]
+    else:
+        dofs = np.empty((0, 3), dtype=np.int32)
+    keys = gather(mesh.comm, np.sort(canon[dofs], axis=1).reshape(-1, 3))
+    keys = keys[np.lexsort(keys.T[::-1])]
+    local = np.unique(dofs)
+    c = gather(mesh.comm, canon[local])
+    x = gather(mesh.comm, dof_coordinates(V)[local].reshape(-1, 3))
+    c, first = np.unique(c, return_index=True)
+    return _Surface(canon=c, points=x[first], triangles=np.searchsorted(c, keys))
+
+
+def _nearest_of(
+    V: dolfinx.fem.FunctionSpace, canon: np.ndarray, mask: np.ndarray, point: np.ndarray, what: str
+) -> np.ndarray:
+    """The vertex of ``mask`` (per local dof, consistent) nearest ``point``, ties to the lowest
+    canonical id: its coordinates (3,), the same on every rank. Collective."""
+    n = V.dofmap.index_map.size_local
+    own = np.flatnonzero(mask[:n])
+    c = gather(V.mesh.comm, canon[own])
+    x = gather(V.mesh.comm, dof_coordinates(V)[own].reshape(-1, 3))
+    if c.size == 0:
+        raise ValueError(f"UVC apex: no vertex on the {what}")
+    o = np.argsort(c)
+    return x[o][nearest(x[o], point.reshape(1, 3))[0]]
+
+
+def _apex_nodes(x: np.ndarray, epi: np.ndarray, endo: np.ndarray, h: float) -> np.ndarray:
+    """Bool per row of ``x``: within `APEX_BAND` * h of the line epi -> endo, from h before
+    ``epi`` to h beyond ``endo`` (``@uvc``'s d1 < 1.5 h, -h < d2 < d3 + h)."""
+    vec = endo - epi
+    length = float(np.linalg.norm(vec))
+    r = x - epi
+    d1 = np.linalg.norm(np.cross(r, vec), axis=1) / length
+    d2 = r @ vec / length
+    return (d1 < APEX_BAND * h) & (d2 > -h) & (d2 < length + h)
+
+
+def _table(laplace_path: np.ndarray, dist: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The Laplace-to-distance table: the distinct sampled values (sorted) with the distance
+    where each first occurs, padded at both ends (``@uvc``: ``unique``, then ``PAD``)."""
+    ab, first = np.unique(laplace_path, return_index=True)
+    return (
+        np.concatenate([[-PAD], ab, [1.0 + PAD]]),
+        np.concatenate([[-PAD], dist[first], [1.0 + PAD]]),
+    )
+
+
+@dataclass(frozen=True)
+class _Apicobasal:
+    """Everything `z` computes (the tests check the intermediate steps)."""
+
+    z: dolfinx.fem.Function
+    laplace: dolfinx.fem.Function
+    apex_dofs: np.ndarray
+    base_dofs: np.ndarray
+    epi_apex: np.ndarray
+    lv_apex: np.ndarray
+    rv_apex: np.ndarray
+    path_points: np.ndarray
+    path_laplace: np.ndarray
+    path_distance: np.ndarray
+    table: tuple[np.ndarray, np.ndarray]
+
+
+def _apicobasal(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: UVCBoundaries,
+    split: Split,
+    apex: np.ndarray,
+    septum_facets: np.ndarray | None,
+    petsc_options: dict | None,
+    info: dict[str, Any] | None,
+) -> _Apicobasal:
+    mesh = V.mesh
+    comm = mesh.comm
+    canon = canonical_ids(V)
+    x = dof_coordinates(V)
+    nd = num_dofs(V)
+    sept = np.empty(0, np.int32) if septum_facets is None else septum_facets
+    base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
+    base = _facet_mask(V, _owned_facets(mesh, ffun, base_tags))
+    epi = _facet_mask(V, _owned_facets(mesh, ffun, [b.epi])) & ~base
+    lv_d, _, fw_d = _dirichlet_dofs(V, ffun, b, sept)
+    lv_endo = np.zeros(nd, bool)
+    lv_endo[lv_d] = True
+    fw = np.zeros(nd, bool)
+    fw[fw_d] = True
+    if comm.allreduce(int(np.sum(base[: V.dofmap.index_map.size_local]))) == 0:
+        raise ValueError("UVC apicobasal: no vertex on the base")
+
+    # 1. the epicardial LV-RV apex point and the nearest endocardial vertices
+    apex = np.asarray(apex, dtype=float).reshape(3)
+    epi_apex = _nearest_of(
+        V, canon, epi & (split.side == 1) & ~np.all(x == apex, axis=1), apex, "RV epicardium"
+    )
+    lv_apex = _nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")
+    rv_apex = _nearest_of(V, canon, fw, epi_apex, "RV endocardium")
+
+    # 2. apex nodes, 3. Laplace 0 on them, 1 on the base
+    h = mean_edge_length(mesh)
+    band = _apex_nodes(x, epi_apex, lv_apex, h) | _apex_nodes(x, epi_apex, rv_apex, h)
+    overlap = comm.allreduce(int(np.sum((band & base)[: V.dofmap.index_map.size_local])))
+    if overlap:
+        msg = f"{overlap} base vertices lie in the apex band; they stay on the base (z = 1)"
+        if comm.rank == 0:
+            logger.warning("UVC apicobasal: %s", msg)
+        if info is not None:
+            info["apex_band_on_base"] = overlap
+    apex_dofs = np.flatnonzero(band & ~base).astype(np.int32)
+    base_dofs = np.flatnonzero(base).astype(np.int32)
+    lap = _laplace(V, [(apex_dofs, 0.0), (base_dofs, 1.0)], petsc_options, name="z_laplace")
+
+    # 4. the geodesic on the gathered surface (rank 0, broadcast)
+    surf = _surface(V, canon)
+    base_all = _global_by_canon(V, canon, base)[surf.canon]
+    target = int(np.flatnonzero(np.all(surf.points == epi_apex, axis=1))[0])
+    path = None
+    error = None
+    if comm.rank == 0:
+        try:  # an error here must reach every rank (they wait in the broadcast)
+            d = geodesic.fast_marching(surf.points, surf.triangles, np.flatnonzero(base_all))
+            if not np.isfinite(d[target]):
+                error = "the apex point is not connected to the base on the surface"
+            else:
+                path = geodesic.trace_geodesic(surf.points, surf.triangles, d, target)
+        except Exception as e:  # pragma: no cover - a defect, reported on every rank
+            error = f"the geodesic failed: {type(e).__name__}: {e}"
+    path, error = comm.bcast((path, error), root=0)
+    if error is not None:
+        raise ValueError(f"UVC apicobasal: {error}")
+    assert path is not None
+
+    # 5. the Laplace solution along it against the normalised distance
+    lap_surf = _global_by_canon(V, canon, lap.x.array)[surf.canon]
+    pts = path.interpolate(surf.points)
+    lap_path = path.interpolate(lap_surf)
+    seg = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+    length = float(seg[-1])
+    dist = seg / length
+    table = _table(lap_path, dist)
+    out = dolfinx.fem.Function(V, name="z")
+    out.x.array[:] = np.interp(lap.x.array, *table)
+    if info is not None:
+        info["apex_epi"] = [float(v) for v in epi_apex]
+        info["apex_nodes"] = int(comm.allreduce(int(np.sum(band[: V.dofmap.index_map.size_local]))))
+        info["geodesic_length"] = length
+        info["geodesic_points"] = int(pts.shape[0])
+    return _Apicobasal(
+        z=out,
+        laplace=lap,
+        apex_dofs=apex_dofs,
+        base_dofs=base_dofs,
+        epi_apex=epi_apex,
+        lv_apex=lv_apex,
+        rv_apex=rv_apex,
+        path_points=pts,
+        path_laplace=lap_path,
+        path_distance=dist,
+        table=table,
+    )
+
+
+def z(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: UVCBoundaries,
+    split: Split,
+    apex: np.ndarray,
+    petsc_options: dict | None = None,
+    info: dict[str, Any] | None = None,
+    *,
+    septum_facets: np.ndarray | None = None,
+) -> tuple[dolfinx.fem.Function, dolfinx.fem.Function]:
+    """z and its Laplace solution (0 on the apex nodes, 1 on the base) as P1 functions on ``V``
+    (owned and ghost values), see the module docstring. Collective.
+
+    ``apex``: the apex point (3,), from `apex_point`. ``septum_facets``: the owned local facets of
+    the RV septum (`septum.rv_septum`); the RV endocardial apex vertex is taken from the RV
+    endocardium without them, as ``@uvc`` (class 4). Without them, from the whole RV
+    endocardium.
+
+    ``info`` (if given) gets ``"apex_epi"`` (the epicardial LV-RV apex vertex, ``[x, y, z]``),
+    ``"apex_nodes"`` (their number), ``"geodesic_length"``, ``"geodesic_points"`` and, if base
+    vertices fall in the apex band, ``"apex_band_on_base"`` (their number).
+
+    Raises
+    ------
+    ValueError
+        When the base, the RV epicardium, the LV endocardium or the RV endocardium has no
+        vertex, or the apex point cannot be reached from the base on the surface (on every
+        rank).
+    """
+    r = _apicobasal(V, ffun, b, split, apex, septum_facets, petsc_options, info)
+    return r.z, r.laplace

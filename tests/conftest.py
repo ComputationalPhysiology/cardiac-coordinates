@@ -351,3 +351,27 @@ def geo1(_geo1_folder_path):
 def geo1_serial(_geo1_folder_path):
     """The same mesh as `geo1`, whole on every rank (MPI.COMM_SELF): the serial reference."""
     return _load_geo1(MPI.COMM_SELF, _geo1_folder_path)
+
+
+@pytest.fixture(scope="session")
+def geo1_apex(_geo1_folder_path):
+    """geo1's own apex point (class 5 of heart_for_UVC.vtp, the apex of ``@uvc``'s input), (3,):
+    the vertex of heart.vtu nearest it (the vtp points are float32 copies)."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    vtk = pytest.importorskip("vtk")
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    s = vtk.vtkXMLPolyDataReader()
+    s.SetFileName(os.path.join(_geo1_folder_path, "heart_for_UVC.vtp"))
+    s.Update()
+    surf = s.GetOutput()
+    sx = vtk_to_numpy(surf.GetPoints().GetData()).astype(np.float64)
+    cls = vtk_to_numpy(surf.GetPointData().GetArray("class"))
+    r = vtk.vtkXMLUnstructuredGridReader()
+    r.SetFileName(os.path.join(_geo1_folder_path, "heart.vtu"))
+    r.Update()
+    x = vtk_to_numpy(r.GetOutput().GetPoints().GetData()).astype(np.float64)
+    (apex,) = sx[cls == 5]
+    return x[cKDTree(x).query(apex)[1]]

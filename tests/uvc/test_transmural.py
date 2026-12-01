@@ -1,6 +1,5 @@
 from mpi4py import MPI
 
-import dolfinx
 import numpy as np
 import pytest
 
@@ -14,8 +13,9 @@ from cardiac_coordinates.uvc.transmural import rho
 
 from .test_split import FIXTURES, _by_canon, _split
 
-# Krylov differences between rank counts (cf. AB_TOL in tests/test_compute.py)
-RHO_TOL = 1e-5
+# Krylov differences between rank counts: measured max |d rho| 1 vs 2 ranks 5e-10 (biv_flat) and
+# 6.9e-10 (geo1)
+RHO_TOL = 1e-7
 
 _rho_cache: dict = {}
 
@@ -73,7 +73,9 @@ def test_rho_boundary_values_and_range(name, request):
 def test_rho_same_on_any_number_of_ranks(name, request):
     *_, par = _rho(name, request)
     *_, ser = _rho(name + "_serial", request)
-    d = np.abs(_by_canon(par.function_space, par.x.array) - _by_canon(ser.function_space, ser.x.array))
+    d = np.abs(
+        _by_canon(par.function_space, par.x.array) - _by_canon(ser.function_space, ser.x.array)
+    )
     assert d.max() < RHO_TOL, d.max()
 
 
