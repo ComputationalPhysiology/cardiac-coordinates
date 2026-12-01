@@ -633,7 +633,8 @@ def extrapolate(
     misfit = ab_extrap_smooth / 100.0
 
     options: Any = PETSc.Options()
-    ksp = PETSc.KSP().create(comm)
+    # petsc4py accepts an mpi4py communicator; the nightly stubs only allow PETSc.Comm
+    ksp = PETSc.KSP().create(comm)  # type: ignore[arg-type]
     # the options in use (prefix, dict); None until the first solve. With petsc_options None, a
     # failed default solve is retried once with a direct solve (solvers.solve_with_retry), which
     # is then kept for the later solves of the lambda search
