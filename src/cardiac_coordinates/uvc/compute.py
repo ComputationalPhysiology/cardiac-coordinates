@@ -1,4 +1,4 @@
-"""`compute`: the UVC of a biventricular mesh in one call (Bayer et al. 2018, as Cobiveco's ``@uvc``).
+"""`compute`: the UVC of a biventricular mesh in one call (Bayer 2018, as Cobiveco's ``@uvc``).
 
 The call order is ``@uvc``'s ``computeAll`` (without its mesh preparation), each step in its own
 module, see there:
@@ -12,8 +12,10 @@ module, see there:
 6. ``phi_sin`` and ``phi_cos`` are the sine and cosine of φ.
 
 A mesh with the four valves and no ``BASE`` marker: all valve facets are the base of the
-ventricles, as ``@uvc`` does for an input surface without a separate base. ``info["base_from_valves"]``
-records it. The bridges of the valve variant come with Task 11 (``UVC.bridge`` is None).
+ventricles, as ``@uvc`` does for an input surface without a separate base. This is the documented
+default for valve meshes, a recorded choice and not a fallback: ``info["base_from_valves"]`` is
+True and nothing is warned. The bridges of the valve variant come with Task 11 (``UVC.bridge`` is
+None).
 """
 
 from __future__ import annotations
@@ -118,8 +120,9 @@ def compute(
         ``t_sept``, ``septum_seed``, ``petsc_options``); ``info`` the choices made and the
         fallbacks taken (JSON-able): ``septum_method`` (and ``septum_fallback``), ``septum_empty``,
         ``apex_method``, ``apex``, the apex and geodesic entries of `apicobasal.z`,
-        ``junction_fallback``, the ``rv_interface_*`` counts and ``base_from_valves``. Every
-        fallback also logs one warning (rank 0, logger ``cardiac_coordinates``).
+        ``junction_fallback``, the ``rv_interface_*`` counts and ``base_from_valves`` (True when
+        all valve facets are the base: a recorded choice, no warning). Every fallback also logs
+        one warning (rank 0, logger ``cardiac_coordinates``).
 
     Raises
     ------

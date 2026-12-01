@@ -1,0 +1,46 @@
+# Reference comparison with Cobiveco's `@uvc`
+
+The same-mesh check of `cardiac_coordinates.uvc.compute` against the MATLAB class `@uvc` of Cobiveco
+(Bayer et al. 2018, `third-party/cobiveco-matlab/@uvc`), run in Octave. The Octave container is the
+`octave` service of the paper repository's devcontainer (`environment/octave/`, container
+`cardiac-octave`). Both codes get the same inputs: the same markers, septum and apex.
+
+| file | what it does |
+|---|---|
+| `export_inputs.py MESH_FOLDER OUT` | our septum and apex, then `OUT/heart.vtu` and `OUT/heart_for_UVC.vtp` with `@uvc`'s point classes: 1 base (all valve facets on a valve mesh), 2 epicardium, 3 LV endocardium, 4 RV endocardium (free wall), 5 the apex (one vertex), 6 RV septum |
+| `run_uvc.sh OUT` | rewrites the inputs uncompressed (VTK 9.1 in the Octave image), runs `@uvc` with `docker exec`, writes `OUT/result/result.vtu` (`tv`, `tm`, `ab`, `rt`, `rtSin`, `rtCos`) |
+| `compare_all.py --work DIR --out FILE` | all meshes: `uvc.compute`, export, `run_uvc.sh`, `compare.uvc_error_stats`; `--archive` packs the reference asset |
+
+`DIR` must be a folder both containers see (under `/home/paper`). `run_uvc.sh` finds the paper
+repository's `uncompress_vtk.py` in `/home/paper/environment/octave/` (override with
+`UNCOMPRESS_VTK`).
+
+## Reproduce
+
+```bash
+export CARDIAC_COORDINATES_DATA=/home/paper/data/large/patients   # the CobivecoX zip (or download)
+python3 scripts/uvc_reference/compare_all.py --work /home/paper/uvc_work \
+    --out docs/results/uvc_reference.json --archive /home/paper/uvc_work/uvc_reference.tar.gz
+```
+
+The meshes are `geo1` (Cobiveco's example; its own septum, class 6, and its own apex), `biv_fine`
+(the pinned `biv_fine.msh` of release `test-data-v1`), `ukb_mean` (the UKB mean shape, 5 mm) and
+the ten CobivecoX patients. Octave takes 15 s (geo1) to 3 minutes (the patients) per mesh. The
+statistics (`docs/results/uvc_reference.json`) and what they show are in `docs/uvc.md`.
+
+## The asset of the slow test
+
+`tests/reference/test_uvc_reference.py` compares with `@uvc`'s results, which it does not run:
+`uvc_reference.tar.gz` holds, per mesh, `<mesh>.vtu`: the vertices of `@uvc`'s `result.vtu` and its
+point data `tv`, `tm`, `ab`, `rt` (float32, no cells). It is released as `test-data-v2`; its URL,
+size and sha256 are pinned in `tests/conftest.py`.
+
+```bash
+gh release create test-data-v2 /home/paper/.superpowers/sdd/2026-12-01-uvc/assets/uvc_reference.tar.gz \
+    --repo ComputationalPhysiology/cardiac-coordinates --prerelease \
+    --title "Test data v2: @uvc reference results" \
+    --notes "Outputs of Cobiveco's @uvc (Octave 8.4) on geo1, biv_fine, the UKB mean shape and the 10 CobivecoX patients, for tests/reference/test_uvc_reference.py. Made by scripts/uvc_reference/compare_all.py --archive."
+```
+
+The test downloads it once to `~/.cache/cardiac-coordinates/`. Without it the test is skipped
+locally and fails on CI (`CI` set).

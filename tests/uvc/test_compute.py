@@ -1,5 +1,4 @@
 import json
-import logging
 import subprocess
 import sys
 
@@ -47,7 +46,10 @@ def _by_coords(c, f):
 
 
 def _all(c):
-    return {k: _by_coords(c, f) for k, f in {**c.fields(), **{"laplace/" + k: f for k, f in c.laplace.items()}}.items()}
+    return {
+        k: _by_coords(c, f)
+        for k, f in {**c.fields(), **{"laplace/" + k: f for k, f in c.laplace.items()}}.items()
+    }
 
 
 FIXTURES = ["biv_fine", "geo1"]
@@ -148,9 +150,34 @@ def test_validation_precedes_every_solve(biv_fine, monkeypatch):
         compute(mesh, ffun, markers, names={"rv_septum": "NOPE"})
 
 
-def test_options_record_the_inputs(biv_fine, monkeypatch):
-    """names, a given apex and the septum options are recorded in options (a stub for the
-    solves: only the bookkeeping is under test)."""
+def test_options_record_the_inputs(biv_fine, request):
+    """The options of a full run are recorded in ``UVC.options``: names, a given apex, the septum
+    method, seed and threshold."""
+    mesh, ffun, markers = biv_fine
+    apex = _compute("biv_fine", request).apex  # a vertex: given, it is used as it is
+    seed = [0.0, 1.0, 2.0]
+    c = compute(
+        mesh,
+        ffun,
+        markers,
+        names={"lv_endo": "LV_ENDO"},
+        apex=apex,
+        septum_seed=seed,
+        t_sept=0.03,
+    )
+    assert c.options["names"] == {"lv_endo": "LV_ENDO"}
+    assert c.options["apex_given"] is True
+    assert c.options["apex"] == [float(v) for v in apex]
+    assert c.options["septum_method"] == "laplace"
+    assert c.options["septum_seed"] == seed
+    assert c.options["t_sept"] == 0.03
+    assert c.info["apex_method"] == "user"
+    json.dumps(c.options)  # JSON-able, as it is saved
+
+
+def test_septum_options_reach_the_septum_step(biv_fine, monkeypatch):
+    """The septum method, seed and threshold are passed on to `rv_septum` (a stub for the solves:
+    only the bookkeeping is under test)."""
     import sys as _sys
 
     mod = _sys.modules["cardiac_coordinates.uvc.compute"]
@@ -305,6 +332,8 @@ def test_degree_2_mesh_equals_degree_1_on_the_vertices(biv_fine_pinned_pair):
     p1, p2 = a["phi"][1], b["phi"][1]
     d["phi"] = _circular(p1, p2)
     flipped = (np.abs(p1) == np.pi / 2) != (np.abs(p2) == np.pi / 2)
+    # this cap is itself the regression guard: the masked vertices are the only ones allowed to
+    # differ by more than the bounds below, so a growing set (measured: 2) fails here
     assert flipped.sum() <= 4, flipped.sum()
     bounds = {"z": 1.5e-3, "rho": 3e-2, "nu": 0.0, "phi": 0.06, "phi_sin": 0.06, "phi_cos": 0.06}
     for k in NAMES:
