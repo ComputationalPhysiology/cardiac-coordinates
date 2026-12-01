@@ -22,3 +22,4 @@ Bayer 2018)"), Copyright (c) 2021 Steffen Schuler, KIT, licensed under Apache-2.
 header comment and are changed (ported to Python/dolfinx):
 
 - src/cardiac_coordinates/uvc/split.py (computeTransventricular.m, splitMesh.m)
+- src/cardiac_coordinates/uvc/transmural.py (computeTransmural.m)
