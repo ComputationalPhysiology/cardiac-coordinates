@@ -28,7 +28,8 @@ class UVC(CardiacCoordinates):
       ``phi`` rotational, ``nu`` ventricle (-1 LV, +1 RV), ``phi_sin`` and ``phi_cos`` the sine
       and cosine of ``phi``.
     - ``bridge``: when ``compute`` cut valve bridges off (``bridges=...``, else None): 0
-      ventricles, 1 LV bridge, 2 RV bridge (not implemented yet); all 0 after a failed cut.
+      ventricles, 1 LV bridge, 2 RV bridge (a vertex on both bridges is 2); 0 on a bridge whose
+      cut failed.
     - ``septum_facets``: the RV septum: the facets of ``mesh`` owned by this rank (local indices).
     - ``apex``: the apex used, a point (3,).
     - ``info``: what the computation did, JSON-able: the fallbacks taken and the numbers that

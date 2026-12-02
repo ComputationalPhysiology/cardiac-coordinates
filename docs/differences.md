@@ -541,10 +541,10 @@ unless it says otherwise. None of these choices is presented as Bayer's.
   septum (`septum_seed`) then. A region of less than 10 % or more than 70 % of the RV endocardium warns and
   falls back to the Laplace septum. The opt-in's default `T_SEPT` is 0.005, measured on geo1, not the
   paper's 0.05.
-- **Valve meshes: the LV valve bridge by default.** `compute` cuts off the LV valve bridge of Bayer
-  2018 §2.9.2 on a mesh with MV and AV (below); `@uvc` has no bridges and takes all valve facets as the
-  base, which `bridges=()` reproduces (recorded in `info["base_from_valves"]`; the reference comparison
-  runs so). The RV valves stay base until the RV bridge is implemented.
+- **Valve meshes: the valve bridges by default.** `compute` cuts off the LV and the RV valve bridge of
+  Bayer 2018 §2.9.2 on a mesh with MV and AV, TV and PV (below); `@uvc` has no bridges and takes all
+  valve facets as the base, which `bridges=()` reproduces (recorded in `info["base_from_valves"]`; the
+  reference comparison runs so).
 - **No remeshing.** `@uvc` takes the LV and the RV from the isoline of the first Laplace solution with
   its mesh splitting; here the split cuts the input mesh: a cell is LV (RV) only if all its vertices have the
   first Laplace solution below (at least) 0.51 (`vtkThreshold` on points), each side keeps its largest
@@ -567,9 +567,11 @@ unless it says otherwise. None of these choices is presented as Bayer's.
 The paper places a ring by hand around the base of each bridge; z in the bridge is 1.0 on the ring
 touching the free wall and 1.25 on the ring touching the septum, φ is −π on the mitral and +π on the
 aortic side, and the bridge values replace the ventricle's (z > 1 only in the bridges). There is no
-code to compare with (`@uvc` has no bridges), so these rules are ours (`uvc.bridges`; LV bridge only).
-On a mesh with MV and AV the LV bridge is on by default (author's decision); `bridges=()` gives `@uvc`'s
-base (all valve facets), and the reference comparison with `@uvc` runs so.
+code to compare with (`@uvc` has no bridges), so these rules are ours (`uvc.bridges`). They are the same
+for the LV bridge (MV-AV) and the RV bridge (TV-PV); below, the LV is described and the RV differences
+are listed at the end. On a mesh with valves the bridges whose valves are present are on by default
+(author's decision); `bridges=()` gives `@uvc`'s base (all valve facets), and the reference comparison
+with `@uvc` runs so.
 
 - **The bridge** is the CobivecoX LV cut (`bridges.split_bridge`, the same cut `split_bridges` makes),
   with Cobiveco's transventricular field, heart axes and septal volume as inputs (the cells with a
@@ -635,6 +637,23 @@ base (all valve facets), and the reference comparison with `@uvc` runs so.
 
   On fresh gmsh meshes of the UKB mean shape at 3 mm the start search failed on about one BiV mesh in
   ten, and on none of 15 LV-only meshes.
+- **The RV bridge** follows the same rules with the TV as inflow (φ = −π) and the PV as outflow valve
+  (φ = +π); the author's "the outflow valve belongs to the bridge" holds for the PV as for the AV, so
+  the bridge is grown by the PV collar. Where the RV differs:
+  - ν = +1 and `UVC.bridge` = 2 on it; ρ in the bridge is 0 on the RV endocardium (RV_ENDO and
+    RV_SEPTUM), 1 on EPI and BASE, the ventricle's RV ρ on the ring.
+  - The septal surface is the RV septum and the RV side of the LV/RV interface (the boundary of the
+    RV submesh inside the mesh). Each alone picks the same septal face on all 21 meshes measured; the
+    margins are wide (1.2 to 3.6 mm against 11 to 29 mm, [UVC](uvc.md#rv-bridge)).
+  - The ventricles' base with both bridges is the two rings and the MV and TV vertices outside the
+    bridges. A failed cut falls back for its own bridge only: its valve facets join the base, the other
+    bridge is unaffected.
+  - **The bridges may touch** (not in the paper, whose hand-placed rings keep them apart). They never
+    share a cell on the meshes measured, but the LV bridge's AV collar can reach the RV cut on the
+    epicardium between the aortic and the pulmonary root (0 to 4 vertices on UKB meshes, 1 on one of ten
+    patients). Such a vertex is on both rings and takes the RV bridge's values (z, φ, ρ, ν,
+    `UVC.bridge` = 2), counted in `info["bridges_shared_vertices"]`. If the bridges ever shared a cell,
+    the RV bridge would fall back.
 
 ### UKB meshes
 

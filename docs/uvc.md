@@ -155,18 +155,22 @@ vertex, with the measured values in its comments.
 
 ## Valve bridges
 
-On a mesh with MV and AV, `compute` cuts off the LV valve bridge of Bayer et al. (2018, §2.9.2: the
-wall between the mitral and the aortic valve, with the aortic root) by default and gives it its own z,
-φ and ρ: z = 1.0 on the ring touching the free wall and 1.25 on the ring touching the septum, φ = −π on
-the mitral and +π on the aortic side, so z > 1 only in the bridge. `bridges=()` keeps all valve facets
-as the base, as `@uvc` does; the reference comparison above runs so. The rings are not placed by hand as
-in the paper: they are the two cut faces of the CobivecoX cut (the septal one is the one nearer the
-septal surface), and the bridge is grown by a one-cell collar around the AV, so that every AV vertex
-belongs to it. The rules, and why a rule per vertex does not work, are in
+On a mesh with the four valves, `compute` cuts off both valve bridges of Bayer et al. (2018, §2.9.2)
+by default: the LV bridge (the wall between the mitral and the aortic valve, with the aortic root,
+`UVC.bridge` = 1) and the RV bridge (the wall between the tricuspid and the pulmonary valve, with the
+RV outflow tract, `UVC.bridge` = 2). Each gets its own z, φ and ρ: z = 1.0 on the ring touching the
+free wall and 1.25 on the ring touching the septum, φ = −π on the mitral / tricuspid and +π on the
+aortic / pulmonary side, so z > 1 only in the bridges. `bridges=()` keeps all valve facets as the base,
+as `@uvc` does; the reference comparison above runs so. `bridges=("lv",)` or `("rv",)` cuts one bridge
+only. The rings are not placed by hand as in the paper: they are the two cut faces of the CobivecoX
+cut (the septal one is the one nearer the septal surface), and each bridge is grown by a one-cell
+collar around its outflow valve (AV, PV), so that every outflow vertex belongs to it. The rules, and
+why a rule per vertex does not work, are in
 [Differences](differences.md#valve-bridges-bayer-2018-292-rings-from-the-cobivecox-cut).
 There is no reference to compare with (`@uvc` has no bridges); the checks are the values the paper
 states, continuity at the free-wall ring, robustness and rank independence (`tests/uvc/test_bridges.py`).
-The RV bridge is not implemented yet.
+
+### LV bridge
 
 **The cut succeeded on all ten CobivecoX patients, on 17 of 20 fresh UKB mean shapes at 3 mm (BiV) and
 on all 15 UKB LV-only meshes tried (3 and 5 mm). On every mesh it cut:**
@@ -220,3 +224,70 @@ calls septal (further along its left-right axis) on all ten. What the table show
   3.7e-3 in z (a fresh UKB mesh).
 - **Ranks.** On 1, 2 and 3 ranks the bridge, its rings and its counts are identical. z differs from the
   serial run by at most 4.0e-10 and φ by 1.0e-9 (UKB mean shape, 3 mm).
+
+The table above was measured with the LV bridge alone; with both bridges the LV bridge is the same
+(the same cut and collar on all 21 meshes below).
+
+### RV bridge
+
+**The RV cut succeeded on all ten CobivecoX patients and on all 11 UKB mean shapes at 3 mm tried (the
+cached mesh and ten fresh ones; the LV cut failed on two of them, and the RV bridge was built there
+alone). On every mesh:**
+
+- **z** spans exactly [1, 1.25] in the bridge, with the ring values exact, and z stays at most 1
+  (+1e-10) off the bridges.
+- **φ** is exactly −π on the bridge's TV vertices and +π on every PV vertex.
+- **ρ** in the bridge spans [0, 1]; ν = +1 on it.
+- **The two cut faces** are told apart by a wide margin: their mean distances to the septal surface
+  are 1.2 to 2.0 mm against 11.0 to 19.5 mm on the patients and 3.0 to 3.6 mm against 26 to 29 mm on
+  the UKB meshes. Every cut surface is in exactly two parts with no island.
+
+| mesh | bridge vertices: cut, with collar | ring: septal / free wall / collar | mean distance to the septum, septal / free-wall face (mm) | PV vertices in the bridge: cut, with collar | TV vertices in the bridge | free-wall ring: max z jump on an edge |
+|---|---|---|---|---|---|---|
+| CHD0017001 | 2716, 3051 | 199 / 203 / 128 | 1.2 / 13.3 | 126, 294 of 294 | 123 of 483 | 0.030 |
+| CHD0033401 | 4742, 5300 | 175 / 230 / 216 | 1.3 / 19.5 | 185, 478 of 478 | 142 of 466 | 0.011 |
+| CHD1055302 | 3545, 3811 | 280 / 220 / 99 | 2.0 / 13.9 | 102, 228 of 228 | 132 of 500 | 0.024 |
+| CHD3568301 | 4605, 4988 | 254 / 275 / 158 | 1.9 / 16.6 | 151, 356 of 356 | 167 of 599 | 0.023 |
+| CHD3667101 | 2313, 2714 | 229 / 165 / 146 | 1.8 / 11.0 | 151, 356 of 356 | 97 of 313 | 0.044 |
+| CHD4918401 | 2126, 2368 | 162 / 151 / 106 | 1.9 / 11.4 | 93, 212 of 212 | 102 of 353 | 0.036 |
+| CHD5287101 | 2848, 3180 | 202 / 197 / 126 | 1.9 / 14.9 | 140, 307 of 307 | 142 of 550 | 0.018 |
+| CHD5762701 | 3966, 4385 | 238 / 249 / 173 | 1.9 / 13.1 | 164, 376 of 376 | 132 of 414 | 0.025 |
+| CHD7552902 | 5223, 5584 | 191 / 261 / 154 | 1.7 / 18.0 | 150, 321 of 321 | 146 of 539 | 0.023 |
+| CHD9100701 | 2840, 3094 | 293 / 218 / 114 | 1.8 / 12.6 | 103, 219 of 219 | 150 of 558 | 0.034 |
+| UKB mean, 3 mm (one mesh) | 676, 757 | 71 / 65 / 55 | 3.3 / 27.5 | 29, 53 of 53 | 28 of 78 | 0.046 |
+| UKB mean, 3 mm (10 fresh meshes) | 581 to 693, 671 to 778 | 57 to 70 / 60 to 72 / 45 to 63 | 3.0 to 3.6 / 26.2 to 28.9 | 26 to 33, all 53 to 57 | 26 to 29 of 76 to 80 | 0.030 to 0.051 |
+
+What the table shows:
+
+- **The RV bridge is large on the patients.** Its cut takes 2 100 to 5 200 vertices (1.2 to 3.5 times
+  the LV bridge): the CobivecoX RV cut runs from the tricuspid to the pulmonary valve across the RV
+  outflow tract. On the patients 730 to 1 920 of its vertices are on BASE, its outer wall, and ρ = 1
+  there.
+- **The PV collar** brings the whole PV rim into the bridge; the cut alone holds 39 to 58 % of it
+  (as for the AV). It adds 7 to 17 % to the bridge's vertices.
+- **The septal surface** is the RV septum with the RV side of the LV/RV interface, as for the LV bridge.
+  Either alone picks the same face on every mesh: with the RV septum alone the margins are the same as
+  with both (1.2 to 2.0 against 10.9 to 19.4 mm), with the interface alone they are smaller but still
+  clear (4.0 to 7.6 against 11.0 to 19.6 mm on the patients).
+- **The free-wall ring is continuous.** z is 1 on it from both sides, and no edge from it jumps by more
+  than 0.044 on the patients and 0.051 on the UKB meshes (median below 0.01). The septal face steps
+  from about 1 to 1.25 (median edge jump 0.25), as in the paper.
+- **Ranks.** With both bridges, on 1, 2 and 3 ranks the bridges, rings, counts and `UVC.bridge` are
+  identical; z differs from the serial run by at most 8.0e-10, φ by 1.0e-9 and ρ by 3.8e-10 (UKB mean
+  shape, 3 mm).
+- **Clipping** of the RV bridge's z and φ is at most 1.8e-3 and 2.1e-3 (UKB) and 1.0e-4 and 1.4e-6
+  (patients).
+
+**The two bridges share no cell, but they may touch.** The LV bridge's AV collar can reach the RV cut on
+the epicardium between the aortic and the pulmonary root: 0 to 4 shared vertices on the UKB meshes (2 on
+the cached one), 1 on CHD0017001 and none on the other nine patients. A shared vertex is on both rings
+and on the ventricles' base; it takes the RV bridge's values (z, φ, ρ, ν = +1, `UVC.bridge` = 2), so
+the LV bridge's one cell at that vertex joins its own values to the RV bridge's there (on the UKB mesh
+z 1.14 against 1.25, φ π against −0.7 to −1.0). `info["bridges_shared_vertices"]` counts them.
+Bridges that share a cell would fall back for the RV (never seen).
+
+**Fallback per bridge.** When one cut fails, `compute` warns once, records the reason in
+`info["bridge_fallback"]["lv"]` or `["rv"]`, and keeps that bridge's valve facets in the base; the other
+bridge is built as if it were alone (a forced RV failure gives the result of `bridges=("lv",)` exactly).
+The ventricles' base with both bridges is the two rings and the MV and TV vertices outside the bridges;
+the AV and PV belong to the bridges.
