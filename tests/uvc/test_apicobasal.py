@@ -143,14 +143,29 @@ def test_geo1_cobiveco_apex_is_its_own_apex(geo1, geo1_apex, request):
 def test_geo1_geodesic_as_uvc(request):
     """``@uvc`` in Octave (2026-12-01) on geo1 with the point classes of this package's inputs
     (the base and RV free wall as `split._dirichlet_dofs`): its epicardial apex vertex and the
-    length of its geodesic (148 points, the same polyline to 1.4e-12)."""
-    V, ffun, b, septum, s, apex, r, info = _z("geo1", request)
+    length of its geodesic (148 points, the same polyline to 1.4e-12). ``@uvc`` runs one
+    fast-marching front per base vertex: ``fronts="per_source"`` (the default is one front)."""
+    V, ffun, b, septum, s, apex, _, _ = _z("geo1", request)
+    info: dict = {}
+    r = _apicobasal(V, ffun, b, s, apex, septum, None, info, fronts="per_source")
     assert np.array_equal(r.epi_apex, [-25.3513, -5.21246, -43.0144])
     assert not np.array_equal(r.epi_apex, apex)
     assert len(r.path_points) == 148
     assert abs(info["geodesic_length"] - 107.92132788941029) < 1e-9
     assert info["apex_vertex_excluded"] is True
     assert "geodesic_incomplete" not in info and "apex_far_from_surface" not in info
+
+
+def test_single_front_is_the_default_and_differs_little_from_uvc(request):
+    """The default z is the true distance to the base (one front); ``@uvc``'s one front per base
+    vertex gives the same z to 0.0086 at most (report 2026-12-01; geo1 measured 4.8e-3) but not
+    exactly."""
+    V, ffun, b, septum, s, apex, r, info = _z("geo1", request)
+    zz, _ = z(V, ffun, b, s, apex, septum_facets=septum)
+    assert np.array_equal(zz.x.array, r.z.x.array)
+    zp, _ = z(V, ffun, b, s, apex, septum_facets=septum, fronts="per_source")
+    d = V.mesh.comm.allreduce(float(np.abs(zz.x.array - zp.x.array).max()), op=MPI.MAX)
+    assert 1e-4 < d < 9e-3, d
 
 
 def test_apex_far_from_the_surface_warns(request, caplog):

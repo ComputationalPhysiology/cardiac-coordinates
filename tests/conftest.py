@@ -137,7 +137,7 @@ def _pinned_meshes_archive():
 
 
 # The results of Cobiveco's ``@uvc`` (Octave) on geo1, biv_fine and the ten CobivecoX patients (the
-# UKB mean shape has no UVC from either code, so it is not in it), made by
+# UKB mean shape is not in it: its 3 mm run is in docs/results only), made by
 # scripts/uvc_reference/compare_all.py --archive: per mesh ``<mesh>.npz`` with the point data tv
 # (uint8), tm, ab, rt (float32) of ``@uvc``'s result.vtu in the vertex order of the mesh
 # (``mesh.geometry.x``), and ``points_sha256``, the sha256 of those vertices (float64 bytes).
@@ -151,7 +151,7 @@ UVC_REFERENCE_SHA256 = "f12171a5a7e75ba74bea4b49c4e0c4b327419d1b4d0c9bb057009487
 
 @pytest.fixture(scope="session")
 def uvc_reference(tmp_path_factory):
-    """Folder with the ``@uvc`` reference results ``<mesh>.vtu`` (`UVC_REFERENCE_URL`). Rank 0
+    """Folder with the ``@uvc`` reference results ``<mesh>.npz`` (`UVC_REFERENCE_URL`). Rank 0
     fetches and unpacks it and broadcasts the folder or the error, so that every rank skips (or
     fails on CI, ``CI`` set) alike."""
     import tarfile
@@ -224,13 +224,10 @@ def reference_zip():
         pytest.skip(f"CobivecoX data not available: {e}")
 
 
-@pytest.fixture(scope="session")
-def ukb_mean_geo(request, tmp_path_factory):
-    """The UKB mean shape (ED) with outflow tracts and valves, generated once with
-    cardiac-geometriesx and ukb-atlas at its default size (``char_length`` 5 mm, mean edge length
-    4.8 mm) and cached in the pytest cache: (geometry, folder); the folder also holds ukb-atlas's
-    ``landmarks_ED.json``. (At 10 mm, h 6.0 mm, the CobivecoX bridge paths find no start vertex
-    connected to the other valve: the wall is about one cell thick; docs/differences.md.)"""
+def _ukb_mean_geometry(request, tmp_path_factory, char_length):
+    """The UKB mean shape (ED) meshed at ``char_length`` mm with cardiac-geometriesx and ukb-atlas,
+    generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``):
+    (geometry, folder); the folder also holds ukb-atlas's ``landmarks_ED.json``."""
     cg_mesh = pytest.importorskip("cardiac_geometries.mesh")
     try:
         import ukb.cli  # noqa: F401
@@ -245,17 +242,37 @@ def ukb_mean_geo(request, tmp_path_factory):
     outdir = None
     if comm.rank == 0:
         try:
-            outdir = str(request.config.cache.mkdir("ukb_mean_ed_5"))
+            outdir = str(request.config.cache.mkdir(f"ukb_mean_ed_{char_length:g}"))
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
     outdir = comm.bcast(outdir, root=0)
     reuse = os.path.isfile(os.path.join(outdir, "info.json"))
-    kwargs = dict(char_length_max=5.0, char_length_min=5.0, create_fibers=False, comm=comm)
+    kwargs = dict(
+        char_length_max=char_length, char_length_min=char_length, create_fibers=False, comm=comm
+    )
     try:
         geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
     except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh
         geo = cg_mesh.ukb(outdir, reuse_mesh=False, **kwargs)
     return geo, outdir
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_geo(request, tmp_path_factory):
+    """The UKB mean shape (ED) with outflow tracts and valves at its default size
+    (``char_length`` 5 mm, mean edge length 4.8 mm): (geometry, folder), see
+    `_ukb_mean_geometry`. (At 10 mm, h 6.0 mm, the CobivecoX bridge paths find no start vertex
+    connected to the other valve: the wall is about one cell thick; docs/differences.md.)"""
+    return _ukb_mean_geometry(request, tmp_path_factory, 5.0)
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_3mm(request, tmp_path_factory):
+    """The UKB mean shape at ``char_length`` 3 mm (about 10 000 vertices, h 3.3 mm): the size at
+    which the UVC runs (it needs at most 3.5 mm, docs/uvc.md). ``(mesh, ffun, markers)``."""
+    geo, _ = _ukb_mean_geometry(request, tmp_path_factory, 3.0)
+    markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+    return geo.mesh, geo.ffun, markers
 
 
 @pytest.fixture(scope="session")

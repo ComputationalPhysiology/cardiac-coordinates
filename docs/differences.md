@@ -23,6 +23,8 @@ of our choices is presented as the authors'.
   regions; per cell, with the level ends of the authors' script ([Regions](#regions)).
 - **Files.** One VTKHDF file per result, with the metadata in an HDF5 group next to the VTKHDF data
   ([Files](#files)).
+- **UVC.** The paper (Bayer 2018) over Cobiveco's `@uvc` for z (one front), the junction split (two
+  large pieces) and ρ at the apex vertex; `@uvc` kept for the rest ([UVC](#uvc)).
 
 ## The code vs the papers and comments
 
@@ -447,3 +449,108 @@ documented in `examples/README_AHA_parcellation.md`), not part of the package. T
 - `levels="short-axis"` (planes perpendicular to the long axis, the same fractions of the
   apex-to-base extent of the ventricles) is this package's option, for comparisons with image-based
   AHA segmentations; the sectors still come from `rt`.
+
+
+## UVC
+
+`cardiac_coordinates.uvc` implements the Universal Ventricular Coordinates of Bayer et al. (2018)
+and is ported from Cobiveco's MATLAB class `@uvc` (`third-party/cobiveco-matlab/@uvc`, Schuler, KIT).
+The order of authority is the paper, then `@uvc`. Where the two differ the author decided case by
+case (2026-12-01), after a study that ran both versions on 12 meshes (geo1, biv_fine, the ten
+CobivecoX patients) and the UKB mean shape at several sizes; the numbers below are from it
+([Reference comparison](uvc.md)). "Effect" is the difference between the two versions on our code
+unless it says otherwise. None of these choices is presented as Bayer's.
+
+### Where we follow the paper rather than `@uvc`
+
+- **z: one front, not one per base vertex** (paper §2.4, "the shortest geodesic distance from the apex
+  to the base"). `@uvc` runs one fast-marching front per base vertex, a discretisation artefact with no
+  robustness benefit found. Effect: z differs by a median of 4e-5 to 3e-3, at most 0.0086 (0.012 on one
+  vertex of CHD4918401, against `@uvc`); φ and ρ are unchanged. `compute(z_fronts="per_source")` is
+  `@uvc`'s version.
+- **Junction split in two large pieces.** The paper does not say how the junction curve is cut into
+  its anterior and posterior part. `@uvc` cuts a curve in one piece by a threshold loop and any curve in
+  several pieces by a PCA plane through its point of lowest z Laplace. That point is one of 3 to 5 ties
+  (the z Laplace is 0 on the apex band) and `@uvc` takes the first in VTK's cell order, which no
+  partition-independent rule reproduces. The apex vertex (class 5) cuts the curve in two, and the two
+  pieces are the anterior and posterior half: so when exactly two pieces are large (each more than a
+  quarter of the curve's points) we take them (`info["junction_split"]`: `pieces`), tie-free; otherwise
+  the PCA plane (`pca`, one warning, `info["junction_fallback"]`), and for a curve in one piece the
+  threshold loop (`threshold`). Effect: on the meshes where `@uvc` takes the plane for two pieces, φ
+  differs from `@uvc` over the sector between the two cuts (biv_fine 44 % of vertices above 0.1,
+  CHD5287101 0.6 %, UKB mean 3 mm 3 %, up to π; CHD0033401 and CHD4918401 agree to 1e-5). It removes the
+  tie there. The PCA plane keeps it on CHD1055302 and CHD9100701 (5 000 vertices above 0.1).
+- **ρ = 1 at the apex vertex of the RV.** When the apex is a mesh vertex `@uvc` makes it class 5 and
+  leaves it free in the RV transmural solve (its RV epicardium is class 2 only), so ρ there is 0.84 on
+  geo1 and 1.06 on biv_fine. The vertex is epicardial: ρ = 1 as in the paper. Effect: one vertex (0.16 on
+  geo1, 0.061 on biv_fine); none on the patients, whose apex is not a vertex.
+
+### Where we keep `@uvc` although the paper reads differently or is silent
+
+- **The RV ±π/2 sets are split by the sign of the LV's second Laplace solution** (`@uvc`); the paper
+  puts +π/2 at the anterior and −π/2 at the posterior surface of the junction without saying how they
+  are found (our reading, anterior/posterior of the apex along the heart's anterior-posterior axis,
+  moves 0 to 47 interface vertices and φ on 0 to 33 % of the vertices, up to π). `@uvc`'s version uses
+  the LV's own convention on the same junction and ties the LV and RV together.
+- **The epicardial part of the ±π/2.5 and ±π/2 sets is the RV-septum surface** (`@uvc`, class 6: the
+  epicardial face of the junction); the paper's "epicardial nodes between the junction boundaries" also
+  admits free-wall nodes. The sets differ by 72 to 1783 nodes (5 to 50 % of a set), φ above 0.1 on 1 to
+  12 % of the vertices; z and ρ are unchanged.
+- **The septal/free-wall cut of the first zero surface is a PCA-projected apical line** (`@uvc`). The
+  paper cuts "at the LV-RV apical boundary shown in Fig. 2A", the same band without the projection; the
+  cut sets are 24 to 63 points and φ differs above 0.1 on 0 to 2.2 % of the vertices. The paper's band is
+  simpler but no more robust (both fail on UKB 4 to 5 mm).
+- **ν is 0/1 internally with the threshold 0.51** (Fig. 1 of the paper and `@uvc`); the paper's text
+  says ν = ±1 and a threshold of 0.5 ("≤ 0.5"). The two thresholds differ only on vertices with
+  0.5 < u ≤ 0.51 (3 to 438 vertices, 0.07 to 0.2 %), but those move ρ by up to 1 on 0.2 to 1.5 % of the
+  vertices and φ by up to π. The public ν is ±1 as in the paper.
+- **The geodesic starts at the epicardial apex point of the RV, and a vertex at the given apex is
+  skipped** (`@uvc`: that vertex is class 5, not RV epicardium, by an accident of the classing; the paper
+  uses the apex point itself). It matters only when the apex is a mesh vertex (geo1, biv_fine): z then
+  differs by up to 0.12 on 96 % and 20 % of the vertices. The case is recorded
+  (`info["apex_vertex_excluded"]`).
+- **Ties are broken by the lowest canonical vertex id**, where `@uvc` takes the first in VTK's cell order
+  (the order of the cells of the exported file, which does not depend on the order of the vertices but
+  no partition-independent rule reproduces it). The input-index rule matches `@uvc` on 3 of 9 tie cases
+  and the canonical id on 2 of 9: no better. Effect: the remaining PCA ties (CHD1055302, CHD9100701:
+  about 5 000 vertices above 0.1) and the equal-distance ties of the nearest-vertex fill (single ρ
+  vertices, up to 0.16; 7 of 7 traced).
+- **z is not made monotone**: `@uvc`'s table is the distinct sampled Laplace values with the distance
+  where each first occurs; it is monotone on all 17 tables measured, so no correction is needed.
+
+### Where our code differs from `@uvc` for its own reasons
+
+- **The RV septum.** Without an `RV_SEPTUM` marker the septum is the RV endocardial facets whose
+  Cobiveco ridge Laplace value is above 0.5 (default, `septum_method="laplace"`). Bayer's region growing
+  (§2.2, `septum_method="normals"`) is opt-in. The paper's threshold of 0.05 for "the dot product of
+  neighbouring normals" is read as 1 − n·n′ and leaks over 99 % of geo1's RV endocardium (Jaccard 0.28
+  with `@uvc`'s septum); with 0.005 from a seed inside the septum it gives Jaccard 0.957, and the Laplace
+  default 0.952 with no seed. The opt-in's default seed (the RV endocardial vertex nearest the LV
+  endocardium) can sit on the basal rim, where the region grows over the base: give a point inside the
+  septum (`septum_seed`) then. A region of less than 10 % or more than 70 % of the RV endocardium warns and
+  falls back to the Laplace septum. The opt-in's default `T_SEPT` is 0.005, measured on geo1, not the
+  paper's 0.05.
+- **Valve meshes: all valve facets are the base.** As `@uvc` does, until the valve bridges of Bayer 2018
+  §2.9.2 are implemented (the LV bridge first: the UKB LV-only meshes need it); the wall between the
+  inflow and outflow valve is then treated as ordinary wall. Recorded in `info["base_from_valves"]`.
+- **No remeshing.** `@uvc` takes the LV and the RV from the isoline of the first Laplace solution with
+  its mesh splitting; here the split cuts the input mesh: a cell is LV or RV by the mean of the solution
+  over its vertices, and the two submeshes meet one cell layer from the isoline (the class-0 interface
+  triangles). The ±π/2 values on the RV side are taken from the nearest LV vertex of that layer, as `@uvc`
+  does with `vtkMapPointIds`. ν, the split, agrees with `@uvc` on every vertex of the 13 meshes.
+- **Fallbacks.** Where `@uvc` raises we warn once, use a fallback and record it: the PCA plane when the
+  threshold loop never splits a curve; a geodesic that stops above the base is continued along vertices
+  (`info["geodesic_incomplete"]`). z outside `@uvc`'s padded table is clamped to [0, 1] where `interp1`
+  gives NaN (2 to 6 vertices on four patients). The geodesic points lie on surface edges and are not
+  re-located on the surface (`@uvc`'s re-location drops 3 points on geo1): z differs by at most 5e-4 from
+  that.
+- **Single-vertex ρ and φ outliers** of the reference comparison are equal-distance ties (above) and the
+  apex vertex (ρ); 19 RV vertices of φ per mesh at most are not traced (their ±π/2 set differs; the
+  likely cause is a lap2 value within the solver noise of 0).
+
+### UKB meshes
+
+UKB mean shapes need `char_length` at most 3.5 mm (3 mm is safest): at 4 mm and coarser the septum has no
+interior vertex in the apical half, so the junction curve stops at z = 0.23 to 0.55 and the rotational
+step raises. Both `@uvc` and our code fail the same way; the rules were not changed to rescue 4 to 5 mm
+([UVC](uvc.md#ukb-mean-shape-char-length-at-most-35-mm)).

@@ -117,7 +117,11 @@ def _anterior_fraction(V, ffun, b, s, phi):
 def test_anterior_is_positive(name, request):
     V, ffun, b, septum, s, apex, out, info = _phi(name, request)
     ant, post = _anterior_fraction(V, ffun, b, s, out.phi)
-    assert ant > 0.95 and post > 0.95, (ant, post)
+    # measured 2026-12-01: geo1 1.0 / 1.0; biv_fine 1.0 / 0.913 (the two pieces of its junction
+    # curves are the anterior and posterior half cut at the apex vertex, not the PCA plane the
+    # tests used before: the posterior third has 9 % of its vertices on the anterior side)
+    bound = {"geo1": 0.95, "biv_fine": 0.88}[name]
+    assert ant > bound and post > bound, (ant, post)
 
 
 @pytest.mark.parametrize("name", FIXTURES)
@@ -127,7 +131,31 @@ def test_info_records_the_junction_splits(name, request):
     assert set(fb) == {"epi", "endo"}
     assert all(isinstance(v, bool) for v in fb.values())
     assert set(info.get("junction_fallback_reason", {})) == {k for k, v in fb.items() if v}
+    sp = info["junction_split"]
+    assert set(sp) == {"epi", "endo"} and set(sp.values()) <= {"threshold", "pieces", "pca"}
+    assert all((sp[k] == "pca") == fb[k] for k in sp)  # only the PCA plane is a fallback
     json.dumps(info)
+
+
+def test_biv_fine_junction_curves_are_split_in_two_pieces(request, caplog):
+    """biv_fine: the apex vertex cuts each junction curve into its anterior and posterior half
+    (two large pieces): no PCA fallback, no warning (2 pieces each, measured 2026-12-01)."""
+    *_, info = _phi("biv_fine", request)
+    assert info["junction_split"] == {"epi": "pieces", "endo": "pieces"}
+    assert info["junction_fallback"] == {"epi": False, "endo": False}
+    assert "junction_fallback_reason" not in info
+
+
+def test_two_pieces_needs_exactly_two_large_ones():
+    """Large: more than a quarter of the points. Two large pieces (the two largest, in order)
+    are the parts; one, three or none are not."""
+    a, b, c, d = (np.arange(n) + 100 * i for i, n in enumerate((10, 9, 2, 1)))
+    assert [p.tolist() for p in rotational._two_pieces([a, b, c, d])] == [a.tolist(), b.tolist()]
+    assert rotational._two_pieces([a, c, d]) is None  # one large piece
+    big = [np.arange(5) + 10 * i for i in range(3)]
+    assert rotational._two_pieces(big) is None  # three large pieces
+    assert rotational._two_pieces([a, np.arange(5)]) is not None
+    assert rotational._two_pieces([np.arange(8), np.arange(4), np.arange(4)]) is None
 
 
 def test_geo1_junctions_split_by_the_threshold_loop(request):
@@ -161,14 +189,15 @@ def test_forced_fallback_warns_once_and_keeps_anterior_positive(name, request, c
     """[RF 5] With the threshold loop made to fail, every junction curve takes the PCA-plane
     fallback: one warning (rank 0) per curve, recorded in info, anterior still phi > 0."""
     V, ffun, b, septum, s, apex, r, _ = _z(name, request)
-    # biv_fine falls back by itself (both curves are two pieces, so the threshold loop is not
-    # even tried: info["junction_fallback"] is all True without the monkeypatch), and the forced
-    # case changes nothing there; on geo1 the threshold loop is what is switched off
+    # geo1: the threshold loop is switched off; biv_fine: its curves are two large pieces, so the
+    # piece rule is switched off (the threshold loop is not tried for them)
     monkeypatch.setattr(rotational, "_threshold_split", lambda *a, **k: None)
+    monkeypatch.setattr(rotational, "_two_pieces", lambda *a, **k: None)
     info: dict = {}
     with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
         out = _rotational_lv(s, ffun, b, septum, r.laplace, apex, None, info)
     assert info["junction_fallback"] == {"epi": True, "endo": True}
+    assert info["junction_split"] == {"epi": "pca", "endo": "pca"}
     msgs = [m for m in caplog.messages if "fallback" in m]
     assert len(msgs) == (2 if MPI.COMM_WORLD.rank == 0 else 0), msgs
     assert any("epicardial" in m for m in msgs) or MPI.COMM_WORLD.rank != 0

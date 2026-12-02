@@ -84,6 +84,7 @@ def compute(
     septum_seed: Sequence[float] | np.ndarray | None = None,
     septum_method: SeptumMethod = "laplace",
     t_sept: float = T_SEPT,
+    z_fronts: str = "single",
     petsc_options: dict | None = None,
 ) -> UVC:
     """Compute the Universal Ventricular Coordinates of a biventricular mesh. Collective.
@@ -107,6 +108,10 @@ def compute(
         A point (3,) near the septum, the seed of ``septum_method="normals"`` (`septum.rv_septum`).
     septum_method, t_sept
         How the RV septum is found when there is no RV_SEPTUM marker (`septum.rv_septum`).
+    z_fronts
+        ``"single"`` (default): z measures the true shortest distance to the base (Bayer 2018 §2.4);
+        ``"per_source"``: ``@uvc``'s one fast-marching front per base vertex, which differs from it
+        by at most 0.0086 in z on the reference meshes (docs/differences.md).
     petsc_options
         PETSc options of every Laplace solve (default `solvers.default_petsc_options`).
 
@@ -117,10 +122,12 @@ def compute(
         Laplace solution) and ``lap1`` to ``lap4`` (the intermediate solutions of φ in the LV),
         the last four as functions on the whole mesh, 0 outside the LV submesh. ``options``
         records the inputs (``names``, ``apex_given`` and ``apex``, ``septum_method``,
-        ``t_sept``, ``septum_seed``, ``petsc_options``); ``info`` the choices made and the
+        ``t_sept``, ``septum_seed``, ``z_fronts``, ``petsc_options``); ``info`` the choices made and
+        the
         fallbacks taken (JSON-able): ``septum_method`` (and ``septum_fallback``), ``septum_empty``,
         ``apex_method``, ``apex``, the apex and geodesic entries of `apicobasal.z`,
-        ``junction_fallback``, the ``rv_interface_*`` counts and ``base_from_valves`` (True when
+        ``junction_split`` (per curve: ``threshold``, ``pieces`` or ``pca``), ``junction_fallback``,
+        the ``rv_interface_*`` counts and ``base_from_valves`` (True when
         all valve facets are the base: a recorded choice, no warning). Every fallback also logs
         one warning (rank 0, logger ``cardiac_coordinates``).
 
@@ -128,8 +135,9 @@ def compute(
     ------
     ValueError
         For missing, misnamed or partial markers, an unknown ``septum_method``, a ``t_sept`` that
-        is not positive or an ``apex`` or ``septum_seed`` that is not a finite point: checked
-        before any solve, on every rank. Also, from the steps, for a mesh whose septum is so thin
+        is not positive, a ``z_fronts`` other than the two, or an ``apex`` or ``septum_seed`` that
+        is not a finite point: checked before any solve, on every rank. Also, from the steps, for a
+        mesh whose septum is so thin
         that the LV has no interface inside the mesh (no junction curves, such as a one-cell-thick
         septum), and the other cases named in `rotational` and `apicobasal` (on every rank).
     """
@@ -143,6 +151,8 @@ def compute(
         raise ValueError(f"septum_method must be 'laplace' or 'normals', got {septum_method!r}")
     if not t_sept > 0.0:
         raise ValueError(f"t_sept must be positive, got {t_sept}")
+    if z_fronts not in ("single", "per_source"):
+        raise ValueError(f"z_fronts must be 'single' or 'per_source', got {z_fronts!r}")
 
     info: dict[str, Any] = {"base_from_valves": b.base is None}
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
@@ -150,7 +160,9 @@ def compute(
     s = split(V, ffun, b, septum, petsc_options, info)
     rho_f = rho(s, ffun, b, septum, petsc_options)
     apex_used = apex_point(V, ffun, b, apex_p, petsc_options, info)
-    z_f, z_laplace = z(V, ffun, b, s, apex_used, petsc_options, info, septum_facets=septum)
+    z_f, z_laplace = z(
+        V, ffun, b, s, apex_used, petsc_options, info, septum_facets=septum, fronts=z_fronts
+    )
     rot = _rotational_lv(s, ffun, b, septum, z_laplace, apex_used, petsc_options, info)
     phi_rv_values = phi_rv(s, rot, petsc_options, info)
     phi_values = fill(s, rot.phi, phi_rv_values)
@@ -177,6 +189,7 @@ def compute(
             "septum_method": septum_method,
             "t_sept": float(t_sept),
             "septum_seed": None if seed_p is None else [float(v) for v in seed_p],
+            "z_fronts": z_fronts,
             "petsc_options": None if petsc_options is None else dict(petsc_options),
         },
         version=__version__,

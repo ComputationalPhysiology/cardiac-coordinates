@@ -23,9 +23,12 @@ python3 scripts/uvc_reference/compare_all.py --work /home/paper/uvc_work \
     --out docs/results/uvc_reference.json --archive /home/paper/uvc_work/uvc_reference.tar.gz
 ```
 
+Re-running only our side (after a change of `compute`'s defaults) keeps `@uvc`'s earlier results with
+`--reuse` (no Octave, no `--archive`: the asset holds `@uvc`'s results and does not change).
+
 The meshes are `geo1` (Cobiveco's example; its own septum, class 6, and its own apex), `biv_fine`
-(the pinned `biv_fine.msh` of release `test-data-v1`), `ukb_mean` (the UKB mean shape, 5 mm; neither
-code gives a UVC for it, so it is recorded as a failure and is not in the asset) and the ten
+(the pinned `biv_fine.msh` of release `test-data-v1`), `ukb_mean` (the UKB mean shape at 3 mm; 5 mm has no UVC from
+either code, docs/uvc.md; it is not in the asset) and the ten
 CobivecoX patients. Octave takes 15 s (geo1) to 3 minutes (the patients) per mesh. The
 statistics (`docs/results/uvc_reference.json`) and what they show are in `docs/uvc.md`.
 

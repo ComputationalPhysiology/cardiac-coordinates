@@ -53,16 +53,16 @@ def load(name: str, work: Path):
             t.extractall(folder, filter="data")
         geo = utils.gmsh2dolfin(comm=COMM, msh_file=folder / "biv_fine.msh")
         return geo.mesh, geo.ffun, conftest._facet_markers(geo), None
-    if name == "ukb_mean":  # as the `ukb_mean_geo` fixture
+    if name == "ukb_mean":  # as the `ukb_mean_3mm` fixture: 3 mm (5 mm has no UVC, docs/uvc.md)
         from cardiac_geometries import mesh as cg_mesh
 
-        folder = work / "_ukb_mean_ed_5"
+        folder = work / "_ukb_mean_ed_3"
         reuse = (folder / "info.json").is_file()
         geo = cg_mesh.ukb(
             folder,
             reuse_mesh=reuse,
-            char_length_max=5.0,
-            char_length_min=5.0,
+            char_length_max=3.0,
+            char_length_min=3.0,
             create_fibers=False,
             comm=COMM,
         )

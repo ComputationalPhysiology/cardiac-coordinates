@@ -1,107 +1,150 @@
 # Universal Ventricular Coordinates (UVC)
 
-(The method, its options and the differences from the paper are written with Task 13; this page
-has the reference comparison.)
+(The method and its options are written with Task 13; this page has the reference comparison, the
+mesh size UKB meshes need, and the list of differences is in [Differences](differences.md#uvc).)
 
 ## Reference comparison
 
 `cardiac_coordinates.uvc.compute` follows the UVC of Bayer et al. (2018) as Cobiveco's MATLAB class
-`@uvc` implements it. We compare with `@uvc` itself, run in Octave 8.4
-(`scripts/uvc_reference/`, README there), on the same mesh with the same inputs: our markers, our
-detected septum (geo1: `@uvc`'s own class 6 septum) and our apex, written as `@uvc`'s point
-classes (1 base, 2 epicardium, 3 LV endocardium, 4 RV free wall, 5 the apex vertex, 6 septum; on
-valve meshes every valve facet is class 1, as `@uvc` does). Meshes: Cobiveco's example `geo1`, the
-pinned `biv_fine` ellipsoid, and the ten CobivecoX patients (valve meshes, the valves taken as the
-base): 12 meshes. The UKB mean shape (5 mm, 3 645 vertices), a 13th, has no UVC from either code; see below.
+`@uvc` implements it, except where the paper and `@uvc` differ and the author decided for the paper
+(z from one front, junction curves in two pieces; [Differences](differences.md#uvc)). We compare
+with `@uvc` itself, run in Octave 8.4 (`scripts/uvc_reference/`, README there), on the same mesh with
+the same inputs: our markers, our detected septum (geo1: `@uvc`'s own class 6 septum) and our apex,
+written as `@uvc`'s point classes (1 base, 2 epicardium, 3 LV endocardium, 4 RV free wall, 5 the apex
+vertex, 6 septum; on valve meshes every valve facet is class 1, as `@uvc` does). Meshes: Cobiveco's
+example `geo1`, the pinned `biv_fine` ellipsoid, and the ten CobivecoX patients (valve meshes, the
+valves taken as the base): 12 meshes, and the UKB mean shape at 3 mm, a 13th, which is not in the
+test asset (its `@uvc` run is in `docs/results/uvc_reference.json` only).
 
-**ν is identical on every vertex of the 12 meshes both codes run, and z and ρ agree to a median of
-1e-6 and 1e-9 with a handful of single-vertex outliers; φ agrees to 1e-5 in the LV (one vertex of
-CHD9100701 excepted) and, in the RV, but for at most 19 vertices per mesh, once the arbitrary choice
-that `@uvc` makes on four meshes is given to us.** The numbers are |ours − theirs| per vertex
-(φ as the angle difference, wrapped to [−π, π]; ν mapped to −1/+1); `junction fallback` is the
-curve that takes `@uvc`'s PCA-plane split (ours and `@uvc` report the same curves on all 12 meshes);
-"max at" is the distance of the vertex with the largest error from the apex or the septum, h the
-mean edge length. Serial run, 2026-12-01, `docs/results/uvc_reference.json` has the rest (bands of
-the distance to the septum and to the apex, counts above 1e-4 to 1e-1, per side).
+**ν is identical on every vertex of all 13 meshes. ρ agrees to a median of 1e-9 with a handful of
+single-vertex outliers. z agrees to 1e-4 to 3e-3 (median; at most 8.6e-3, and 1.17e-2 on one vertex of
+CHD4918401): the difference of the one-front distance we compute and `@uvc`'s one front per base
+vertex. φ agrees to 1e-5 in the LV on ten of the 12 meshes (CHD1055302 and CHD9100701 only when
+`@uvc`'s arbitrary tie is given to us, see below) and, in the RV, but for at most 19 vertices per
+mesh; on biv_fine and CHD5287101 (and ukb_mean at 3 mm) φ differs over the sector between our
+two-piece cut of the junction curve and `@uvc`'s PCA plane, by design.** The numbers are
+|ours − theirs| per vertex (φ as the angle difference, wrapped to [−π, π]; ν mapped to −1/+1);
+`junction split` is how each junction curve (epicardial / endocardial) was cut in anterior and
+posterior (`threshold` loop, two large `pieces`, or the `pca` plane that is `@uvc`'s fallback:
+`@uvc` takes the PCA plane wherever we take `pieces`); "max at" is the distance of the vertex with the
+largest error from the apex or the septum, h the mean edge length. Serial run, 2026-12-02 (`@uvc`
+results of 2026-12-01, unchanged), `docs/results/uvc_reference.json` has the rest (bands of the
+distance to the septum and to the apex, counts above 1e-4 to 1e-1, per side).
 
-| mesh | vertices | h | junction fallback | ν ≠ | z: median / p95 / max | max at | ρ: median / p95 / max | max at | φ: median / p95 / max | max at |
+| mesh | vertices | h | junction split | ν ≠ | z: median / p95 / max | max at | ρ: median / p95 / max | max at | φ: median / p95 / max | max at |
 |---|---|---|---|---|---|---|---|---|---|---|
-| geo1 | 61 885 | 1.69 | none | 0 | 4.9e-7 / 1.9e-5 / 8.7e-3 | 2.6h from the apex | 3.3e-9 / 3.5e-8 / 1.6e-1 | apex vertex | 4.6e-7 / 2.9e-6 / 3.4e-6 | interior |
-| biv_fine | 4 553 | 0.30 | epi, endo | 0 | 1.6e-7 / 4.8e-7 / 5.9e-7 | interior | 0 / 2.3e-8 / 6.1e-2 | apex vertex | 2.3e-2 / 4.8e-1 / 3.1 | 1.8h from the apex |
-| CHD0017001 | 158 497 | 1.28 | none | 0 | 1.3e-6 / 1.2e-5 / 1.2e-4 | interior | 7.4e-10 / 2.8e-8 / 8.9e-2 | 0.8h from the septum | 5.5e-7 / 5.0e-6 / 1.4 | 0.8h from the septum |
-| CHD0033401 | 180 965 | 1.28 | epi, endo | 0 | 3.7e-7 / 1.4e-5 / 7.4e-5 | interior | 4.5e-10 / 2.7e-8 / 1.5e-6 | 1.1h from the septum | 1.5e-3 / 3.1e-2 / 3.1 | 2.0h from the apex |
-| CHD1055302 | 138 815 | 1.27 | endo | 0 | 1.9e-6 / 7.3e-6 / 1.9e-4 | 2.9h from the apex | 0 / 2.8e-8 / 2.7e-7 | 1.0h from the septum | 9.7e-3 / 5.9e-2 / 3.1 | interior |
-| CHD3568301 | 230 301 | 1.29 | endo | 0 | 2.1e-6 / 1.1e-5 / 3.4e-5 | interior | 2.4e-9 / 4.5e-8 / 2.9e-2 | 1.2h from the septum | 2.6e-6 / 3.3e-3 / 1.5 | 1.1h from the septum |
-| CHD3667101 | 170 204 | 1.28 | endo | 0 | 1.5e-6 / 4.7e-6 / 6.4e-3 | apex vertex | 1.5e-9 / 2.7e-8 / 2.4e-5 | 1.0h from the septum | 6.6e-7 / 4.3e-6 / 6.1e-1 | 0.9h from the septum |
-| CHD4918401 | 123 301 | 1.27 | epi, endo | 0 | 7.9e-7 / 2.8e-6 / 9.3e-3 | 2.6h from the apex | 4.8e-12 / 2.8e-8 / 1.4e-2 | 1.0h from the septum | 8.3e-7 / 8.4e-6 / 9.2e-6 | interior |
-| CHD5287101 | 182 922 | 1.28 | epi | 0 | 1.9e-6 / 6.8e-6 / 3.0e-4 | 1.9h from the septum | 0 / 2.8e-8 / 2.5e-2 | 1.0h from the septum | 4.1e-6 / 1.7e-4 / 3.1 | 3.5h from the septum |
-| CHD5762701 | 146 658 | 1.27 | endo | 0 | 1.3e-6 / 8.4e-6 / 4.6e-4 | interior | 1.8e-10 / 3.4e-8 / 1.2e-6 | at the septum | 1.1e-6 / 9.5e-6 / 1.0e-5 | interior |
-| CHD7552902 | 176 694 | 1.28 | endo | 0 | 2.5e-6 / 9.1e-6 / 1.2e-4 | interior | 1.1e-9 / 5.1e-8 / 1.1e-1 | 0.9h from the septum | 7.9e-7 / 1.0e-5 / 1.1e-5 | interior |
-| CHD9100701 | 166 059 | 1.27 | endo | 0 | 1.5e-6 / 1.0e-5 / 4.7e-5 | 0.9h from the septum | 0 / 2.8e-8 / 2.5e-5 | 1.1h from the septum | 1.7e-2 / 8.1e-2 / 3.1 | 2.9h from the apex |
+| geo1 | 61 885 | 1.69 | threshold / threshold | 0 | 3.3e-03 / 4.7e-03 / 7.6e-03 | 2.6h from the apex | 3.3e-09 / 3.5e-08 / 1.6e-01 | apex vertex | 4.6e-07 / 2.9e-06 / 3.4e-06 | interior |
+| biv_fine | 4 553 | 0.30 | pieces / pieces | 0 | 2.9e-04 / 2.2e-03 / 3.0e-03 | 3.3h from the apex | 0 / 2.3e-08 / 6.1e-02 | apex vertex | 5.2e-02 / 9.0e-01 / 3.1e+00 | 0.8h from the apex |
+| ukb_mean (3 mm) | 9 834 | 3.34 | pieces / threshold | 0 | 1.6e-03 / 2.3e-03 / 2.5e-03 | 3.3h from the septum | 0 / 1.5e-08 / 2.3e-07 | interior | 1.1e-04 / 6.8e-02 / 3.1e+00 | 1.3h from the septum |
+| CHD0017001 | 158 497 | 1.28 | threshold / threshold | 0 | 1.4e-04 / 2.1e-04 / 2.3e-04 | interior | 7.4e-10 / 2.8e-08 / 8.9e-02 | 0.8h from the septum | 5.5e-07 / 5.0e-06 / 1.4e+00 | 0.8h from the septum |
+| CHD0033401 | 180 965 | 1.28 | pieces / pca | 0 | 5.2e-04 / 2.7e-03 / 8.6e-03 | 3.1h from the apex | 4.5e-10 / 2.7e-08 / 1.5e-06 | interior | 1.7e-06 / 1.4e-05 / 1.4e-05 | interior |
+| CHD1055302 | 138 815 | 1.27 | threshold / pca | 0 | 4.4e-04 / 1.3e-03 / 1.3e-03 | interior | 0 / 2.8e-08 / 2.7e-07 | interior | 9.7e-03 / 5.9e-02 / 3.1e+00 | 0.7h from the apex |
+| CHD3568301 | 230 301 | 1.29 | threshold / pca | 0 | 4.6e-05 / 3.8e-04 / 6.4e-04 | interior | 2.4e-09 / 4.5e-08 / 2.9e-02 | 1.2h from the septum | 2.6e-06 / 3.3e-03 / 1.5e+00 | 1.1h from the septum |
+| CHD3667101 | 170 204 | 1.28 | threshold / pca | 0 | 1.9e-03 / 3.0e-03 / 5.8e-03 | apex vertex | 1.5e-09 / 2.7e-08 / 2.4e-05 | interior | 6.6e-07 / 4.3e-06 / 6.1e-01 | 0.9h from the septum |
+| CHD4918401 | 123 301 | 1.27 | pieces / pca | 0 | 2.1e-03 / 4.1e-03 / 1.2e-02 | 2.6h from the apex | 4.8e-12 / 2.8e-08 / 1.4e-02 | 1.0h from the septum | 8.3e-07 / 8.4e-06 / 9.2e-06 | interior |
+| CHD5287101 | 182 922 | 1.28 | pieces / threshold | 0 | 7.4e-04 / 3.5e-03 / 4.0e-03 | interior | 0 / 2.8e-08 / 2.5e-02 | 1.0h from the septum | 6.2e-03 / 2.7e-02 / 3.1e+00 | 2.7h from the apex |
+| CHD5762701 | 146 658 | 1.27 | threshold / pca | 0 | 6.5e-04 / 1.2e-03 / 1.4e-03 | interior | 1.8e-10 / 3.4e-08 / 1.2e-06 | interior | 1.1e-06 / 9.5e-06 / 1.0e-05 | interior |
+| CHD7552902 | 176 694 | 1.28 | threshold / pca | 0 | 1.2e-04 / 1.0e-03 / 1.3e-03 | interior | 1.1e-09 / 5.1e-08 / 1.1e-01 | 0.9h from the septum | 7.9e-07 / 1.0e-05 / 1.1e-05 | interior |
+| CHD9100701 | 166 059 | 1.27 | threshold / pca | 0 | 8.3e-04 / 3.4e-03 / 4.2e-03 | interior | 0 / 2.8e-08 / 2.5e-05 | interior | 1.7e-02 / 8.1e-02 / 3.1e+00 | 3.6h from the apex |
 
-### z and ρ: the bulk agrees to the solver tolerance, the outliers are single vertices
+### z: one front, a smooth difference
+
+`@uvc` runs one fast-marching front per base vertex; we run one front from all base vertices (the
+true shortest distance, Bayer 2018 §2.4). The geodesic length differs slightly, so z is rescaled
+by a nearly constant factor: a median of 1e-4 to 3e-3 and a 99th percentile of at most 5e-3 on every
+mesh, at most 8.6e-3 but for one vertex (CHD4918401, 1.17e-2, 2.6h from the apex). The reference test
+checks z of the default run against these numbers and, in a second run with `z_fronts="per_source"`
+(`@uvc`'s fronts), against the old tight bounds: median 2.9e-6, 95th percentile 2.3e-5, 99th
+percentile 3.4e-4. The few vertices of that run above 1e-3 are within 4.1h of the apex: `@uvc`
+samples 8.5e-17 where the Laplace solution is 0 at the apex band, which adds an entry to its
+interpolation table (geo1 8.7e-3, CHD4918401 9.3e-3, CHD3667101 6.4e-3). `@uvc`'s z is NaN at 2 to 6
+vertices on four patients (outside its interpolation table); ours is clamped and finite; they are
+left out of the statistics and counted (`n_nan`).
+
+### ρ: the bulk agrees to the solver tolerance, the outliers are single vertices
 
 Away from the septum and the apex vertex, ρ agrees to 1.2e-6 at most (beyond 4h of the septum, all
-12 meshes). z differs by a median of at most 2.9e-6 and a 95th percentile of at most 2.3e-5 in
-every band of the distance to the septum. The outliers are few and have a cause:
+12 meshes). The outliers:
 
 - **ρ at the apex vertex** (geo1 0.16: 1.0 against 0.84; biv_fine 0.061: 1.0 against 1.06).
   `@uvc` gives the class 5 apex vertex no value in the RV transmural solve (its RV epicardium is
   class 2 only, `computeTransmural.m`), so the vertex is free there and solved, even beyond 1.
   We give it the epicardial value 1, as the paper's apex is an epicardial point.
 - **ρ at one vertex next to the septum** on five patients (CHD0017001 0.089, CHD7552902 0.11,
-  CHD3568301 0.029, CHD5287101 0.025, CHD4918401 0.014; 0.8 to 1.2h from the septal surface, not on
-  the surface). Not traced further; at most 2 vertices per mesh are above 1e-2.
-- **z near the apex** (geo1 8.7e-3, CHD4918401 9.3e-3, CHD3667101 6.4e-3 at the apex vertex):
-  `@uvc` samples 8.5e-17 where the Laplace solution is 0 at the apex band and that adds an entry to
-  its interpolation table (Task 6 on geo1). Every vertex above 1e-3 on any mesh is within 4.1h of
-  the apex (the farthest are two on CHD3667101: 4.3e-3 at 4.0h and 2.5e-3 at 4.1h). Elsewhere z is
-  within 4.6e-4: `@uvc`'s barycentric re-location of the geodesic drops a point. At most 6 vertices
-  per mesh are above 1e-3.
-- **`@uvc`'s z is NaN** at 2 to 6 vertices on four patients (outside its interpolation table, where
-  `interp1` gives NaN); ours is clamped to the table and finite. They are left out of the
-  statistics and counted (`n_nan`).
+  CHD3568301 0.029, CHD5287101 0.025, CHD4918401 0.014; 0.8 to 1.2h from the septal surface). These
+  are exact equal-distance ties in the nearest-vertex fill of the vertices outside their side's
+  submesh (7 of 7 traced); at most 2 vertices per mesh are above 1e-2.
 
-### φ: where the junction curve falls apart, `@uvc` depends on the order of its points
+### φ: the junction curve, and `@uvc`'s tie
 
-When the epicardial or endocardial junction curve is not one connected curve, `@uvc` splits it by
-the plane through its point of lowest z Laplace. On the apex band the z Laplace is exactly 0, so
-the curve has 3 to 5 such points; `@uvc` takes the first in its own point order, we take the lowest
-canonical id (the result must not depend on the number of ranks). The plane, and with it the
-anterior/posterior parts, the sets of lap1 and φ, differ. Forcing `@uvc`'s choice on our side
-(`tests/reference/test_uvc_reference.py`, `APEX_TIE`) makes φ agree:
+The junction curves are cut in an anterior and a posterior part. A curve in one piece is cut by a
+threshold loop, as in `@uvc`. A curve in several pieces is cut by `@uvc` with the plane through its
+point of lowest z Laplace. We split it into its two large pieces when exactly two are large (the
+apex vertex cuts the curve into its anterior and posterior half) and take `@uvc`'s plane only
+otherwise. Why: on the apex band the z Laplace is exactly 0, so the plane's point is the first of 3
+to 5 ties in `@uvc`'s own point order (the order of VTK's cells; no partition-independent rule
+reproduces it), while the two pieces are tie-free.
 
-| mesh | φ median / p95 / max, ours' own choice | with `@uvc`'s choice |
+The consequence is in the table. Where a curve is split in two pieces φ moves away from `@uvc`'s
+over the sector between the two cuts: biv_fine 2014 vertices above 0.1 of 4553, CHD5287101 1089
+of 182 922, ukb_mean at 3 mm 327 of 9 834 (up to π); on CHD0033401 and CHD4918401 the two cuts
+are the same to 1e-5. With `@uvc`'s plane and tie forced on our side (the test's second run) φ agrees
+again to 1e-5 on these meshes (biv_fine 1.6e-6 max, CHD0033401 1.4e-5).
+
+Where a curve still takes the PCA plane the tie still matters: CHD1055302 and CHD9100701 differ from
+`@uvc` on 2796 and 5157 vertices (up to π) with our choice (the lowest canonical id). Forcing
+`@uvc`'s point on our side makes φ agree there:
+
+| mesh | φ median / p95 / max, ours' own choice | with `@uvc`'s choice (test only) |
 |---|---|---|
-| biv_fine | 2.3e-2 / 4.8e-1 / 3.1 | 3.5e-7 / 1.2e-6 / 1.6e-6 |
-| CHD0033401 | 1.5e-3 / 3.1e-2 / 3.1 | 1.7e-6 / 1.4e-5 / 1.4e-5 |
 | CHD1055302 | 9.7e-3 / 5.9e-2 / 3.1 | 2.1e-7 / 3.3e-6 / 0.47 (one RV vertex) |
 | CHD9100701 | 1.7e-2 / 8.1e-2 / 3.1 | 1.0e-6 / 8.3e-4 / 3.1 (6 RV vertices above 0.1) |
 
-On the other eight meshes either no curve takes the fallback (geo1, CHD0017001), or the tie does
-not change the split (CHD3568301, CHD3667101, CHD4918401, CHD5287101, CHD5762701, CHD7552902),
-and φ in the LV agrees to 1e-5. In the RV a few vertices (up to 19 per mesh, CHD3568301) are in
-the other ±π/2 set, which moves φ by about 1e-3 elsewhere in the RV (CHD3568301 p95 3.3e-3,
-CHD9100701 p95 8.3e-4 with the tie forced). We did not trace these further; a vertex whose lap2 is
-within the solver noise (1e-6) of 0 is the likely cause. The bound in the test is the count of
-vertices above 0.1 (`PHI` in the test).
+The with-tie numbers are test-only (`tests/reference/test_uvc_reference.py`, `DEFAULT_TIE` and
+`APEX_TIE`); `compute` does not take `@uvc`'s point. The other meshes that take the PCA plane do
+not depend on the tie (CHD0033401's endocardial curve, CHD3568301, CHD3667101, CHD4918401,
+CHD5762701, CHD7552902), and φ in the LV agrees to 1e-5. In the RV a few vertices (up to 19 per
+mesh, CHD3568301) are in the other ±π/2 set, which moves φ by about 1e-3 elsewhere in the RV
+(CHD3568301 p95 3.3e-3). Four of 23 traced are the same fill ties as for ρ; the rest are not
+traced. The bound in the test is the count of vertices above 0.1 (`PHI`).
 
-The phi differences on biv_fine and three patients are therefore a property of `@uvc`'s tie
-break, not an error of one of the two codes: the split is arbitrary among equivalent points.
+### UKB mean shape: char_length at most 3.5 mm
 
-### Meshes that fail
+The UKB mean shape (ED, with valves) needs a mesh of `char_length` 3.5 mm (mean edge length 3.75
+mm) or finer; 3 mm (about 9 800 vertices, h 3.3 mm) is the safest. Coarser meshes have no septal interior
+vertex in the apical half, so the junction curve stops at z = 0.23 to 0.55 instead of 0 and never
+reaches the apex: the first zero surface is not cut in two by the apical line and the rotational
+step raises a `ValueError`. The sweep (ours and `@uvc` alike, `@uvc` fails in the same step):
 
-- **UKB mean shape (5 mm, 3 645 vertices):** `uvc.compute` raises `ValueError: UVC rotational:
-  fewer than 3 points for a PCA plane`, and `@uvc` fails on the same inputs (`error: normalVec(_,0):
-  subscripts must be either integers 1 to (2^63)-1 or logicals`, in its junction fallback). The
-  mesh has 138 vertices that are not on the surface, so the junction curves have too few points.
-  Both fail in the same step; nothing was changed to make it run. The mesh differs between
-  generations (gmsh): a second one gave `UVC rotational: the apical line does not cut the first zero
-  surface in two` from `compute`, the same limit. The test accepts either error.
+| char_length / h (mm) | vertices | `compute` | `@uvc` | lowest z on the junction | φ against `@uvc`, > 0.1 (old PCA rule) |
+|---|---|---|---|---|---|
+| 5 / 4.85 | 3 713 to 3 865 | fails (some meshes run through) | fails | 0.55 | |
+| 4.5 / 4.46 | 4 481 | fails | fails | 0.43 | |
+| 4 / 4.21 | 5 381 | fails | fails | 0.23 | |
+| 3.5 / 3.75 | 7 209 | runs | runs | 0.00 | 163 |
+| 3 / 3.34 | 9 834 | runs | runs | 0.00 | 0 |
+| 2.5 / 2.88 | 14 839 | runs | runs | 0.00 | 219 |
+| 2 / 2.39 | 24 674 | runs | runs | 0.00 | 0 |
+| 1.5 / 1.83 | 50 282 | runs | runs | 0.00 | 448 |
+
+(The sizes are from the investigation of 2026-12-01; the 5 mm mesh is not the same on every gmsh
+run, 3713 to 3865 vertices, so that one size sometimes runs through and cannot be a test.) The φ
+column is the old rule (PCA plane in both codes); the differences at 1.5, 2.5 and 3.5 mm are the
+tie. ν, z and ρ match `@uvc` at every size that runs (z ≤ 5e-4, ρ ≤ 0.023 with `@uvc`'s fronts).
+No change of the rules was found that rescues 4 to 5 mm (two pieces, the paper's apical band for
+the septal cut, both: all still fail, since the failure is upstream of the split). A junction
+defined from the faces between LV and RV cells rather than from interior vertices is the likely
+robust fix and is not done. The slow test runs `compute` on the 3 mm mesh and checks the ranges (gmsh's 3 mm mesh varies by a few
+vertices from run to run; ρ undershoots 0 by 0.005 to 0.066 on these meshes of poor tetrahedra, as `@uvc`'s
+does).
 
 ### Reproduce
 
 `scripts/uvc_reference/README.md` has the commands. Octave takes 15 s (geo1) to 3 minutes per mesh
 and `compute` 1 to 26 s. The slow test `tests/reference/test_uvc_reference.py` compares with the
-`@uvc` results stored in the release asset `test-data-v2` (16.1 MB, `uvc_reference.tar.gz`: per mesh the values `tv`, `tm`, `ab`, `rt` of `@uvc` in the mesh's vertex order, with a checksum of the vertices; the UKB mean shape is not in it) and
-sets z, ρ and φ bounds per mesh from the table above (about twice the measured value; outlier counts as measured) and checks the location of each outlier vertex, with the measured values in its comments.
+`@uvc` results stored in the release asset `test-data-v2` (16.1 MB, `uvc_reference.tar.gz`: per mesh
+the values `tv`, `tm`, `ab`, `rt` of `@uvc` in the mesh's vertex order, with a checksum of the
+vertices; the UKB mean shape is not in it) in two runs: the default (bounds per mesh from the table
+above, about twice the measured value; outlier counts as measured) and one with `@uvc`'s fronts, PCA
+plane and ties (the tight bounds of the first comparison). It checks the location of each outlier
+vertex, with the measured values in its comments.

@@ -103,11 +103,13 @@ def test_options_info_and_laplace(name, request):
     assert c.options["names"] == {}
     assert c.options["petsc_options"] is None
     assert "t_sept" in c.options
+    assert c.options["z_fronts"] == "single"
     info = c.info
     json.dumps(info)  # JSON-able
     assert info["septum_method"] == "laplace"
     assert info["apex_method"] == ("user" if name.startswith("geo1") else "cobiveco")
     assert set(info["junction_fallback"]) == {"epi", "endo"}
+    assert set(info["junction_split"]) == {"epi", "endo"}
     assert info["base_from_valves"] is False
     assert not c.info.get("septum_empty", False)
     assert c.markers["LV_ENDO"][0] > 0
@@ -142,6 +144,8 @@ def test_validation_precedes_every_solve(biv_fine, monkeypatch):
         compute(mesh, ffun, markers, septum_method="nope")
     with pytest.raises(ValueError, match="t_sept"):
         compute(mesh, ffun, markers, septum_method="normals", t_sept=-1.0)
+    with pytest.raises(ValueError, match="z_fronts"):
+        compute(mesh, ffun, markers, z_fronts="many")
     with pytest.raises(ValueError, match="apex"):
         compute(mesh, ffun, markers, apex=[0.0, np.nan, 0.0])
     with pytest.raises(ValueError, match="septum_seed"):
@@ -173,6 +177,19 @@ def test_options_record_the_inputs(biv_fine, request):
     assert c.options["t_sept"] == 0.03
     assert c.info["apex_method"] == "user"
     json.dumps(c.options)  # JSON-able, as it is saved
+
+
+def test_z_fronts_option_is_recorded_and_changes_z_a_little(biv_fine, request):
+    """``z_fronts="per_source"`` (``@uvc``'s fronts) is recorded in the options and gives a z that
+    differs from the default by less than 0.0086 (the largest difference on the reference meshes;
+    biv_fine measured 3e-3) but not by nothing."""
+    mesh, ffun, markers = biv_fine
+    c = _compute("biv_fine", request)
+    p = compute(mesh, ffun, markers, z_fronts="per_source")
+    assert p.options["z_fronts"] == "per_source"
+    d = mesh.comm.allreduce(float(np.abs(c.z.x.array - p.z.x.array).max()), op=MPI.MAX)
+    assert 1e-6 < d < 9e-3, d
+    assert np.array_equal(c.phi.x.array, p.phi.x.array)
 
 
 def test_septum_options_reach_the_septum_step(biv_fine, monkeypatch):
@@ -276,7 +293,7 @@ def test_same_on_any_number_of_ranks(name, request):
         d = np.abs(ga[k][1] - gb[k][1]).max()
         assert d < RANK_TOL, (k, d)
     assert np.array_equal(par.apex, ser.apex)
-    for k in ("septum_method", "apex_method", "junction_fallback"):
+    for k in ("septum_method", "apex_method", "junction_fallback", "junction_split"):
         assert par.info[k] == ser.info[k], k
     assert _gathered_septum_count(par) == _gathered_septum_count(ser)
 

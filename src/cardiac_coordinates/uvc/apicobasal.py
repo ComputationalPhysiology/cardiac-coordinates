@@ -20,9 +20,10 @@ valves, 2 epicardium, 3 LV endocardium, 4 RV free wall; the lowest class wins at
    the endocardial one (``@uvc``'s ``d1``, ``d2``, ``d3``).
 3. A Laplace solution with 0 on the apex nodes and 1 on the base (class 1).
 4. The shortest geodesic on the surface of the mesh (all exterior facets) from the base vertices
-   to the epicardial apex point (`geodesic.fast_marching` from every base vertex, then
-   `geodesic.trace_geodesic` from the apex point; the same method as ``@uvc``'s
-   ``perform_fast_marching_mesh`` and ``compute_geodesic_mesh(..., 'continuous')``). Where
+   to the epicardial apex point (`geodesic.fast_marching` from all base vertices as one front,
+   then `geodesic.trace_geodesic` from the apex point; ``@uvc``'s
+   ``perform_fast_marching_mesh`` and ``compute_geodesic_mesh(..., 'continuous')``, but with
+   one front per base vertex, which ``fronts="per_source"`` reproduces). Where
    ``@uvc``'s trace would stop above the base, `geodesic.trace_geodesic` steps on from a lower
    vertex; if it still ends above the base (or runs out of steps), the path is continued along
    vertices to the base (`geodesic.descend_on_vertices`), with one warning (rank 0) and
@@ -33,12 +34,15 @@ valves, 2 epicardium, 3 LV endocardium, 4 RV free wall; the lowest class wins at
    distance where it first occurs, MATLAB's ``unique``), padded with (-1e-10, -1e-10) and
    (1 + 1e-10, 1 + 1e-10) (``interp1``).
 
-Deviations from ``@uvc`` (same results up to round-off): the geodesic points lie on surface
-edges and the Laplace solution is interpolated along the edge, where ``@uvc`` locates each point
-on the surface again (``vtkBarycentricInterpMat``, which can miss points; those are dropped
-there, 3 on geo1). A base vertex inside the apex band (``@uvc``'s ``solveLaplace`` stops on such
-a duplicate) stays on the base: one warning (rank 0) and ``info["apex_band_on_base"]``. Outside
-the padded table (a Krylov value below -1e-10) z is clamped to [0, 1] where ``interp1`` gives NaN.
+Deviations from ``@uvc``: the distance to the base is the true single-front distance (Bayer 2018
+§2.4), where ``@uvc`` runs one front per base vertex; z differs by at most 0.0086
+(docs/differences.md). Otherwise the same results up to round-off: the geodesic points lie on
+surface edges and the Laplace solution is interpolated along the edge, where ``@uvc`` locates
+each point on the surface again (``vtkBarycentricInterpMat``, which can miss points; those are
+dropped there, 3 on geo1). A base vertex inside the apex band (``@uvc``'s ``solveLaplace`` stops
+on such a duplicate) stays on the base: one warning (rank 0) and
+``info["apex_band_on_base"]``. Outside the padded table (a Krylov value below -1e-10) z is
+clamped to [0, 1] where ``interp1`` gives NaN.
 An apex point farther than `APEX_FAR` mean edge lengths from the surface gets one warning and
 ``info["apex_far_from_surface"]`` (its distance).
 
@@ -85,24 +89,6 @@ PAD = 1e-10
 APEX_VERTEX_TOL = 1e-9
 #: an apex point farther than this many mean edge lengths from the surface gets a warning
 APEX_FAR = 3.0
-
-#: Private switches of the paper-versus-``@uvc`` investigation (Task 10), not an interface:
-#:
-#: - ``fronts``: `geodesic.fast_marching`'s ``fronts``, ``"per_source"`` (``@uvc``) or
-#:   ``"single"`` (the true distance to the base, Bayer 2018 "the shortest geodesic").
-#: - ``start``: the epicardial apex point, ``"uvc"`` (a vertex at the apex is skipped),
-#:   ``"include"`` (it is not skipped) or a point (the RV epicardial vertex nearest it).
-#: - ``start_radius``: 0 (one geodesic) or r: the table is the mean of the tables of the
-#:   geodesics from every RV epicardial vertex within r mean edge lengths of the start.
-#: - ``table``: ``"unique"`` (``@uvc``) or ``"cummax"`` (the distances made non-decreasing).
-_SWITCHES: dict[str, Any] = {
-    "fronts": "per_source",
-    "start": "uvc",
-    "start_radius": 0.0,
-    "table": "unique",
-}
-#: investigation: when a dict, `_apicobasal` records the geodesic tables in it
-_TRACE: dict[str, Any] | None = None
 
 
 def apex_point(
@@ -218,12 +204,6 @@ def _apex_vertices(
     ``epi``, ``lv_endo``, ``fw``: bool per local dof. Collective; the same on every rank."""
     x = dof_coordinates(V)
     at_apex = np.linalg.norm(x - apex, axis=1) < APEX_VERTEX_TOL * h
-    start = _SWITCHES["start"]
-    if isinstance(start, str) and start == "include":
-        at_apex = np.zeros_like(at_apex)
-    elif not isinstance(start, str):
-        at_apex = np.zeros_like(at_apex)
-        apex = np.asarray(start, dtype=float).reshape(3)
     excluded = bool(V.mesh.comm.allreduce(int(np.any(at_apex & epi & (split.side == 1)))))
     epi_apex = _nearest_of(V, canon, epi & (split.side == 1) & ~at_apex, apex, "RV epicardium")
     lv_apex = _nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")
@@ -246,12 +226,9 @@ def _table(laplace_path: np.ndarray, dist: np.ndarray) -> tuple[np.ndarray, np.n
     """The Laplace-to-distance table: the distinct sampled values (sorted) with the distance
     where each first occurs, padded at both ends (``@uvc``: ``unique``, then ``PAD``)."""
     ab, first = np.unique(laplace_path, return_index=True)
-    d = dist[first]
-    if _SWITCHES["table"] == "cummax":
-        d = np.maximum.accumulate(d)
     return (
         np.concatenate([[-PAD], ab, [1.0 + PAD]]),
-        np.concatenate([[-PAD], d, [1.0 + PAD]]),
+        np.concatenate([[-PAD], dist[first], [1.0 + PAD]]),
     )
 
 
@@ -281,6 +258,7 @@ def _apicobasal(
     septum_facets: np.ndarray | None,
     petsc_options: dict | None,
     info: dict[str, Any] | None,
+    fronts: str = "single",
 ) -> _Apicobasal:
     mesh = V.mesh
     comm = mesh.comm
@@ -338,7 +316,7 @@ def _apicobasal(
     if comm.rank == 0:
         try:  # an error here must reach every rank (they wait in the broadcast)
             d = geodesic.fast_marching(
-                surf.points, surf.triangles, np.flatnonzero(base_all), fronts=_SWITCHES["fronts"]
+                surf.points, surf.triangles, np.flatnonzero(base_all), fronts=fronts
             )
             if not np.isfinite(d[target]):
                 error = "the apex point is not connected to the base on the surface"
@@ -358,17 +336,7 @@ def _apicobasal(
                         error = "the geodesic does not reach the base"
         except Exception as e:  # pragma: no cover - a defect, reported on every rank
             error = f"the geodesic failed: {type(e).__name__}: {e}"
-    extra = []
-    if comm.rank == 0 and error is None and _SWITCHES["start_radius"] > 0.0:
-        rv_epi = _global_by_canon(V, canon, epi & (split.side == 1))[surf.canon]
-        near = np.linalg.norm(surf.points - epi_apex, axis=1) < _SWITCHES["start_radius"] * h
-        for t in np.flatnonzero(rv_epi & near):
-            if t != target and np.isfinite(d[t]):
-                p = geodesic.trace_geodesic(surf.points, surf.triangles, d, int(t))
-                if float(p.interpolate(d)[-1]) > 0.0:
-                    p = geodesic.descend_on_vertices(surf.triangles, d, p)
-                extra.append(p)
-    path, error, incomplete, extra = comm.bcast((path, error, incomplete, extra), root=0)
+    path, error, incomplete = comm.bcast((path, error, incomplete), root=0)
     if error is not None:
         raise ValueError(f"UVC apicobasal: {error}")
     assert path is not None
@@ -393,18 +361,6 @@ def _apicobasal(
     table = _table(lap_path, dist)
     out = dolfinx.fem.Function(V, name="z")
     out.x.array[:] = np.interp(lap.x.array, *table)
-    tables = [table]
-    for p in extra:  # investigation: the mean over the geodesics of several starts
-        q = p.interpolate(surf.points)
-        s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))])
-        tables.append(_table(p.interpolate(lap_surf), s / s[-1]))
-        out.x.array[:] += np.interp(lap.x.array, *tables[-1])
-    if extra:
-        out.x.array[:] /= len(tables)
-    if _TRACE is not None:
-        _TRACE["tables"] = tables
-        _TRACE["path_laplace"] = lap_path
-        _TRACE["path_distance"] = dist
     if info is not None:
         info["apex_epi"] = [float(v) for v in epi_apex]
         info["apex_vertex_excluded"] = excluded
@@ -436,6 +392,7 @@ def z(
     info: dict[str, Any] | None = None,
     *,
     septum_facets: np.ndarray | None = None,
+    fronts: str = "single",
 ) -> tuple[dolfinx.fem.Function, dolfinx.fem.Function]:
     """z and its Laplace solution (0 on the apex nodes, 1 on the base) as P1 functions on ``V``
     (owned and ghost values), see the module docstring. Collective.
@@ -443,7 +400,10 @@ def z(
     ``apex``: the apex point (3,), from `apex_point`. ``septum_facets``: the owned local facets of
     the RV septum (`septum.rv_septum`); the RV endocardial apex vertex is taken from the RV
     endocardium without them, as ``@uvc`` (class 4). Without them, from the whole RV
-    endocardium.
+    endocardium. ``fronts``: ``"single"`` (default), the distance to the base is one fast-marching
+    front from all base vertices (the shortest distance, Bayer 2018 §2.4); ``"per_source"``,
+    ``@uvc``'s one front per base vertex (`geodesic.fast_marching`; z differs by at most 0.0086
+    on the reference meshes).
 
     ``info`` (if given) gets ``"apex_epi"`` (the epicardial LV-RV apex vertex, ``[x, y, z]``),
     ``"apex_vertex_excluded"`` (whether a vertex at ``apex`` was skipped),
@@ -459,5 +419,5 @@ def z(
         vertex, or the apex point cannot be reached from the base on the surface (on every
         rank).
     """
-    r = _apicobasal(V, ffun, b, split, apex, septum_facets, petsc_options, info)
+    r = _apicobasal(V, ffun, b, split, apex, septum_facets, petsc_options, info, fronts)
     return r.z, r.laplace
