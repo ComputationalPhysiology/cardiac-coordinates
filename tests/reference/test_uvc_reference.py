@@ -128,7 +128,7 @@ Z = {
 RHO_SEPTUM_H = 1.3  # measured 0.8 to 1.2
 RHO = {
     "geo1": dict(n=1, max=0.32),  # 1 at the apex vertex, 0.16
-    "biv_fine": dict(n=1, max=0.12),  # 1 at the apex vertex, 6.1e-2
+    "biv_fine": dict(n=0, max=1.1e-6),  # 0, 5.1e-7
     "CHD0017001": dict(n=1, max=0.18),  # 1, 8.9e-2 (0.8 h)
     "CHD0033401": dict(n=0, max=3e-6),  # 0, 1.5e-6
     "CHD1055302": dict(n=0, max=6e-7),  # 0, 2.7e-7
@@ -359,6 +359,17 @@ def test_rho_bulk(stats, name):
 
 
 @pytest.mark.parametrize("name", MESHES)
+def test_rho_excursions(stats, name):
+    """rho leaves [0, 1] by the same amount in both codes before ours is clipped: to 1.3e-9 on the
+    ten patients (0.0015 to 0.28), 0 on geo1. On biv_fine only ``@uvc`` does, above 1 at the apex
+    vertex, which it leaves free in the RV (0.061), so there only the excursion below 0 is
+    compared. This keeps the clipping from hiding a difference."""
+    s = stats(name)
+    theirs = s["rho_clipped_uvc_below" if name == "biv_fine" else "rho_clipped_uvc"]
+    assert abs(s["rho_clipped"] - theirs) <= 1e-7, (s["rho_clipped"], theirs)
+
+
+@pytest.mark.parametrize("name", MESHES)
 def test_rho_outliers(stats, name):
     """rho: per mesh the number of vertices above 1e-2 and the maximum (`RHO`); each such vertex
     is the apex vertex (``@uvc`` leaves it free in the RV) or within `RHO_SEPTUM_H` mean edge
@@ -446,9 +457,9 @@ def test_ukb_mean_runs_at_3_mm(ukb_mean_3mm):
     tested here, since gmsh's mesh at 4 to 5 mm differs from run to run (3713 to 3865 vertices at
     5 mm, and some of those meshes run through). The mesh at 3 mm varies a little too (9834 and
     9908 vertices in two generations), so only ranges are checked, and the run must succeed on
-    both. Measured: z in [0, 1], rho down to -4.9e-3, -3.7e-2 and -6.6e-2 on three generations
-    (the discrete maximum principle does not hold on these meshes of poor tetrahedra; ``@uvc``
-    agrees with ours to 2.3e-7 on the 9834-vertex one), phi in [-pi, pi]."""
+    both. Measured: z in [0, 1], phi in [-pi, pi]; before it is clipped to [0, 1], rho leaves it at
+    a few vertices on 8 of 11 generations (down to -0.26; ``@uvc`` has the same values to 2e-7 on
+    two of them), so only the record of the clipping is checked."""
     if MPI.COMM_WORLD.size > 1:
         pytest.skip("serial comparison")
     mesh, ffun, markers = ukb_mean_3mm
@@ -457,10 +468,8 @@ def test_ukb_mean_runs_at_3_mm(ukb_mean_3mm):
     assert all(np.all(np.isfinite(f)) for f in (z, rho, phi))
     assert z.min() >= -1e-9 and z.max() <= 1.0 + 1e-9
     assert z.min() < 1e-9 and z.max() > 0.99
-    # rho: three generations undershot 0 by 4.9e-3, 3.7e-2 and 6.6e-2; 3e-4 of the vertices are
-    # below 0 on the 9834-vertex one (bound 2e-3), none is above 1 by more than 1e-6
-    assert rho.min() >= -0.2 and rho.max() <= 1.0 + 1e-6
-    assert np.mean(rho < 0) <= 2e-3, np.mean(rho < 0)
+    assert rho.min() >= 0.0 and rho.max() <= 1.0
+    assert c.info["rho_clipped"] < 0.5  # measured 0 to 0.26
     assert rho.max() > 0.99
     assert np.abs(phi).max() <= np.pi + 1e-9
     assert phi.max() > 3.0 and phi.min() < -3.0

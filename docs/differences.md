@@ -493,6 +493,10 @@ far our fields are from those of the original KCL/CARP pipeline on a published c
   `@uvc` over the sector between the two cuts (biv_fine 44 % of vertices above 0.1, CHD5287101 0.6 %,
   UKB mean 3 mm 3 %, up to π; CHD0033401 and CHD4918401 agree to 1e-5). It removes the tie there. The
   PCA plane keeps it on CHD1055302 and CHD9100701 (5 000 vertices above 0.1).
+- **ρ is clipped to [0, 1].** `@uvc` does not clip. Its Laplace solution, and ours, leaves [0, 1] at a few
+  vertices: by up to 0.26 on eleven UKB meshes at 3 mm (at most 4 vertices below 0 on each) and up to 0.28
+  on the ten CobivecoX patients, by the same amount in both codes (to 2e-7 and 1.3e-9).
+  `info["rho_clipped"]` has the largest change.
 - **ρ = 1 at the apex vertex of the RV.** When the apex is a mesh vertex `@uvc` makes it class 5 and
   leaves it free in the RV transmural solve (its RV epicardium is class 2 only), so ρ there is 0.84 on
   geo1 and 1.06 on biv_fine. The vertex is epicardial: ρ = 1 as in the paper. Effect: one vertex (0.16 on
@@ -605,9 +609,13 @@ with `@uvc` runs so.
   jumped by up to 0.25 and z overshot by 0.037. φ has −π on the bridge's MV vertices and +π on every AV
   vertex; the ring is free, and a vertex on both valves would be in neither set (none on the meshes
   measured). Both are clipped to their boundary values' range, because on obtuse tetrahedra the
-  discrete maximum principle fails (as it does for ρ, which is not clipped, as `@uvc`). The clipping is
+  discrete maximum principle fails (as for ρ, which is clipped on the whole mesh). The clipping is
   recorded in `info["bridges"]["lv"]` (`z_clipped`, `phi_clipped`); measured values are in
   [UVC](uvc.md#valve-bridges).
+- **A thin strip along the mitral annulus** can belong to the LV bridge on the free-wall side (163
+  vertices on CHD3667101, 161 on CHD0017001, z within 0.01 of 1). It is CobivecoX's: the first cutting
+  surface runs almost along the annulus there, inside its 1 mm band, and 157 and 159 of these vertices
+  are bridge (ab > 1) in the authors' result too. We keep it.
 - **The ventricle** keeps its UVC with the base = the whole ring and the valve rims outside the bridge.
   ρ and φ are computed as without the bridge, on the LV submesh that still holds the bridge cells, and
   are then replaced on the bridge:

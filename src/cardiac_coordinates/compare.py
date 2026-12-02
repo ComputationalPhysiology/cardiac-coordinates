@@ -311,7 +311,8 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
     statistics of ``|ours - theirs|`` as `error_stats`, over all vertices (``all``) and by band of
     the distance to the septum (``bands``, the vertices of the RV septum facets, in units of h:
     [0, 1/4), [1/4, 1), [1, 2), [2, 4), [4, inf)) and to the apex (``apex_bands``). ``nu`` is
-    compared as -1 (LV) / +1 (RV), ``@uvc``'s ``tv`` (0, 1) being mapped; ``phi`` as the angle
+    compared as -1 (LV) / +1 (RV), ``@uvc``'s ``tv`` (0, 1) being mapped; ``rho`` with ``@uvc``'s
+    clipped to [0, 1] as ours is; ``phi`` as the angle
     difference wrapped to [-pi, pi]. ``phi_lv`` and ``phi_rv`` are ``phi`` on the vertices of
     each side (by our ``nu``). Each field also has ``n_above``: the number of vertices with an
     error above 1e-4, 1e-3, 1e-2 and 1e-1, ``outliers``: the vertices (at most 50) above 1e-3 (z),
@@ -319,7 +320,9 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
     ``max_at``: the position of its largest error (``x``, ours, theirs, the distances to the septum
     and the apex in h). Vertices where either code gives NaN are left out of the statistics and
     counted in ``n_nan`` (per field). Also
-    ``n_nodes``, ``nu_mismatch`` (the vertices with another side), ``h``.
+    ``n_nodes``, ``nu_mismatch`` (the vertices with another side), ``h``, and the largest change by
+    the clipping of rho: ``rho_clipped`` (ours), ``rho_clipped_uvc`` and, below 0 only,
+    ``rho_clipped_uvc_below``.
 
     ``h`` is the mean edge length (`parallel.mean_edge_length`); the vertices of ``result_vtu``
     must be those of the mesh (`reference_values`); the file needs the points and the point data
@@ -344,6 +347,10 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
     ref = reference_values(x, Path(result_vtu), [t for _, t, _ in UVC_FIELDS.values()], h)
     theirs = {k: ref[t] for k, (_, t, _) in UVC_FIELDS.items()}
     theirs["nu"] = np.where(ref["tv"] > 0.5, 1.0, -1.0)
+    # ours is clipped to [0, 1] (``info["rho_clipped"]``), ``@uvc``'s is not
+    raw = np.asarray(theirs["rho"], dtype=float)
+    theirs["rho"] = np.clip(raw, 0.0, 1.0)
+    excursion = np.abs(raw - theirs["rho"])
 
     d_septum = cKDTree(septal).query(x)[0] if len(septal) else np.full(len(x), np.inf)
     d_apex = np.linalg.norm(x - np.asarray(ours.apex, dtype=float), axis=1)
@@ -378,6 +385,9 @@ def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
         "n_nodes": int(len(x)),
         "h": float(h),
         "nu_mismatch": int(np.sum(mine["nu"] != theirs["nu"])),
+        "rho_clipped": ours.info.get("rho_clipped"),
+        "rho_clipped_uvc": float(np.nanmax(excursion, initial=0.0)),
+        "rho_clipped_uvc_below": float(np.nanmax(-raw, initial=0.0)),
     }
     diffs = {}
     for k, (_, _, circular) in UVC_FIELDS.items():

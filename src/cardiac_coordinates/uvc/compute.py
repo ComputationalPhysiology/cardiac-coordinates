@@ -36,6 +36,8 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 
@@ -283,6 +285,11 @@ def compute(
         s_fill = dataclasses.replace(s, side=side, nu=_field(V, side.astype(float), "nu"))
         base = _bridge_base(V, ffun, b, list(brs.values()))
     rho_f = rho(s_fill, ffun, b, septum, petsc_options)
+    # the Laplace solutions can leave [0, 1] at a few vertices (``@uvc``'s do too)
+    raw = rho_f.x.array.copy()
+    rho_f.x.array[:] = np.clip(raw, 0.0, 1.0)
+    change = float(np.max(np.abs(raw - rho_f.x.array), initial=0.0))
+    info["rho_clipped"] = float(mesh.comm.allreduce(change, op=MPI.MAX))
     rho_vent = rho_f.x.array.copy()  # the ring values of each bridge's ρ solve
     for br in brs.values():
         on = br.vertices

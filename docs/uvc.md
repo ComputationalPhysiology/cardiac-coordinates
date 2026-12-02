@@ -125,6 +125,7 @@ base).
 | `geodesic_length`, `geodesic_points`, `geodesic_incomplete` | the geodesic of z; continued along vertices when its trace stopped above the base |
 | `junction_split` (per curve: `threshold`, `pieces` or `pca`), `junction_split_reason`, `junction_fallback`, `junction_fallback_reason` | how each junction curve was cut into its anterior and posterior part; `pca` is `@uvc`'s fallback plane, with a warning, and `junction_fallback_reason` says why it was needed |
 | `rv_interface_points`, `rv_interface_plus`, `rv_interface_minus`, `rv_interface_lap2_distance` | the RV's ±π/2 sets; the largest distance, in mean edge lengths, from an RV interface vertex to the LV vertex whose second Laplace value gives its sign |
+| `rho_clipped` | the largest change made by clipping ρ to [0, 1] |
 | `base_from_valves` | True when every valve facet is the base (no bridge) |
 | `bridges`, `bridges_shared_vertices`, `bridge_fallback` | per bridge: its counts and clipping; the vertices on both bridges; per bridge whose cut failed: why (its valves are then the base) |
 
@@ -202,6 +203,10 @@ left out of the statistics and counted (`n_nan`).
 
 ### ρ: the bulk agrees to the solver tolerance, the outliers are single vertices
 
+The table's ρ (and `docs/results/uvc_reference.json`) was measured before ours was clipped to [0, 1].
+Since then the comparison clips `@uvc`'s ρ too; that changes biv_fine only (6.1e-2 to 5.1e-7). Before
+clipping, both codes leave [0, 1] by the same amount, to 1.3e-9 on the ten patients (0.0015 to 0.28).
+
 Away from the septum and the apex vertex, ρ agrees to 1.2e-6 at most (beyond 4h of the septum, all
 12 meshes). The outliers:
 
@@ -278,8 +283,9 @@ No change of the rules was found that rescues 4 to 5 mm (two pieces, the paper's
 the septal cut, both: all still fail, since the failure is upstream of the split). A junction
 defined from the faces between LV and RV cells rather than from interior vertices is the likely
 robust fix and is not done. The slow test runs `compute` on the 3 mm mesh and checks the ranges (gmsh's 3 mm mesh varies by a few
-vertices from run to run; ρ undershoots 0 by 0.005 to 0.066 on these meshes of poor tetrahedra, as `@uvc`'s
-does).
+vertices from run to run). ρ is clipped to [0, 1] (`info["rho_clipped"]`): on eleven such meshes its
+Laplace solution leaves [0, 1] at a few vertices on eight, down to −0.26; `@uvc` has the same values to 2e-7
+on the two worst, except at the RV apex vertex.
 
 ### Reproduce
 

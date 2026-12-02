@@ -365,3 +365,34 @@ def test_degree_2_mesh_equals_degree_1_on_the_vertices(biv_fine_pinned_pair):
         keep = ~flipped if k.startswith("phi") else np.ones(d[k].size, dtype=bool)
         assert d[k][keep].max() <= bounds[k], (k, d[k][keep].max())
         assert np.median(d[k]) < 1e-3 and np.percentile(d[k], 95) < 6e-3, k
+
+
+@pytest.mark.mpi
+def test_rho_is_clipped_to_the_unit_interval_and_recorded(biv_fine, monkeypatch):
+    """ρ is clipped to [0, 1] and ``info["rho_clipped"]`` holds the largest change, the same on
+    every rank, wherever the excursion is (here forced at one vertex, below and above)."""
+    module = sys.modules["cardiac_coordinates.uvc.compute"]
+    mesh, ffun, markers = biv_fine
+    comm = mesh.comm
+    solve = module.rho
+    for excursion, expected in ((-0.3, 0.3), (1.2, 0.2)):
+
+        def forced(*args, _value=excursion, **kwargs):
+            f = solve(*args, **kwargs)
+            if comm.rank == comm.size - 1:
+                f.x.array[0] = _value
+            f.x.scatter_forward()
+            return f
+
+        monkeypatch.setattr(module, "rho", forced)
+        c = compute(mesh, ffun, markers)
+        r = c.rho.x.array
+        assert r.min() >= 0.0 and r.max() <= 1.0
+        assert comm.allgather(c.info["rho_clipped"]) == [c.info["rho_clipped"]] * comm.size
+        assert c.info["rho_clipped"] == pytest.approx(expected)
+        json.dumps(c.info)
+
+
+def test_rho_not_clipped_is_recorded_as_zero(biv_fine, request):
+    """No excursion beyond round-off on biv_fine: the record says so."""
+    assert 0.0 <= _compute("biv_fine", request).info["rho_clipped"] < 1e-8
