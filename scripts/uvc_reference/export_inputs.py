@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("out", type=Path)
     args = parser.parse_args(argv)
     mesh, ffun, markers, apex = read_folder(args.mesh_folder)
-    result = uvc.compute(mesh, ffun, markers, apex=apex)
+    result = uvc.compute(mesh, ffun, markers, apex=apex, bridges=())
     print(export_inputs(result, args.out))
 
 

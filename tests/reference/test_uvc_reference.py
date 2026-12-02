@@ -261,7 +261,7 @@ def _ours(name, request, mode, monkeypatch):
         raise ValueError(f"unknown mode {mode}")
     if name in ties:
         _forced_tie(monkeypatch, [ties[name][c] for c in ("epi", "endo") if c in ties[name]], h)
-    return mesh, compute(mesh, ffun, markers, apex=apex, **options)
+    return mesh, compute(mesh, ffun, markers, apex=apex, bridges=(), **options)
 
 
 def _stats_fixture(mode):
@@ -452,7 +452,7 @@ def test_ukb_mean_runs_at_3_mm(ukb_mean_3mm):
     if MPI.COMM_WORLD.size > 1:
         pytest.skip("serial comparison")
     mesh, ffun, markers = ukb_mean_3mm
-    c = compute(mesh, ffun, markers)
+    c = compute(mesh, ffun, markers, bridges=())
     z, rho, phi, nu = (c.fields()[k].x.array for k in ("z", "rho", "phi", "nu"))
     assert all(np.all(np.isfinite(f)) for f in (z, rho, phi))
     assert z.min() >= -1e-9 and z.max() <= 1.0 + 1e-9

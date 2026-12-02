@@ -541,10 +541,10 @@ unless it says otherwise. None of these choices is presented as Bayer's.
   septum (`septum_seed`) then. A region of less than 10 % or more than 70 % of the RV endocardium warns and
   falls back to the Laplace septum. The opt-in's default `T_SEPT` is 0.005, measured on geo1, not the
   paper's 0.05.
-- **Valve meshes: all valve facets are the base by default.** As `@uvc` does: the wall between the
-  inflow and outflow valve is then treated as ordinary wall. Recorded in `info["base_from_valves"]`.
-  `compute(..., bridges=("lv",))` cuts off the LV valve bridge of Bayer 2018 §2.9.2 instead (below); the
-  RV bridge is not implemented yet.
+- **Valve meshes: the LV valve bridge by default.** `compute` cuts off the LV valve bridge of Bayer
+  2018 §2.9.2 on a mesh with MV and AV (below); `@uvc` has no bridges and takes all valve facets as the
+  base, which `bridges=()` reproduces (recorded in `info["base_from_valves"]`; the reference comparison
+  runs so). The RV valves stay base until the RV bridge is implemented.
 - **No remeshing.** `@uvc` takes the LV and the RV from the isoline of the first Laplace solution with
   its mesh splitting; here the split cuts the input mesh: a cell is LV (RV) only if all its vertices have the
   first Laplace solution below (at least) 0.51 (`vtkThreshold` on points), each side keeps its largest
@@ -567,46 +567,74 @@ unless it says otherwise. None of these choices is presented as Bayer's.
 The paper places a ring by hand around the base of each bridge; z in the bridge is 1.0 on the ring
 touching the free wall and 1.25 on the ring touching the septum, φ is −π on the mitral and +π on the
 aortic side, and the bridge values replace the ventricle's (z > 1 only in the bridges). There is no
-code to compare with (`@uvc` has no bridges), so these rules are ours (`uvc.bridges`; LV bridge only):
+code to compare with (`@uvc` has no bridges), so these rules are ours (`uvc.bridges`; LV bridge only).
+On a mesh with MV and AV the LV bridge is on by default (author's decision); `bridges=()` gives `@uvc`'s
+base (all valve facets), and the reference comparison with `@uvc` runs so.
 
 - **The bridge** is the CobivecoX LV cut (`bridges.split_bridge`, the same cut `split_bridges` makes),
-  with Cobiveco's transventricular field, heart axes and septal volume as inputs: the cells with a
-  cut-off vertex. On the ten CobivecoX cases its vertices are `split_bridges`' `lv_cells`.
-- **The ring** is the cut surface: the vertices of bridge cells that are also on a cell outside the
-  bridge, not a hand-placed ring. It is one cell layer thick, a staircase like the cut.
-- **Septal and free-wall ring.** The cut surface falls into two connected parts, one where each path
-  of the cut ran (the bridge is a strip from the MV to the AV between them), as the two rings of the
-  paper's Fig. 9B. The part with the smaller mean distance to the septal surface (BiV: the RV septum
-  and the LV side of the LV/RV interface; LV-only: the facets facing the RV) is the septal ring; islands
-  beyond the two largest parts join the part of their nearest vertex. A rule per vertex (septal when
-  nearer the septal surface than the LV epicardium) was tried first and labels no ring vertex septal on
-  the UKB mean shape (0 of 74): both cut faces run from the endocardium to the epicardium. The rule
-  per part agrees with CobivecoX's choice of its septal cut face (further along `left_right`) on all
-  ten CobivecoX cases and separates the parts clearly (mean distances 8.4 against 15.2 mm on the UKB
-  mean shape, see [UVC](uvc.md#valve-bridges)).
-- **z and φ in the bridge** are Laplace solutions on the bridge cells: z with 1.0 and 1.25 on the two
-  rings (valve rims free), φ with −π on the bridge's MV vertices and +π on its AV vertices (rings free;
-  a vertex on both valves would be in neither set, none on the meshes measured). Both are clipped to
-  their boundary values' range: on obtuse tetrahedra the discrete maximum principle fails (as it does
-  for ρ, which is not clipped, as `@uvc`); measured excursions up to 5e-5 in z (UKB mean shape) and
-  0.017 in φ (CHD3667101), recorded in `info["bridges"]["lv"]` (`z_clipped`, `phi_clipped`).
-- **The ventricle** keeps its UVC with the base = the ring and the valve rims outside the bridge.
-  The paper gives the whole outflow valve to the bridge; the CobivecoX cut keeps only the part of the
-  AV between its two paths (24 to 30 of the 44 to 45 AV vertices of the UKB mean shape at 3 mm), so the
-  rest of the AV stays the ventricle's base (z = 1). ρ and φ are computed as without the bridge, on the
-  LV submesh that still holds the bridge cells: ρ is the LV ρ continued into the bridge (0 on the
-  endocardium, 1 on the epicardium), and ventricular φ is then replaced on the bridge. ν = −1 on the
-  bridge. The z Laplace solution the φ construction uses is the one with the new base (1 in the bridge).
-- **Continuity.** The free-wall ring is z = 1 on both sides (the ventricle's base, the bridge's ring);
-  no edge from it jumps by more than 0.037 on the UKB mean shape (an edge of z near the base is 0.01 to
-  0.025). The septal ring is a step by design (1.25 against 1).
-- **Fallback.** When the cut fails (`BridgePathError`: no start vertex or path, a bridge without MV or AV
-  vertices, or a cut surface in fewer than two parts) `compute` warns once, records the reason in
-  `info["bridge_fallback"]["lv"]` and keeps the valve facets as the base for it. On fresh gmsh meshes of
-  the UKB mean shape at 3 mm the start search failed on 1 of 10 BiV meshes (and on one more in the test
-  runs) and on none of 10 LV-only meshes.
-- **Opt-in.** `bridges=()` is the default, so `compute` on a valve mesh stays comparable with `@uvc`
-  (the reference comparison) unless the bridge is asked for.
+  with Cobiveco's transventricular field, heart axes and septal volume as inputs (the cells with a
+  cut-off vertex; on the ten CobivecoX cases these are `split_bridges`' LV bridge cells), **grown by the
+  AV collar**: every cell with a vertex on the AV facets joins the bridge. This departs from the
+  CobivecoX cut, which keeps only the part of the AV rim between its two paths (24 to 30 of the 44 to 45
+  AV vertices of the UKB mean shape at 3 mm, 128 to 171 of 276 to 400 on the patients). The author
+  decided that the outflow valve belongs to the bridge, as the paper's Fig. 9 shows. The collar is one
+  cell layer around the AV rim: it holds every AV vertex, and it cannot reach into the ventricle (a
+  region grown further, up to the cut band, has no bound where the band does not reach). The sizes
+  before and after are in [UVC](uvc.md#valve-bridges).
+- **The ring** is the bridge's boundary inside the mesh: the vertices of bridge cells that are also on
+  a cell outside the bridge, not a hand-placed ring. It is one cell layer thick, a staircase like the
+  cut. Its vertices are of three kinds: on the two cut faces and on the ring of the collar.
+- **Septal and free-wall ring.** The cut surface (the ring before the collar) falls into two connected
+  parts, one where each path of the cut ran (the bridge is a strip from the MV to the AV between them),
+  as the two rings of the paper's Fig. 9B. The part with the smaller mean distance to the septal surface
+  (BiV: the RV septum and the LV side of the LV/RV interface; LV-only: the facets facing the RV) is the
+  septal ring; islands beyond the two largest parts join the part of their nearest vertex. A rule per
+  vertex (septal when nearer the septal surface than the LV epicardium) was tried first and labels no
+  ring vertex septal on the UKB mean shape (0 of 74): both cut faces run from the endocardium to the
+  epicardium. The rule per part agrees with CobivecoX's choice of its septal cut face (further along
+  `left_right`) on all ten CobivecoX cases.
+- **z and φ in the bridge** are Laplace solutions on the bridge cells. z has 1.0 on the free-wall face
+  and 1.25 on the septal face; the valve rims and the collar's ring are free. The collar's ring borders
+  the aortic root all round, so it touches neither the septum nor the free wall alone. A label of 1 or
+  1.25 there would switch inside the one-cell collar: with the nearest face's label, edges in the bridge
+  jumped by up to 0.25 and z overshot by 0.037. φ has −π on the bridge's MV vertices and +π on every AV
+  vertex; the ring is free, and a vertex on both valves would be in neither set (none on the meshes
+  measured). Both are clipped to their boundary values' range, because on obtuse tetrahedra the
+  discrete maximum principle fails (as it does for ρ, which is not clipped, as `@uvc`). The clipping is
+  recorded in `info["bridges"]["lv"]` (`z_clipped`, `phi_clipped`); measured values are in
+  [UVC](uvc.md#valve-bridges).
+- **The ventricle** keeps its UVC with the base = the whole ring and the valve rims outside the bridge.
+  ρ and φ are computed as without the bridge, on the LV submesh that still holds the bridge cells, and
+  are then replaced on the bridge:
+  - **ρ in the bridge** is its own Laplace solution on the bridge cells: 0 on the LV endocardium; 1 on
+    the bridge's outer surface, EPI and also BASE (controller ruling: the CobivecoX patients tag the
+    bridge's outer wall BASE, where `@uvc`'s rule leaves ρ free, and ρ stayed below 0.14 to 0.62 in the
+    bridge on eight patients); and the ventricle's ρ on the ring, so ρ is continuous there. It is
+    clipped to [0, 1]. A first version set ρ = 1 on the bridge's BASE vertices inside the ventricle's
+    own ρ solve instead. That moved the ventricle's ρ next to the bridge by up to 0.85 (548 vertices
+    above 0.1 on CHD3667101, where the ventricle's BASE is free) and gave ρ up to 1.13 on 15 bridge
+    vertices. With the separate bridge solve the ventricle's ρ is that of `bridges=()` exactly (0.0
+    difference measured on CHD3667101), and ρ in the bridge reaches 1 on all ten patients.
+  - Ventricular φ is replaced on the bridge.
+  - ν = −1 on the bridge.
+  - The z Laplace solution the φ construction uses is the one with the new base (1 in the bridge).
+- **Continuity.** The free-wall face is z = 1 on both sides (the ventricle's base, the bridge's ring).
+  The septal face is a step by design (1.25 against 1). The collar's ring is a step of its bridge value
+  minus 1 (0 to 0.25). φ is not continuous with the ventricle's φ: the bridge's φ (−π to +π along the
+  strip) replaces the ventricle's on the ring vertices, and the P1 field joins the two values across
+  the one cell layer next to the ring.
+- **Fallback.** When the cut fails, `compute` warns once, records the reason in
+  `info["bridge_fallback"]["lv"]` and keeps the valve facets as the base for that bridge. A failed cut
+  (`BridgePathError`) is any of:
+  - no start vertex or no path;
+  - a band that does not cut the mesh (`cut_off`'s ValueError, re-raised as `BridgePathError` by
+    `split_bridge`; `split_bridges` and CobivecoX still raise the ValueError);
+  - a bridge without MV or AV vertices;
+  - a connected part of the bridge without a ring vertex or a valve vertex;
+  - a cut surface in fewer than two parts.
+
+  On fresh gmsh meshes of the UKB mean shape at 3 mm the start search failed on about one BiV mesh in
+  ten, and on none of 15 LV-only meshes.
 
 ### UKB meshes
 

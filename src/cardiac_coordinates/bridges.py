@@ -684,8 +684,9 @@ def split_bridge(
     BASE as `split_bridges`; on an LV-only mesh also the septal surfaces facing the RV. With the
     `split_bridges` inputs, the cut is the same as there.
 
-    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found, and
-    ValueError for an unknown ``ventricle`` or a missing valve of it.
+    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found or the
+    band does not cut the mesh (`cut_off`'s ValueError; `split_bridges` keeps raising that
+    ValueError), and ValueError for an unknown ``ventricle`` or a missing valve of it.
     """
     if ventricle not in VENTRICLE_VALVES:
         raise ValueError(f"ventricle must be 'lv' or 'rv', got {ventricle!r}")
@@ -707,7 +708,13 @@ def split_bridge(
     }
     centres, normals, starts = valve_geometry(valves, long_axis)
     s = {k: _start(G, starts, k, ventricle) for k in pair}
-    cut, planes = _cut(G, ventricle, _paths(G, ventricle, s))
+    paths = _paths(G, ventricle, s)
+    try:
+        cut, planes = _cut(G, ventricle, paths)
+    except BridgePathError:
+        raise
+    except ValueError as err:  # cut_off: the band does not cut the mesh (on every rank alike)
+        raise _failed(G, f"{ventricle.upper()} bridge cut", BridgePathError(str(err))) from None
 
     in_bridge = cut[G.cells].any(axis=1)
     on_bridge = np.zeros(G.x.shape[0], dtype=bool)

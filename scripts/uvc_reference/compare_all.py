@@ -92,7 +92,7 @@ def one(name: str, work: Path, reuse: bool = False) -> dict:
         stage = "ours"
         tic = time.perf_counter()
         try:
-            ours = uvc.compute(mesh, ffun, markers, apex=apex)
+            ours = uvc.compute(mesh, ffun, markers, apex=apex, bridges=())
         except Exception as e:
             entry["error"] = {"stage": stage, "type": type(e).__name__, "message": str(e)[-2000:]}
             traceback.print_exc()
