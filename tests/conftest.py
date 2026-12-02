@@ -203,6 +203,53 @@ def biv_fine_pinned_pair(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def _biv_fine_pinned_msh(tmp_path_factory):
+    """Path of the pinned ``biv_fine.msh`` (gmsh 4.15.2). Rank 0 fetches and unpacks it and
+    broadcasts the path or the error, so that every rank skips (or fails on CI, ``CI`` set)
+    alike."""
+    import tarfile
+
+    comm = MPI.COMM_WORLD
+    path, error = None, None
+    if comm.rank == 0:
+        try:
+            out = tmp_path_factory.mktemp("biv_fine_pinned_msh")
+            with tarfile.open(_pinned_meshes_archive()) as t:
+                t.extract("biv_fine.msh", out, filter="data")
+            path = str(out / "biv_fine.msh")
+        except (Exception, pytest.skip.Exception) as e:  # `_pinned_meshes_archive` skips
+            error = f"{type(e).__name__}: {e}"
+    path, error = comm.bcast((path, error), root=0)
+    if error is not None:
+        if os.environ.get("CI"):
+            raise RuntimeError(f"pinned biv_fine mesh not available: {error}")
+        pytest.skip(f"pinned biv_fine mesh not available: {error}")
+    return path
+
+
+def _read_pinned(comm, path):
+    from cardiac_geometries import utils
+
+    geo = utils.gmsh2dolfin(comm=comm, msh_file=path)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def biv_fine_pinned(_biv_fine_pinned_msh):
+    """The `biv_fine` BiV on the pinned mesh (4553 vertices), distributed."""
+    return _read_pinned(MPI.COMM_WORLD, _biv_fine_pinned_msh)
+
+
+@pytest.fixture(scope="session")
+def biv_fine_pinned_serial(_biv_fine_pinned_msh, tmp_path_factory):
+    """The same mesh as `biv_fine_pinned`, whole on every rank (MPI.COMM_SELF). Each rank reads its
+    own copy: ``gmsh2dolfin`` writes files next to the mesh."""
+    out = tmp_path_factory.mktemp(f"biv_fine_pinned_serial_{MPI.COMM_WORLD.rank}_")
+    path = shutil.copy(_biv_fine_pinned_msh, out)
+    return _read_pinned(MPI.COMM_SELF, path)
+
+
+@pytest.fixture(scope="session")
 def biv_fine_p2(_biv_fine_geo, tmp_path_factory):
     """The `biv_fine` BiV with geometry degree 2 (the same vertices plus mid-edge nodes)."""
     from cardiac_geometries.mesh import biv_ellipsoid
