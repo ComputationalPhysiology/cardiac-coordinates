@@ -465,8 +465,10 @@ and is ported from Cobiveco's MATLAB class `@uvc` (`third-party/cobiveco-matlab/
 The order of authority is the paper, then `@uvc`. Where the two differ the author decided case by
 case (2026-12-01), after a study that ran both versions on 12 meshes (geo1, biv_fine, the ten
 CobivecoX patients) and the UKB mean shape at several sizes; the numbers below are from it
-([Reference comparison](uvc.md)). "Effect" is the difference between the two versions on our code
-unless it says otherwise. None of these choices is presented as Bayer's.
+([Reference comparison](uvc.md#reference-comparison)). "Effect" is the difference between the two
+versions on our code unless it says otherwise. None of these choices is presented as Bayer's. How
+far our fields are from those of the original KCL/CARP pipeline on a published cohort is in
+[UVC](uvc.md#published-uvc-fields-kclcarp-pipeline).
 
 ### Where we follow the paper rather than `@uvc`
 
@@ -665,4 +667,4 @@ with `@uvc` runs so.
 UKB mean shapes need `char_length` at most 3.5 mm (3 mm is safest): at 4 mm and coarser the septum has no
 interior vertex in the apical half, so the junction curve stops at z = 0.23 to 0.55 and the rotational
 step raises. Both `@uvc` and our code fail the same way; the rules were not changed to rescue 4 to 5 mm
-([UVC](uvc.md#ukb-mean-shape-char-length-at-most-35-mm)).
+([UVC](uvc.md#ukb-mean-shape-char_length-at-most-35-mm)).

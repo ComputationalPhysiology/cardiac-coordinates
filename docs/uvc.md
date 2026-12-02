@@ -1,7 +1,135 @@
 # Universal Ventricular Coordinates (UVC)
 
-(The method and its options are written with Task 13; this page has the reference comparison, the
-mesh size UKB meshes need, and the list of differences is in [Differences](differences.md#uvc).)
+`cardiac_coordinates.uvc.compute` computes the Universal Ventricular Coordinates of Bayer et al.
+(2018) on a biventricular dolfinx mesh, as Cobiveco's MATLAB class `@uvc` implements them, in
+parallel and independent of the number of MPI ranks. The result is a `UVC`; `save`, `load` and the
+command line (`cardiac-coordinates INPUT -o OUTPUT --method uvc`) handle it as they handle Cobiveco's
+`Coordinates`. The demo [UVC on the UK Biobank mean shape](/demos/uvc_ukb.py) runs it.
+
+| coordinate | range | meaning |
+|---|---|---|
+| `z` | 0 to 1 (1.25 in a valve bridge) | apicobasal: 0 at the apex, 1 at the base |
+| `rho` | 0 to 1 | transmural: 0 on the endocardium, 1 on the epicardium, per ventricle |
+| `phi` | −π to π (LV), −π/2 to π/2 (RV) | rotational: 0 in the middle of the septum, ±π/2 at the RV insertions (the junctions), ±π at the LV free wall; anterior > 0 |
+| `nu` | −1, +1 | ventricle: −1 LV, +1 RV |
+
+`phi_sin` and `phi_cos` are the sine and cosine of φ; `bridge` (with valve bridges) is 0 on the
+ventricles, 1 on the LV bridge and 2 on the RV bridge.
+
+**UVC or Cobiveco?** Use UVC to work with models built on UVC: the KCL/CARP pipelines, published
+cohorts that ship UVC fields (such as Rodero et al. 2021, compared [below](#published-uvc-fields-kclcarp-pipeline))
+and rule sets written in z, ρ, φ, ν. Use Cobiveco (`cardiac_coordinates.compute`,
+[Method](method.md)) otherwise: Schuler et al. (2021) designed it to remove inconsistencies of UVC,
+and it runs on coarser meshes. UVC's φ is defined per ventricle, −π to π in the LV and −π/2 to π/2
+in the RV, with ν saying which applies; and UVC needs a septum with interior vertices down to the
+apex ([Inputs](#inputs)).
+
+## Method
+
+The steps follow `@uvc`'s `computeAll` (without its remeshing), each in its own module:
+
+1. **RV septum** (`uvc.septum`). An `RV_SEPTUM` marker if the mesh has one. Otherwise the RV
+   endocardial facets whose Cobiveco ridge Laplace value is above 0.5 (`septum_method="laplace"`,
+   the default), or Bayer's region growing from a seed over facets whose normals differ by
+   1 − n·n′ < `t_sept` (`septum_method="normals"`, opt-in). The septum is returned in
+   `UVC.septum_facets`.
+2. **ν and the split** (`uvc.split`). A Laplace solution, 0 on the LV endocardium and 1 on the RV
+   endocardium. A cell is LV if all its vertices are below 0.51, else RV; each side keeps its
+   largest connected part. ν is −1 / +1, and each side is a submesh of the input mesh (no remeshing).
+3. **ρ** (`uvc.transmural`). A Laplace solution per submesh. In the LV: 0 on the LV endocardium, 1 on
+   the epicardium, the RV septum and the interface. In the RV: 0 on the free-wall endocardium and 1
+   on the epicardium.
+4. **z** (`uvc.apicobasal`). A Laplace solution, 0 on a band of vertices through the wall at the apex
+   and 1 on the base, is sampled along the shortest geodesic on the surface from the epicardial apex
+   point to the base. z is the normalised distance along the geodesic at which a vertex's Laplace
+   value occurs. The apex is Cobiveco's (a vertex of the epicardial septal curve) unless `apex` is
+   given. The geodesic is computed by fast marching and a steepest-descent trace
+   (`uvc.geodesic`, numpy).
+5. **φ in the LV** (`uvc.rotational`). The junction curves (where the LV/RV interface meets the
+   epicardium and the RV septum) are cut into an anterior and a posterior part. Four Laplace
+   solutions (`laplace["lap1"]` to `["lap4"]`) then place φ = 0 on the septum, ±π on the free wall,
+   ±π/2.5 at the endocardial junction and ±π/2 at the epicardial junction, and a last Laplace
+   solution gives φ.
+6. **φ in the RV**. A Laplace solution with ±π/2 on the interface to the LV, the sign taken from the
+   LV's second Laplace solution at the nearest LV vertex.
+7. **Valve bridges** (`uvc.bridges`, Bayer 2018 §2.9.2, on by default on a mesh with valves). The
+   wall between the mitral and the aortic valve (LV) and between the tricuspid and the pulmonary
+   valve (RV) is cut off with the CobivecoX cut and gets its own z (1.0 on the free-wall ring, 1.25
+   on the septal ring), φ (−π at the inflow valve, +π at the outflow valve) and ρ. The ventricles'
+   base is then the two rings and the valve rims outside the bridges. Details in
+   [Valve bridges](#valve-bridges).
+
+Where the paper and `@uvc` differ, and where this code differs from both, is listed in
+[Differences](differences.md#uvc); the agreement with `@uvc` is measured
+[below](#reference-comparison).
+
+## Inputs
+
+`compute(mesh, ffun, markers, ...)` takes a tetrahedral mesh (P1 or higher geometry degree; the
+coordinates are P1 on the vertices; any unit, as tolerances are relative to the mean edge length),
+its facet tags and the markers `name -> (tag, dim)`:
+
+- `LV_ENDO`, `RV_ENDO` and `EPI` are required.
+- The base is `BASE` or the four valves `MV`, `AV`, `TV`, `PV`. Without `BASE` and without
+  bridges, every valve facet is the base, as in `@uvc`.
+- `RV_SEPTUM` is optional (the septum is detected without it).
+- `names` maps the keys (`lv_endo`, `rv_endo`, `epi`, `base`, `mv`, `av`, `tv`, `pv`, `rv_septum`) to
+  the mesh's own marker names.
+
+The meshes of cardiac-geometriesx can be used as they are.
+
+**Mesh size.** The septum must have interior vertices down to the apex, or the junction curve does
+not reach it and the rotational step raises a `ValueError`. On the UK Biobank mean shape this needs
+`char_length` 3.5 mm or finer, 3 mm being the safest ([below](#ukb-mean-shape-char_length-at-most-35-mm)).
+`@uvc` fails on the same meshes. Check a new kind of mesh at the size you intend to use.
+
+## Options
+
+| option | default | effect |
+|---|---|---|
+| `apex` | Cobiveco's apex | the point z starts from |
+| `septum_method` | `"laplace"` | `"normals"`: Bayer's region growing; it falls back to `"laplace"` with a warning when the region covers less than 10 % or more than 70 % of the RV endocardium |
+| `septum_seed` | the RV endocardial vertex nearest the LV endocardium | the seed of `"normals"`; give a point inside the septum, as the default can lie on the basal rim |
+| `t_sept` | 0.005 | the threshold of `"normals"` on 1 − n·n′ (measured on geo1; the paper's 0.05 leaks over the whole RV) |
+| `bridges` | the bridges whose valves the mesh has | `("lv", "rv")`, one of them, or `()`: no bridge, every valve facet is the base (`@uvc`) |
+| `z_fronts` | `"single"` | the true shortest distance to the base (paper); `"per_source"`: `@uvc`'s one fast-marching front per base vertex (z differs by at most 0.0086) |
+| `petsc_options` | `solvers.default_petsc_options` | PETSc options of every Laplace solve |
+
+The command line has the same options: `--apex X Y Z`, `--septum-method`, `--septum-seed X Y Z`,
+`--t-sept`, `--bridges lv rv` / `--no-bridges` and `--z-fronts`. An option of the other method is an
+error.
+
+## Result and info
+
+`UVC.options` records the inputs; `UVC.laplace` holds the raw Laplace solutions (`nu`, `z`,
+`lap1` to `lap4`). `UVC.info` (JSON-able, saved with the result) records what the computation chose
+and every fallback it took. Each fallback also logs one warning (rank 0, logger
+`cardiac_coordinates`); `compute` warns rather than fails where `@uvc` raises, except for a septum
+with no interior vertex (above).
+
+| key | meaning |
+|---|---|
+| `septum_method`, `septum_fallback`, `septum_empty`, `septum_area_fraction` | how the RV septum was found; a region-growing result outside 10 to 70 % falls back to the Laplace septum |
+| `apex_method`, `apex`, `apex_vertex_excluded`, `apex_far_from_surface`, `apex_band_on_base` | the apex used; the apex vertex skipped as the geodesic's start (as `@uvc`); a given apex far from the surface; base vertices inside the apex band |
+| `geodesic_length`, `geodesic_points`, `geodesic_incomplete` | the geodesic of z; continued along vertices when its trace stopped above the base |
+| `junction_split` (per curve: `threshold`, `pieces` or `pca`), `junction_split_reason`, `junction_fallback` | how each junction curve was cut into its anterior and posterior part; `pca` is `@uvc`'s fallback plane, with a warning |
+| `rv_interface_points`, `rv_interface_plus`, `rv_interface_minus` | the RV's ±π/2 sets |
+| `base_from_valves` | True when every valve facet is the base (no bridge) |
+| `bridges`, `bridges_shared_vertices`, `bridge_fallback` | per bridge: its counts and clipping; the vertices on both bridges; per bridge whose cut failed: why (its valves are then the base) |
+
+## Sources
+
+- Bayer J, Prassl AJ, Pashaei A, et al. Universal ventricular coordinates: A generic framework for
+  describing position within the heart and transferring data. Medical Image Analysis 45:83-93, 2018.
+  doi:10.1016/j.media.2018.01.005. The method; where it is silent or ambiguous we follow `@uvc`.
+- Cobiveco's MATLAB class `@uvc` ("Universal Ventricular Coordinates (according to Bayer 2018)"),
+  Copyright (c) 2021 Steffen Schuler, Karlsruhe Institute of Technology, Apache License 2.0,
+  <https://github.com/KIT-IBT/Cobiveco>. `uvc/split.py`, `transmural.py`, `apicobasal.py` and
+  `rotational.py` are ported from it and changed (Python/dolfinx, MPI-parallel, rank-independent);
+  each says so in a header, and `NOTICE` lists them. The geodesic (`uvc/geodesic.py`) is our own
+  implementation of the published fast-marching and tracing algorithms that `@uvc` calls.
+- The valve bridges' cut is the CobivecoX cut (Pankewitz et al. 2024) of this package
+  (`bridges`), ported from Cobiveco v1.1.1.
 
 ## Reference comparison
 
@@ -152,6 +280,81 @@ vertices; the UKB mean shape is not in it) in two runs: the default (bounds per 
 above, about twice the measured value; outlier counts as measured) and one with `@uvc`'s fronts, PCA
 plane and ties (the tight bounds of the first comparison). It checks the location of each outlier
 vertex, with the measured values in its comments.
+
+## Published UVC fields (KCL/CARP pipeline)
+
+The comparison with `@uvc` above checks the port on the same mesh and inputs. To see how close our
+UVC come to fields made by the original KCL/CARP pipeline, we compare with a published cohort, on
+its meshes, with inputs derived from its element tags.
+
+**On five meshes of Rodero et al. (2021), ρ agrees to a median of 0.03 in the LV and 0.01 in the RV,
+z to 0.02 to 0.06, ν on 98 % of the vertices, and φ to a median of 0.2 to 0.5 rad (12 to 27°), with
+the same sign convention. The differences are systematic, not noise: they come from the inputs and
+from choices the two pipelines make differently, and they are one to several orders of magnitude
+larger than the differences to `@uvc` above.** Use these numbers as the expected disagreement when you mix our
+UVC with KCL/CARP UVC fields; do not expect vertex-level agreement.
+
+**Data.** "Virtual cohort of adult healthy four-chamber heart meshes from CT images", Zenodo record
+4590294 (doi:10.5281/zenodo.4590294, version 1.0.0), licence CC BY 4.0; please cite Rodero C,
+Strocchi M, Marciniak M, et al., PLoS Comput Biol 17(4):e1008851, 2021. Twenty four-chamber meshes
+(mean edge length 1.05 mm on the ventricles) with point data ρ, φ, Z and V on the ventricles. The
+script `scripts/uvc_published/compare_published.py` downloads the cases at run time (54 to 103 MB
+each; nothing is redistributed), checks their size and MD5, and runs serially in 60 to 95 s per case
+after the download. We ran five cases (05, 07, 12, 15, 18), chosen as the smallest downloads; the
+other cases run with `--cases`.
+
+**Inputs from their tags.** The ventricles are the cells tagged LV or RV myocardium (1, 2). A facet of
+their boundary is `BASE` where it touches the mitral or tricuspid valve-plane cells (7, 8). Their Z is
+1 there and 0.62 to 0.93 on the aortic and pulmonary valve planes, so their base is the MV and TV, as
+the record says. Facets on the aortic and pulmonary valve planes (9, 10) are left unmarked (free in
+every solve). Facets on any other tissue (atria, aorta, pulmonary artery, inlet borders) are `EPI`
+(their ρ is 1 on the atria, aorta and pulmonary artery). The remaining free surface falls into three connected parts: the largest is
+`EPI`, and of the other two, the one on LV cells is `LV_ENDO` and the other `RV_ENDO`. `compute` then
+runs with its defaults (septum by the ridge Laplace, Cobiveco's apex, no bridges: there are no valve
+markers, and their Z is at most 1). Conventions: their V is our ν (−1 LV, +1 RV); their φ has our sign
+(the opposite sign gives a median difference of 1.6 to 1.9 rad); φ differences are wrapped to
+[−π, π].
+
+| case | vertices | ν ≠ V | z LV: median / p95 | z RV | ρ LV | ρ RV | φ LV | φ RV |
+|---|---|---|---|---|---|---|---|---|
+| 05 | 220 983 | 5 060 (2.3 %) | 0.044 / 0.107 | 0.057 / 0.084 | 0.027 / 0.121 | 0.008 / 0.074 | 0.418 / 0.838 | 0.207 / 0.644 |
+| 07 | 239 537 | 4 432 (1.9 %) | 0.042 / 0.112 | 0.018 / 0.079 | 0.027 / 0.112 | 0.006 / 0.064 | 0.345 / 0.913 | 0.259 / 0.588 |
+| 12 | 235 068 | 3 681 (1.6 %) | 0.060 / 0.117 | 0.054 / 0.087 | 0.031 / 0.123 | 0.008 / 0.079 | 0.315 / 0.774 | 0.294 / 0.649 |
+| 15 | 241 926 | 3 764 (1.6 %) | 0.050 / 0.126 | 0.024 / 0.087 | 0.030 / 0.102 | 0.005 / 0.073 | 0.463 / 1.145 | 0.466 / 1.217 |
+| 18 | 218 077 | 4 213 (1.9 %) | 0.060 / 0.124 | 0.047 / 0.086 | 0.029 / 0.116 | 0.006 / 0.079 | 0.364 / 0.876 | 0.302 / 0.733 |
+
+|ours − theirs| per vertex, LV and RV by their V, on the vertices where ν = V; φ in rad.
+`docs/results/uvc_published.json` has p99, max, the signed medians, the φ ranges and a second run
+with their apex (2026-12-02).
+
+What differs, and why:
+
+- **ν.** The 1.6 to 2.3 % of vertices where ν ≠ V lie within 1 to 5 mm of their LV/RV interface (case
+  18). Their V follows the element tags (the septum is LV myocardium); ours is the Laplace split at
+  0.51. The two interfaces are a few cells apart, by construction.
+- **ρ.** Ours is higher in the LV by a median of 0.024 to 0.029 (signed). The surfaces are the same,
+  but where the septum ends and how the LV/RV interface is treated (ρ = 1 on it in the LV, as `@uvc`)
+  depend on each pipeline's split.
+- **z.** Ours is lower by a median of 0.01 to 0.06 (signed), and correlates with theirs at 0.965 to
+  0.994 per ventricle. Their apex is not ours: their Z is 0 on a cluster of 22 to 47 LV vertices
+  through the wall, 17 mm from Cobiveco's apex on case 18. Giving `compute` their apex (the mean of
+  the cluster's epicardial vertices) does not reduce the difference (LV median 0.045 to 0.072). So
+  the difference is in how z is built from the apex (the geodesic and its normalisation, the apex
+  band). The record does not describe this, and we cannot check it.
+- **φ.** The sign and the ±π cut at the LV free wall agree. The difference is largest on the
+  posterior side of the septum (case 18: a median of 0.5 to 0.6 rad where their φ is between −2 and 0,
+  0.09 to 0.15 where it is above 1). This is where the junction curves and the septum's extent set
+  the ±π/2 and 0 boundaries, and both are found differently: their septum and junctions come from
+  their own pipeline (we have no surface tags for them), ours from the ridge Laplace and the
+  Laplace split. Their RV φ is not bounded by ±π/2 (its range runs from −1.6 to −1.2 at the
+  lowest up to 1.5 to 1.8 at the highest), so their RV boundary values are not those of Bayer 2018 and `@uvc` (±π/2 on the interface).
+
+**The KCL patient mesh** (P079, `data/large/patients/4-mesh-uvc.vtk` of the paper repository; point
+data `COORDS_PHI`, `COORDS_RHO`, `COORDS_Z`, element tags 1, 3, 4) is not compared. It is an LV-only
+mesh: one endocardial and one epicardial surface (found from its ρ = 0 and ρ = 1 facets, without
+the base), 67 cm³. Its tags 1, 3 and 4 are tissue classes inside the LV wall, not ventricles: each
+spans the whole range of ρ. BiV UVC does not apply, and there is no LV-only UVC yet. The script
+reports these surface counts (`--kcl`).
 
 ## Valve bridges
 

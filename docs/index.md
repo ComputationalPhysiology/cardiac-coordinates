@@ -1,5 +1,10 @@
 # User guide
 
+This page is about Cobiveco and CobivecoX (`cardiac_coordinates.compute`). The Universal Ventricular
+Coordinates of Bayer et al. 2018 (`cardiac_coordinates.uvc.compute`) take the same markers (plus an
+optional `RV_SEPTUM`) and are saved, loaded and run from the command line the same way; their
+options and result are in [UVC](uvc.md).
+
 ## Input
 
 `compute(mesh, ffun, markers)` takes a tetrahedral dolfinx mesh, its facet tags and a dictionary of
@@ -68,7 +73,13 @@ functions as io4dolfinx checkpoints. Things to know:
 cardiac-coordinates INPUT -o OUTPUT [--variant cobiveco|cobivecox] [--names KEY=NAME]
     [--fiber-methods bayer|doste] [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
     [--petsc-option KEY=VALUE] [--trajectory-petsc-option KEY=VALUE]
+cardiac-coordinates INPUT -o OUTPUT --method uvc [--names KEY=NAME] [--apex X Y Z]
+    [--septum-method laplace|normals [--septum-seed X Y Z] [--t-sept T]]
+    [--bridges lv [rv] | --no-bridges] [--z-fronts single|per_source] [--petsc-option KEY=VALUE]
 ```
+
+`--method cobiveco` is the default. The options of one method are an error with the other (exit
+code 2).
 
 `INPUT` is a mesh file or a folder in the authors' layout; the output is what `save` writes. The tool
 runs under `mpirun`. `--names`, `--fiber-methods`, `--petsc-option` and
