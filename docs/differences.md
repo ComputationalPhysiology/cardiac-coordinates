@@ -461,7 +461,7 @@ documented in `examples/README_AHA_parcellation.md`), not part of the package. T
 ## UVC
 
 `cardiac_coordinates.uvc` implements the Universal Ventricular Coordinates of Bayer et al. (2018)
-and is ported from Cobiveco's MATLAB class `@uvc` (`third-party/cobiveco-matlab/@uvc`, Schuler, KIT).
+and is ported from Cobiveco's MATLAB class `@uvc` (folder `@uvc` of the Cobiveco repository, Schuler, KIT).
 The order of authority is the paper, then `@uvc`. Where the two differ the author decided case by
 case (2026-12-01), after a study that ran both versions on 12 meshes (geo1, biv_fine, the ten
 CobivecoX patients) and the UKB mean shape at several sizes; the numbers below are from it

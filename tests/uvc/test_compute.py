@@ -152,6 +152,13 @@ def test_validation_precedes_every_solve(biv_fine, monkeypatch):
         compute(mesh, ffun, markers, septum_seed=[0.0, 1.0])
     with pytest.raises(ValueError, match="rv_septum"):
         compute(mesh, ffun, markers, names={"rv_septum": "NOPE"})
+    # as the CLI's --septum-seed / --t-sept: they need the normals method
+    with pytest.raises(ValueError, match="septum_seed needs septum_method='normals'"):
+        compute(mesh, ffun, markers, septum_seed=[0.0, 1.0, 2.0])
+    with pytest.raises(ValueError, match="t_sept needs septum_method='normals'"):
+        compute(mesh, ffun, markers, septum_method="laplace", t_sept=0.01)
+    with pytest.raises(ValueError, match="septum_seed and t_sept need"):
+        compute(mesh, ffun, markers, septum_seed=[0.0, 1.0, 2.0], t_sept=0.01)
 
 
 def test_options_record_the_inputs(biv_fine, request):
@@ -166,13 +173,14 @@ def test_options_record_the_inputs(biv_fine, request):
         markers,
         names={"lv_endo": "LV_ENDO"},
         apex=apex,
+        septum_method="normals",
         septum_seed=seed,
         t_sept=0.03,
     )
     assert c.options["names"] == {"lv_endo": "LV_ENDO"}
     assert c.options["apex_given"] is True
     assert c.options["apex"] == [float(v) for v in apex]
-    assert c.options["septum_method"] == "laplace"
+    assert c.options["septum_method"] == "normals"
     assert c.options["septum_seed"] == seed
     assert c.options["t_sept"] == 0.03
     assert c.info["apex_method"] == "user"

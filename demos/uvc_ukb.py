@@ -62,7 +62,9 @@ print(geo.markers)
 print(coords.method, sorted(coords.fields()))
 print("apex:", np.round(coords.apex, 1), coords.info["apex_method"])
 print("junction split:", coords.info["junction_split"])
-print("bridges:", {k: (v["vertices"], v["ring"]) for k, v in coords.info["bridges"].items()})
+print(
+    "bridges:", {k: (v["vertices"], v["ring"]) for k, v in coords.info.get("bridges", {}).items()}
+)
 
 # The bridges are the wall between the mitral and the aortic valve (LV, `bridge` = 1) and between
 # the tricuspid and the pulmonary valve (RV, `bridge` = 2). Each has its own `z` from 1 at the

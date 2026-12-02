@@ -2,6 +2,7 @@ import logging
 
 from mpi4py import MPI
 
+import dolfinx
 import numpy as np
 import pytest
 
@@ -9,6 +10,7 @@ from cardiac_coordinates.axes import heart_axes
 from cardiac_coordinates.markers import detect_variant
 from cardiac_coordinates.parallel import dof_coordinates, mean_edge_length
 from cardiac_coordinates.transventricular import transventricular
+from cardiac_coordinates.uvc import boundaries
 from cardiac_coordinates.uvc.apicobasal import PAD, _apicobasal, apex_point, z
 from cardiac_coordinates.uvc.split import _facet_mask, _owned_facets
 
@@ -138,6 +140,22 @@ def test_geo1_cobiveco_apex_is_its_own_apex(geo1, geo1_apex, request):
     V, ffun, b, *_ = _split("geo1", request)
     p = apex_point(V, ffun, b)
     assert np.linalg.norm(p - geo1_apex) < 1e-9 * mean_edge_length(V.mesh)
+
+
+def test_geo1_apex_is_the_same_with_the_rv_septum_marker(geo1, geo1_uvc, request):
+    """An RV_SEPTUM marker does not change Cobiveco's apex: the helpers see its facets as RV
+    endocardium (`inputs.cobiveco_tags`). Same mesh, once with a single RV_ENDO tag and once with
+    the septum tagged RV_SEPTUM. Before the view the apex moved by 0.97 h on geo1 ([-26.41, -6.20,
+    -43.76] to [-26.79, -4.62, -43.53])."""
+    V, ffun, b, *_ = _split("geo1", request)
+    plain = apex_point(V, ffun, b)
+    mesh, tags, markers, _ = geo1_uvc
+    V2 = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    b2 = boundaries(markers)
+    assert b2.rv_septum is not None and np.any(tags.values == b2.rv_septum)
+    marked = apex_point(V2, tags, b2)
+    h = mean_edge_length(mesh)
+    assert np.linalg.norm(marked - plain) < 1e-9 * h, (plain, marked)
 
 
 def test_geo1_geodesic_as_uvc(request):

@@ -85,6 +85,7 @@ from ..parallel import (
 )
 from ..solvers import _solve
 from ..solvers import laplace as _laplace
+from .inputs import cobiveco_tags
 from .split import Split, _facet_mask, _owned_facets
 
 __all__ = [
@@ -272,8 +273,9 @@ def valve_bridge(
     (see the module docstring). Collective.
 
     ``long_axis``, ``tv``, ``septal_volume`` (as ``septal``) and ``outer``: the inputs of the cut,
-    `bridges.split_bridge`. ``septal_surface``: bool per local dof, the surface that tells the
-    septal from the free-wall ring (`septal_ring`).
+    `bridges.split_bridge` (which sees the facet tags as `inputs.cobiveco_tags`).
+    ``septal_surface``: bool per local dof, the surface that tells the septal from the free-wall
+    ring (`septal_ring`).
 
     Raises
     ------
@@ -284,7 +286,16 @@ def valve_bridge(
     ValueError
         For an unknown ``ventricle`` or a missing valve of it (`bridges.split_bridge`).
     """
-    br = split_bridge(V, ffun, b, ventricle, long_axis, tv=tv, septal=septal_volume, outer=outer)
+    br = split_bridge(
+        V,
+        cobiveco_tags(V.mesh, ffun, b),  # the RV septum is RV endocardium for Cobiveco
+        b,
+        ventricle,
+        long_axis,
+        tv=tv,
+        septal=septal_volume,
+        outer=outer,
+    )
     inflow_key, outflow_key = VENTRICLE_VALVES[ventricle]
     name = ventricle.upper()
     mesh = V.mesh
@@ -468,15 +479,16 @@ def biv_cut_inputs(
 ) -> CutInputs:
     """The inputs of the CobivecoX cut (`bridges.split_bridges`): Cobiveco's transventricular
     field (`transventricular.transventricular`), its heart axes (`axes.heart_axes`, CobivecoX
-    variant) and the septal volume of its ridge Laplace (> 0.5). Computed once for both bridges.
-    Collective."""
+    variant) and the septal volume of its ridge Laplace (> 0.5), on `inputs.cobiveco_tags` (an
+    RV_SEPTUM marker counts as RV endocardium). Computed once for both bridges. Collective."""
     from ..axes import heart_axes
     from ..transmural import ridge_laplace
     from ..transventricular import transventricular
 
-    cob = transventricular(V, ffun, b, petsc_options)
-    axes = heart_axes(V, ffun, b, cob, "cobivecox")
-    ridge = ridge_laplace(V, ffun, b, cob, "cobivecox", petsc_options)
+    tags = cobiveco_tags(V.mesh, ffun, b)  # the RV septum is RV endocardium for Cobiveco
+    cob = transventricular(V, tags, b, petsc_options)
+    axes = heart_axes(V, tags, b, cob, "cobivecox")
+    ridge = ridge_laplace(V, tags, b, cob, "cobivecox", petsc_options)
     return CutInputs(
         long_axis=axes.long_axis, tv=cob.tv.x.array.copy(), septal_volume=ridge.x.array > 0.5
     )

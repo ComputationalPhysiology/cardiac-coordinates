@@ -10,7 +10,7 @@ command line (`cardiac-coordinates INPUT -o OUTPUT --method uvc`) handle it as t
 |---|---|---|
 | `z` | 0 to 1 (1.25 in a valve bridge) | apicobasal: 0 at the apex, 1 at the base |
 | `rho` | 0 to 1 | transmural: 0 on the endocardium, 1 on the epicardium, per ventricle |
-| `phi` | −π to π (LV), −π/2 to π/2 (RV) | rotational: 0 in the middle of the septum, ±π/2 at the RV insertions (the junctions), ±π at the LV free wall; anterior > 0 |
+| `phi` | −π to π (LV), −π/2 to π/2 (RV; ±π on an RV valve bridge) | rotational: 0 in the middle of the septum, ±π/2 at the RV insertions (the junctions), ±π at the LV free wall; anterior > 0; in a valve bridge −π at the inflow valve and +π at the outflow valve, also in the RV bridge |
 | `nu` | −1, +1 | ventricle: −1 LV, +1 RV |
 
 `phi_sin` and `phi_cos` are the sine and cosine of φ; `bridge` (with valve bridges) is 0 on the
@@ -33,9 +33,12 @@ The steps follow `@uvc`'s `computeAll` (without its remeshing), each in its own 
    the default), or Bayer's region growing from a seed over facets whose normals differ by
    1 − n·n′ < `t_sept` (`septum_method="normals"`, opt-in). The septum is returned in
    `UVC.septum_facets`.
-2. **ν and the split** (`uvc.split`). A Laplace solution, 0 on the LV endocardium and 1 on the RV
-   endocardium. A cell is LV if all its vertices are below 0.51, else RV; each side keeps its
-   largest connected part. ν is −1 / +1, and each side is a submesh of the input mesh (no remeshing).
+2. **ν and the split** (`uvc.split`). A Laplace solution, 0 on the LV endocardium, 0.5 on the RV
+   septum and 1 on the RV free wall. A cell belongs to a side only if all its vertices do by the
+   0.51 threshold (below it the LV, else the RV); a mixed cell is on neither side. Each side keeps
+   its largest face-connected component of cells, and a vertex without a cell of its side takes the
+   value of the nearest vertex of that side (`split.fill`). ν is −1 / +1, and each side is a
+   submesh of the input mesh (no remeshing).
 3. **ρ** (`uvc.transmural`). A Laplace solution per submesh. In the LV: 0 on the LV endocardium, 1 on
    the epicardium, the RV septum and the interface. In the RV: 0 on the free-wall endocardium and 1
    on the epicardium.
@@ -89,11 +92,13 @@ not reach it and the rotational step raises a `ValueError`. On the UK Biobank me
 |---|---|---|
 | `apex` | Cobiveco's apex | the point z starts from |
 | `septum_method` | `"laplace"` | `"normals"`: Bayer's region growing; it falls back to `"laplace"` with a warning when the region covers less than 10 % or more than 70 % of the RV endocardium |
-| `septum_seed` | the RV endocardial vertex nearest the LV endocardium | the seed of `"normals"`; give a point inside the septum, as the default can lie on the basal rim |
+| `septum_seed` | the RV endocardial vertex nearest the LV endocardium | the seed of `"normals"` (needs it); give a point inside the septum, as the default can lie on the basal rim |
 | `t_sept` | 0.005 | the threshold of `"normals"` on 1 − n·n′ (measured on geo1; the paper's 0.05 leaks over the whole RV) |
 | `bridges` | the bridges whose valves the mesh has | `("lv", "rv")`, one of them, or `()`: no bridge, every valve facet is the base (`@uvc`) |
 | `z_fronts` | `"single"` | the true shortest distance to the base (paper); `"per_source"`: `@uvc`'s one fast-marching front per base vertex (z differs by at most 0.0086) |
 | `petsc_options` | `solvers.default_petsc_options` | PETSc options of every Laplace solve |
+
+`septum_seed` and `t_sept` need `septum_method="normals"` (`compute` raises a `ValueError` otherwise, and the command line's `--septum-seed` and `--t-sept` an error).
 
 The command line has the same options: `--apex X Y Z`, `--septum-method`, `--septum-seed X Y Z`,
 `--t-sept`, `--bridges lv rv` / `--no-bridges` and `--z-fronts`. An option of the other method is an
@@ -104,16 +109,22 @@ error.
 `UVC.options` records the inputs; `UVC.laplace` holds the raw Laplace solutions (`nu`, `z`,
 `lap1` to `lap4`). `UVC.info` (JSON-able, saved with the result) records what the computation chose
 and every fallback it took. Each fallback also logs one warning (rank 0, logger
-`cardiac_coordinates`); `compute` warns rather than fails where `@uvc` raises, except for a septum
-with no interior vertex (above).
+`cardiac_coordinates`); `compute` warns rather than fails where `@uvc` raises, except in these
+cases, which raise a `ValueError` (on every rank): a side without an interface to the other (no
+LV/RV interface), a septum with no interior vertex (no junction curve, [Inputs](#inputs)), a first
+Laplace solution of φ that does not change sign or whose zero surface the apical line does not cut
+in two, and an apex that cannot be reached from the base on the surface (apex not connected to the
+base).
 
 | key | meaning |
 |---|---|
 | `septum_method`, `septum_fallback`, `septum_empty`, `septum_area_fraction` | how the RV septum was found; a region-growing result outside 10 to 70 % falls back to the Laplace septum |
+| `septum_seed`, `septum_t_sept` | with `"normals"` requested: the seed vertex of the region growing (`[x, y, z]`) and its threshold |
 | `apex_method`, `apex`, `apex_vertex_excluded`, `apex_far_from_surface`, `apex_band_on_base` | the apex used; the apex vertex skipped as the geodesic's start (as `@uvc`); a given apex far from the surface; base vertices inside the apex band |
+| `apex_epi`, `apex_nodes` | the epicardial LV-RV apex vertex the geodesic starts from (`[x, y, z]`); the number of vertices in the apex band |
 | `geodesic_length`, `geodesic_points`, `geodesic_incomplete` | the geodesic of z; continued along vertices when its trace stopped above the base |
-| `junction_split` (per curve: `threshold`, `pieces` or `pca`), `junction_split_reason`, `junction_fallback` | how each junction curve was cut into its anterior and posterior part; `pca` is `@uvc`'s fallback plane, with a warning |
-| `rv_interface_points`, `rv_interface_plus`, `rv_interface_minus` | the RV's ±π/2 sets |
+| `junction_split` (per curve: `threshold`, `pieces` or `pca`), `junction_split_reason`, `junction_fallback`, `junction_fallback_reason` | how each junction curve was cut into its anterior and posterior part; `pca` is `@uvc`'s fallback plane, with a warning, and `junction_fallback_reason` says why it was needed |
+| `rv_interface_points`, `rv_interface_plus`, `rv_interface_minus`, `rv_interface_lap2_distance` | the RV's ±π/2 sets; the largest distance, in mean edge lengths, from an RV interface vertex to the LV vertex whose second Laplace value gives its sign |
 | `base_from_valves` | True when every valve facet is the base (no bridge) |
 | `bridges`, `bridges_shared_vertices`, `bridge_fallback` | per bridge: its counts and clipping; the vertices on both bridges; per bridge whose cut failed: why (its valves are then the base) |
 
@@ -347,7 +358,7 @@ What differs, and why:
   the ±π/2 and 0 boundaries, and both are found differently: their septum and junctions come from
   their own pipeline (we have no surface tags for them), ours from the ridge Laplace and the
   Laplace split. Their RV φ is not bounded by ±π/2 (its range runs from −1.6 to −1.2 at the
-  lowest up to 1.5 to 1.8 at the highest), so their RV boundary values are not those of Bayer 2018 and `@uvc` (±π/2 on the interface).
+  lowest up to 1.5 to 1.8 at the highest), so their RV φ may not have the ±π/2 interface values of Bayer 2018 and `@uvc`.
 
 **The KCL patient mesh** (P079, `data/large/patients/4-mesh-uvc.vtk` of the paper repository; point
 data `COORDS_PHI`, `COORDS_RHO`, `COORDS_Z`, element tags 1, 3, 4) is not compared. It is an LV-only

@@ -73,7 +73,7 @@ from ..parallel import (
 from ..solvers import laplace as _laplace
 from ..surfaces import vertex_to_dof
 from . import geodesic
-from .inputs import UVCBoundaries
+from .inputs import UVCBoundaries, cobiveco_tags
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
 __all__ = ["APEX_BAND", "APEX_FAR", "APEX_VERTEX_TOL", "PAD", "apex_point", "z"]
@@ -101,7 +101,8 @@ def apex_point(
 ) -> np.ndarray:
     """The apex z starts from, a point (3,): ``point`` if given, else Cobiveco's apex (a vertex
     of the epicardial septal curve, `axes.heart_axes` with `transventricular.transventricular`
-    and the variant of `markers.detect_variant`).
+    and the variant of `markers.detect_variant`, on `inputs.cobiveco_tags`: an RV_SEPTUM marker
+    counts as RV endocardium, so the apex is the same with and without it).
 
     ``info`` (if given) gets ``"apex_method"`` (``"user"`` or ``"cobiveco"``) and ``"apex"``
     (``[x, y, z]``). Collective; the same point on every rank.
@@ -121,8 +122,10 @@ def apex_point(
             raise ValueError(f"apex point must be three finite numbers, got {point!r}")
         method = "user"
     else:
-        septum = transventricular(V, ffun, b, petsc_options)
-        p = np.asarray(heart_axes(V, ffun, b, septum, detect_variant(b)).apex, dtype=float)
+        # the RV septum is part of the RV endocardium for Cobiveco (`inputs.cobiveco_tags`)
+        tags = cobiveco_tags(V.mesh, ffun, b)
+        septum = transventricular(V, tags, b, petsc_options)
+        p = np.asarray(heart_axes(V, tags, b, septum, detect_variant(b)).apex, dtype=float)
         method = "cobiveco"
     if info is not None:
         info["apex_method"] = method

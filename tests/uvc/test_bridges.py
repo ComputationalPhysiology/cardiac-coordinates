@@ -26,6 +26,7 @@ from cardiac_coordinates.uvc.bridges import (
     RING_FREE_WALL,
     RING_SEPTUM,
     biv_bridge,
+    biv_cut_inputs,
     lv_bridge,
     lv_long_axis,
 )
@@ -153,6 +154,24 @@ def _built_or_fell_back(c, messages, ventricle):
     return False
 
 
+def test_ukb_cut_inputs_ignore_the_rv_septum_marker(ukb_mean_3mm):
+    """The cut inputs (Cobiveco's tv and the septal volume of its ridge Laplace) are the same
+    with the septum tagged RV_SEPTUM as with a single RV_ENDO tag (`inputs.cobiveco_tags`)."""
+    mesh, ffun, markers = ukb_mean_3mm
+    b = boundaries(markers)
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    plain = biv_cut_inputs(V, ffun, b)
+    septum = rv_septum(mesh, ffun, b, "laplace", 0.005, None, {})
+    tag = int(ffun.values.max()) + 1
+    values = ffun.values.copy()
+    values[np.isin(ffun.indices, septum)] = tag
+    tags = dolfinx.mesh.meshtags(mesh, ffun.dim, ffun.indices, values)
+    b2 = boundaries({**markers, "RV_SEPTUM": [tag]})
+    marked = biv_cut_inputs(V, tags, b2)
+    assert np.array_equal(marked.septal_volume, plain.septal_volume)
+    assert np.abs(marked.tv - plain.tv).max(initial=0.0) < 1e-12
+
+
 @pytest.fixture(scope="module")
 def ukb_bridges(ukb_mean_3mm):
     """The default `compute` (bridges on: the mesh has the four valves), and the bridges it builds
@@ -177,8 +196,9 @@ def test_ukb_both_bridges_by_default(ukb_bridges):
     c, V, _, brs = ukb_bridges
     assert c.options["bridges"] == ["lv", "rv"]
     assert set(np.unique(c.bridge.x.array)) <= {0.0, 1.0, 2.0}
-    if brs["lv"] is None or brs["rv"] is None:
-        return
+    for v in BRIDGE:
+        if brs[v] is None:
+            pytest.skip(f"{v} bridge fell back on this gmsh mesh")
     lv, rv = brs["lv"], brs["rv"]
     assert not np.any(lv.cells & rv.cells)
     shared = lv.vertices & rv.vertices
@@ -203,8 +223,8 @@ def test_ukb_bridge_cut(ukb_bridges, ventricle):
     (27 by the cut alone). RV: see `docs/uvc.md`."""
     c, V, _, brs = ukb_bridges
     br = brs[ventricle]
-    if br is None:
-        return  # fell back, checked in the fixture
+    if br is None:  # the fallback was recorded and checked in the fixture
+        pytest.skip(f"{ventricle} bridge fell back on this gmsh mesh")
     _, _, inflow, outflow = BRIDGE[ventricle]
     info = c.info["bridges"][ventricle]
     assert list(c.info)[0] == "base_from_valves" and c.info["base_from_valves"] is False
@@ -224,8 +244,8 @@ def test_ukb_bridge_z(ukb_bridges, ventricle):
     """z in [1, 1.25] on the bridge, z <= 1 off the bridges, and the ring values exact."""
     c, V, _, brs = ukb_bridges
     br = brs[ventricle]
-    if br is None:
-        return
+    if br is None:  # the fallback was recorded and checked in the fixture
+        pytest.skip(f"{ventricle} bridge fell back on this gmsh mesh")
     z = c.z.x.array
     on = br.vertices
     assert np.all(c.bridge.x.array[on] > 0.0)
@@ -265,8 +285,8 @@ def test_ukb_bridge_z_continuous_at_the_free_wall_ring(ukb_bridges, ventricle, b
     The septal ring is a step by design (1.25 against the ventricle's 1: median edge jump 0.25)."""
     c, V, _, brs = ukb_bridges
     br = brs[ventricle]
-    if br is None:
-        return
+    if br is None:  # the fallback was recorded and checked in the fixture
+        pytest.skip(f"{ventricle} bridge fell back on this gmsh mesh")
     z = c.z.x.array
     assert _ring_edge_jump(V, z, br, br.ring_free_wall) <= bound
     assert _ring_edge_jump(V, z, br, br.ring_septal) > 0.2
@@ -280,8 +300,8 @@ def test_ukb_bridge_phi_rho_nu(ukb_bridges, ventricle):
     on the LV bridge, +1 on the RV bridge."""
     c, V, _, brs = ukb_bridges
     br = brs[ventricle]
-    if br is None:
-        return
+    if br is None:  # the fallback was recorded and checked in the fixture
+        pytest.skip(f"{ventricle} bridge fell back on this gmsh mesh")
     phi, rho, nu = c.phi.x.array, c.rho.x.array, c.nu.x.array
     on = br.vertices
     inflow = br.inflow_rim & ~br.outflow_rim
@@ -350,8 +370,10 @@ def test_ukb_shared_rim_vertex_keeps_its_phi(ukb_mean_3mm, monkeypatch):
 
     monkeypatch.setattr(compute_module, "biv_bridge", with_shared_rim)
     c, messages = _compute_logged(mesh, ffun, markers)
-    if "lv" not in c.info.get("bridges", {}) or "rv" not in c.info.get("bridges", {}):
-        return  # a cut failed on this gmsh mesh: no shared vertex to force
+    for v in BRIDGE:  # a cut failed on this gmsh mesh: no shared vertex to force
+        if v not in c.info.get("bridges", {}):
+            assert v in c.info["bridge_fallback"]
+            pytest.skip(f"{v} bridge fell back on this gmsh mesh")
     one = forced["one"]
     assert _count(c.z.function_space, one) >= 1
     assert c.info["bridges_shared_vertices"] >= 1
@@ -507,7 +529,7 @@ def test_ukb_bridge_rank_independent(ukb_mean_3mm_geo):
         for k in noisy:
             assert abs(ours_info.get(k, 0.0) - ref_info.get(k, 0.0)) < 1e-7, (v, k)
     if not built:
-        return
+        pytest.skip("both bridges fell back on this gmsh mesh")
     V, _, brs = _biv_bridges(geo.mesh, geo.ffun, markers, built)
     n = V.dofmap.index_map.size_local
     x = gather(comm, dof_coordinates(V)[:n])

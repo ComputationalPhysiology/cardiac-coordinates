@@ -1,7 +1,7 @@
 """Compare `cardiac_coordinates.uvc.compute` with Cobiveco's ``@uvc`` (Octave) on the meshes of the
 reference comparison, one after the other; see README.md.
 
-    python3 compare_all.py --work /home/paper/uvc_work --out ../../docs/results/uvc_reference.json
+    python3 compare_all.py --work <work folder> --out ../../docs/results/uvc_reference.json
 
 Per mesh: our UVC, the inputs for ``@uvc`` (`export_inputs`), ``run_uvc.sh``, then
 `compare.uvc_error_stats`. A mesh that fails (ours or ``@uvc``) is recorded with its error and the
@@ -173,7 +173,12 @@ def pack(archive: Path, work: Path, names: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--work", type=Path, required=True, help="work folder, under /home/paper")
+    parser.add_argument(
+        "--work",
+        type=Path,
+        required=True,
+        help="work folder (the Octave container must see it)",
+    )
     parser.add_argument("--out", type=Path, required=True, help="JSON file for the statistics")
     parser.add_argument("--meshes", nargs="+", default=["all"], help="mesh names, or 'all'")
     parser.add_argument("--reuse", action="store_true", help="keep an existing @uvc result")

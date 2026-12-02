@@ -5,14 +5,14 @@
 #
 # OUT holds heart.vtu and heart_for_UVC.vtp; the result is OUT/result/result.vtu (point data tv,
 # tm, ab, rt, rtSin, rtCos) and the Octave output OUT/octave.log. OUT must be a folder both this
-# container and cardiac-octave see (under /home/paper). The inputs are first rewritten
+# container and cardiac-octave see (the same path in both). The inputs are first rewritten
 # uncompressed (VTK 9.1 in the Octave image cannot read compressed files): in place, so they are
-# the files that were run. UNCOMPRESS_VTK is the path of environment/octave/uncompress_vtk.py of
-# the paper repository (default: its place in the paper container).
+# the files that were run. UNCOMPRESS_VTK (required) is the path of uncompress_vtk.py in the Octave
+# recipe (environment/octave/ of the paper repository); OCTAVE_CONTAINER the container name.
 set -euo pipefail
 
 out=$(realpath "${1:?usage: run_uvc.sh OUT}")
-uncompress=${UNCOMPRESS_VTK:-/home/paper/environment/octave/uncompress_vtk.py}
+uncompress=${UNCOMPRESS_VTK:?set UNCOMPRESS_VTK to the path of uncompress_vtk.py of the Octave recipe}
 container=${OCTAVE_CONTAINER:-cardiac-octave}
 
 mkdir -p "$out/result"

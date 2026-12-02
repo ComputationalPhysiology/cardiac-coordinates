@@ -165,7 +165,7 @@ def compute(
     apex: Sequence[float] | np.ndarray | None = None,
     septum_seed: Sequence[float] | np.ndarray | None = None,
     septum_method: SeptumMethod = "laplace",
-    t_sept: float = T_SEPT,
+    t_sept: float | None = None,
     z_fronts: str = "single",
     bridges: Sequence[str] | None = None,
     petsc_options: dict | None = None,
@@ -190,7 +190,8 @@ def compute(
     septum_seed
         A point (3,) near the septum, the seed of ``septum_method="normals"`` (`septum.rv_septum`).
     septum_method, t_sept
-        How the RV septum is found when there is no RV_SEPTUM marker (`septum.rv_septum`).
+        How the RV septum is found when there is no RV_SEPTUM marker (`septum.rv_septum`);
+        ``t_sept`` (default `septum.T_SEPT`) and ``septum_seed`` need ``septum_method="normals"``.
     z_fronts
         ``"single"`` (default): z measures the true shortest distance to the base (Bayer 2018 §2.4);
         ``"per_source"``: ``@uvc``'s one fast-marching front per base vertex, which differs from it
@@ -226,8 +227,9 @@ def compute(
     ------
     ValueError
         For missing, misnamed or partial markers, an unknown ``septum_method``, a ``t_sept`` that
-        is not positive, a ``z_fronts`` other than the two, or an ``apex`` or ``septum_seed`` that
-        is not a finite point, or ``bridges`` with an unknown bridge or without its valves:
+        is not positive, a ``septum_seed`` or ``t_sept`` without ``septum_method="normals"``, a
+        ``z_fronts`` other than the two, or an ``apex`` or ``septum_seed`` that is not a finite
+        point, or ``bridges`` with an unknown bridge or without its valves:
         checked before any solve, on every rank. Also, from the steps, for a
         mesh whose septum is so thin
         that the LV has no interface inside the mesh (no junction curves, such as a one-cell-thick
@@ -241,6 +243,13 @@ def compute(
     seed_p = _point("septum_seed", septum_seed)
     if septum_method not in ("laplace", "normals"):
         raise ValueError(f"septum_method must be 'laplace' or 'normals', got {septum_method!r}")
+    if septum_method != "normals":  # as the CLI's --septum-seed / --t-sept
+        given = [k for k, v in (("septum_seed", septum_seed), ("t_sept", t_sept)) if v is not None]
+        if given:
+            verb = "needs" if len(given) == 1 else "need"
+            raise ValueError(f"{' and '.join(given)} {verb} septum_method='normals'")
+    if t_sept is None:
+        t_sept = T_SEPT
     if not t_sept > 0.0:
         raise ValueError(f"t_sept must be positive, got {t_sept}")
     if z_fronts not in ("single", "per_source"):
@@ -260,7 +269,7 @@ def compute(
 
     info: dict[str, Any] = {"base_from_valves": b.base is None}  # updated after the cut
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
-    septum = rv_septum(mesh, ffun, b, septum_method, t_sept, seed_p, info)
+    septum = rv_septum(mesh, ffun, b, septum_method, t_sept, seed_p, info, petsc_options)
     s = split(V, ffun, b, septum, petsc_options, info)
     brs = _bridges(V, ffun, b, s, septum, bridges, petsc_options, info)
     info["base_from_valves"] = b.base is None and not brs

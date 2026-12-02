@@ -110,7 +110,8 @@ class Coordinates(CardiacCoordinates):
     """The coordinates of a biventricular mesh and everything they were computed from.
 
     A `CardiacCoordinates` with ``method = "cobiveco"`` (the base's fields are documented there);
-    those specific to Cobiveco and CobivecoX are:
+    those specific to Cobiveco and CobivecoX are (the base's fields come first positionally, and
+    ``regions`` is keyword-only):
 
     - ``variant``: ``"cobiveco"`` (flat base) or ``"cobivecox"`` (four valves).
     - ``tv``, ``tm``, ``ab``, ``rt``, ``rt_sin``, ``rt_cos``: the coordinates, P1 functions on the

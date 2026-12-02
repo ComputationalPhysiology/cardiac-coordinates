@@ -44,7 +44,7 @@ from scipy.spatial import cKDTree
 
 from ..parallel import TIE_RTOL, canonical_ids, dof_coordinates, gather, nearest
 from ..surfaces import vertex_to_dof
-from .inputs import UVCBoundaries
+from .inputs import UVCBoundaries, cobiveco_tags
 
 __all__ = ["MAX_AREA_FRACTION", "MIN_AREA_FRACTION", "T_SEPT", "SeptumMethod", "rv_septum"]
 
@@ -244,14 +244,21 @@ def _grow_region(
 
 
 def _ridge_values(
-    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: UVCBoundaries, facets: np.ndarray
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: UVCBoundaries,
+    facets: np.ndarray,
+    petsc_options: dict | None = None,
 ) -> np.ndarray:
-    """The Cobiveco ridge Laplace value (mean of the vertices) of each of the local ``facets``.
-    Collective (two Laplace solves)."""
+    """The Cobiveco ridge Laplace value (mean of the vertices) of each of the local ``facets``
+    (on `inputs.cobiveco_tags`). Collective (two Laplace solves, with ``petsc_options``)."""
     from ..transmural import ridge_laplace
     from ..transventricular import transventricular
 
-    r = ridge_laplace(V, ffun, b, transventricular(V, ffun, b), "cobiveco")
+    tags = cobiveco_tags(V.mesh, ffun, b)
+    r = ridge_laplace(
+        V, tags, b, transventricular(V, tags, b, petsc_options), "cobiveco", petsc_options
+    )
     mesh = V.mesh
     fdim = mesh.topology.dim - 1
     mesh.topology.create_connectivity(fdim, 0)
@@ -261,10 +268,13 @@ def _ridge_values(
 
 
 def _laplace_septum(
-    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: UVCBoundaries
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: UVCBoundaries,
+    petsc_options: dict | None = None,
 ) -> np.ndarray:
     rv = _owned_facets(V.mesh, ffun, [b.rv_endo])
-    return np.sort(rv[_ridge_values(V, ffun, b, rv) > 0.5]).astype(np.int32)
+    return np.sort(rv[_ridge_values(V, ffun, b, rv, petsc_options) > 0.5]).astype(np.int32)
 
 
 def rv_septum(
@@ -275,6 +285,7 @@ def rv_septum(
     t_sept: float = T_SEPT,
     seed: np.ndarray | None = None,
     info: dict[str, Any] | None = None,
+    petsc_options: dict | None = None,
 ) -> np.ndarray:
     """The RV septum: local indices of the owned facets of ``mesh`` on it, sorted.
 
@@ -293,8 +304,9 @@ def rv_septum(
     ``info`` (if given) gets ``"septum_method"``, the method that made the result (``"marker"``,
     ``"laplace"`` or ``"normals"``), and with ``"normals"`` requested also ``"septum_seed"`` (the
     seed vertex, ``[x, y, z]``), ``"septum_t_sept"`` and ``"septum_area_fraction"`` (of the
-    grown region), all plain Python values. Collective; the same facets on any number of ranks
-    (the Laplace septum up to its Krylov solves).
+    grown region), all plain Python values. ``petsc_options``: of the two Laplace solves of the
+    Laplace septum (default `solvers.default_petsc_options`). Collective; the same facets on any
+    number of ranks (the Laplace septum up to its Krylov solves).
 
     Raises
     ------
@@ -336,7 +348,7 @@ def rv_septum(
                 out["septum_fallback"] = {"reason": reason, "area_fraction": g.area_fraction}
         if facets is None:
             out["septum_method"] = "laplace"
-            facets = _laplace_septum(V, ffun, b)
+            facets = _laplace_septum(V, ffun, b, petsc_options)
     if info is not None:
         info.update(out)
     return facets
