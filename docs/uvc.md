@@ -152,3 +152,62 @@ vertices; the UKB mean shape is not in it) in two runs: the default (bounds per 
 above, about twice the measured value; outlier counts as measured) and one with `@uvc`'s fronts, PCA
 plane and ties (the tight bounds of the first comparison). It checks the location of each outlier
 vertex, with the measured values in its comments.
+
+## Valve bridges
+
+On a mesh with valve openings, `compute(..., bridges=("lv",))` cuts off the LV valve bridge of Bayer
+et al. (2018, §2.9.2: the wall between the mitral and the aortic valve) and gives it its own z and φ:
+z = 1.0 on the ring touching the free wall and 1.25 on the ring touching the septum, φ = −π on the
+mitral and +π on the aortic side, so z > 1 only in the bridge. The default (`bridges=()`) keeps all
+valve facets as the base, as `@uvc` does. The rings are not placed by hand as in the paper: they are
+the two cut faces of the CobivecoX cut, the septal one being the one nearer the septal surface. The
+rules, and why a rule per vertex does not work, are in [Differences](differences.md#valve-bridges-bayer-2018-292-rings-from-the-cobivecox-cut).
+There is no reference to compare with (`@uvc` has no bridges); the checks are the values the paper
+states, continuity at the free-wall ring, robustness and rank independence (`tests/uvc/test_bridges.py`).
+The RV bridge is not implemented yet.
+
+**The cut succeeded on all ten CobivecoX patients, on 9 of 10 fresh UKB mean shapes at 3 mm (BiV)
+and on all 15 UKB LV-only meshes tried (3 and 5 mm). On every mesh it cut, z spans exactly [1, 1.25]
+in the bridge with the ring values exact, φ is exactly −π / +π on the mitral / aortic rim, z stays
+at most 1 (+1e-10) off the bridge, and the two cut faces are told apart by a clear margin of distance
+to the septum on all but one patient.** Where the cut fails (the start search finds no vertex near an
+MV start point, as on coarse UKB meshes), `compute` warns, records the reason in
+`info["bridge_fallback"]` and keeps the valve facets as the base.
+
+| mesh | bridge vertices | ring septal / free wall | mean distance to the septum, septal / free-wall ring (mm) | MV, AV vertices in the bridge | free-wall ring: max z jump on an edge |
+|---|---|---|---|---|---|
+| CHD0017001 | 1766 | 117 / 156 | 13.8 / 23.6 | 341/1023, 153/343 | 0.012 |
+| CHD0033401 | 1509 | 107 / 130 | 15.1 / 21.4 | 316/981, 147/326 | 0.013 |
+| CHD1055302 | 1082 | 77 / 83 | 10.1 / 10.9 | 226/739, 128/285 | 0.006 |
+| CHD3568301 | 2258 | 125 / 162 | 13.6 / 18.6 | 394/1098, 171/400 | 0.015 |
+| CHD3667101 | 1332 | 65 / 186 | 3.5 / 23.8 | 350/892, 143/338 | 0.009 |
+| CHD4918401 | 1616 | 83 / 112 | 7.8 / 18.8 | 242/553, 154/326 | 0.010 |
+| CHD5287101 | 1598 | 132 / 97 | 6.8 / 17.7 | 259/796, 129/276 | 0.013 |
+| CHD5762701 | 1833 | 103 / 130 | 9.9 / 20.2 | 334/833, 133/294 | 0.012 |
+| CHD7552902 | 1478 | 94 / 83 | 12.0 / 22.2 | 229/729, 170/371 | 0.008 |
+| CHD9100701 | 2426 | 171 / 178 | 7.6 / 15.2 | 456/1255, 134/297 | 0.015 |
+| UKB mean, 3 mm (9 meshes) | 301 to 343 | 35 to 46 / 32 to 49 | 7.4 to 9.3 / 14.0 to 16.9 | 54 to 65 of about 150, 24 to 29 of 44 to 45 | 0.037 (one mesh) |
+| UKB LV-only, 3 mm (10) | 284 to 339 | 35 to 43 / 33 to 41 | 4.9 to 5.9 / 11.0 to 14.3 | 53 to 66, 24 to 30 | |
+| UKB LV-only, 5 mm (5) | 164 to 187 | 27 to 30 / 25 to 27 | 4.8 to 6.1 / 10.6 to 13.2 | | |
+
+Every ring is in exactly two parts with no island. The bridge's vertices are the vertices of the cells
+of CobivecoX's LV bridge (`split_bridges`' `lv_cells`) on all ten patients, and the septal ring is the cut
+face CobivecoX calls septal (further along its left-right axis) on all ten. What the table shows:
+
+- **The septal and free-wall rings are far apart except on CHD1055302** (10.1 against 10.9 mm): there
+  the choice rests on a 0.8 mm margin; check it if that patient's bridge matters.
+- **The free-wall ring is continuous**: z is 1 on it from both sides and no edge from it jumps by more
+  than 0.015 on the patients and 0.037 on the UKB mean shape (an edge of z near the base is 0.01 to 0.025
+  there). The septal ring steps from about 1 to 1.25, as in the paper.
+- **The cut gives only part of the AV to the bridge** (24 to 30 of the 44 to 45 AV vertices of the UKB
+  mean shape; 285 to 400 of the patients' AV vertices are outside the bridge, more than inside): the
+  paper gives the whole outflow valve to the bridge. The rest of the AV stays the ventricle's base.
+- **ρ in the bridge reaches 1 only where its outer surface is epicardium.** On the patients the
+  bridge's outer surface is tagged BASE (374 to 676 bridge vertices, none or 6 on EPI), where ρ has no
+  boundary value, so ρ in the bridge stays below 0.13 to 0.62 on eight patients. On the UKB meshes
+  (outer surface EPI) ρ spans [0, 1] in the bridge.
+- **Clipping**: z and φ in the bridge are clipped to [1, 1.25] and [−π, π]; the largest change was
+  0.017 in φ (CHD3667101) and 5e-5 in z (a UKB mesh), the discrete maximum principle failing on
+  obtuse tetrahedra.
+- **Ranks**: on 1, 2 and 3 ranks the bridge, its rings and its info are identical; z differs from the
+  serial run by at most 6.2e-10 and φ by 1.0e-9 (UKB mean shape, 3 mm).

@@ -27,7 +27,8 @@ class UVC(CardiacCoordinates):
       the mesh vertices (also on a higher-order mesh): ``z`` apicobasal, ``rho`` transmural,
       ``phi`` rotational, ``nu`` ventricle (-1 LV, +1 RV), ``phi_sin`` and ``phi_cos`` the sine
       and cosine of ``phi``.
-    - ``bridge``: with valves only (else None): 0 ventricles, 1 LV bridge, 2 RV bridge.
+    - ``bridge``: when ``compute`` cut valve bridges off (``bridges=...``, else None): 0
+      ventricles, 1 LV bridge, 2 RV bridge (not implemented yet); all 0 after a failed cut.
     - ``septum_facets``: the RV septum: the facets of ``mesh`` owned by this rank (local indices).
     - ``apex``: the apex used, a point (3,).
     - ``info``: what the computation did, JSON-able: the fallbacks taken and the numbers that
@@ -49,7 +50,7 @@ class UVC(CardiacCoordinates):
 
     def fields(self) -> dict[str, dolfinx.fem.Function]:
         """The coordinates under their output names: ``z``, ``rho``, ``phi``, ``nu``,
-        ``phi_sin``, ``phi_cos`` and, with valves, ``bridge``."""
+        ``phi_sin``, ``phi_cos`` and, with valve bridges, ``bridge``."""
         out = {
             "z": self.z,
             "rho": self.rho,

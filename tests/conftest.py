@@ -224,9 +224,10 @@ def reference_zip():
         pytest.skip(f"CobivecoX data not available: {e}")
 
 
-def _ukb_mean_geometry(request, tmp_path_factory, char_length):
+def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
     """The UKB mean shape (ED) meshed at ``char_length`` mm with cardiac-geometriesx and ukb-atlas,
-    generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``):
+    generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``, or
+    ``ukb_<geometry>_ed_<char_length>`` for another ``geometry`` such as ``"lv"``):
     (geometry, folder); the folder also holds ukb-atlas's ``landmarks_ED.json``."""
     cg_mesh = pytest.importorskip("cardiac_geometries.mesh")
     try:
@@ -242,7 +243,8 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length):
     outdir = None
     if comm.rank == 0:
         try:
-            outdir = str(request.config.cache.mkdir(f"ukb_mean_ed_{char_length:g}"))
+            name = "mean" if geometry == "biv" else geometry
+            outdir = str(request.config.cache.mkdir(f"ukb_{name}_ed_{char_length:g}"))
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
     outdir = comm.bcast(outdir, root=0)
@@ -250,6 +252,8 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length):
     kwargs = dict(
         char_length_max=char_length, char_length_min=char_length, create_fibers=False, comm=comm
     )
+    if geometry != "biv":
+        kwargs["geometry"] = geometry
     try:
         geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
     except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh
@@ -267,10 +271,26 @@ def ukb_mean_geo(request, tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def ukb_mean_3mm(request, tmp_path_factory):
+def ukb_mean_3mm_geo(request, tmp_path_factory):
+    """The UKB mean shape at ``char_length`` 3 mm: (geometry, folder), see `_ukb_mean_geometry`."""
+    return _ukb_mean_geometry(request, tmp_path_factory, 3.0)
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_3mm(ukb_mean_3mm_geo):
     """The UKB mean shape at ``char_length`` 3 mm (about 10 000 vertices, h 3.3 mm): the size at
     which the UVC runs (it needs at most 3.5 mm, docs/uvc.md). ``(mesh, ffun, markers)``."""
-    geo, _ = _ukb_mean_geometry(request, tmp_path_factory, 3.0)
+    geo, _ = ukb_mean_3mm_geo
+    markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+    return geo.mesh, geo.ffun, markers
+
+
+@pytest.fixture(scope="session")
+def ukb_lv_3mm(request, tmp_path_factory):
+    """The UKB mean shape, LV only (``geometry="lv"``: LV_ENDO, EPI, RV_SEPTUM, SEPTAL_BRIDGE, MV,
+    AV), at ``char_length`` 3 mm (about 5 800 vertices). ``(mesh, ffun, markers)``, markers
+    ``name -> [tag]``."""
+    geo, _ = _ukb_mean_geometry(request, tmp_path_factory, 3.0, geometry="lv")
     markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
     return geo.mesh, geo.ffun, markers
 

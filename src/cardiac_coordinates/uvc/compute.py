@@ -14,28 +14,44 @@ module, see there:
 A mesh with the four valves and no ``BASE`` marker: all valve facets are the base of the
 ventricles, as ``@uvc`` does for an input surface without a separate base. This is the documented
 default for valve meshes, a recorded choice and not a fallback: ``info["base_from_valves"]`` is
-True and nothing is warned. The bridges of the valve variant come with Task 11 (``UVC.bridge`` is
-None).
+True and nothing is warned (``UVC.bridge`` is None).
+
+With ``bridges=("lv",)`` the LV valve bridge of Bayer 2018 §2.9.2 is cut off and gets its own z
+and φ (`bridges`): z = 1 on its free-wall ring, 1.25 on its septal ring, φ = -π on the MV and +π
+on the AV; the ventricles' base is then the cut surface and the valve rims outside the bridge
+(``info["base_from_valves"]`` is False), ρ is the LV ρ continued into the bridge and ν = -1 on
+it; ``UVC.bridge`` is 1 on the bridge's vertices and 0 elsewhere. If the cut fails (a
+`bridges.BridgePathError`), one warning is logged, ``info["bridge_fallback"]["lv"]`` records why,
+and the valve facets stay the base for that bridge (``UVC.bridge`` is 0 everywhere).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 import dolfinx
 import numpy as np
 
+from ..bridges import BridgePathError
 from ..parallel import canonical_ids, gather, owned_to_ghosts
 from .apicobasal import apex_point, z
+from .bridges import ValveBridge, biv_lv_bridge
 from .inputs import boundaries
 from .result import UVC
 from .rotational import _rotational_lv, phi_rv
 from .septum import T_SEPT, SeptumMethod, rv_septum
-from .split import fill, split
+from .split import _facet_mask, _owned_facets, fill, split
 from .transmural import rho
 
-__all__ = ["compute"]
+__all__ = ["BRIDGES", "compute"]
+
+logger = logging.getLogger("cardiac_coordinates")
+
+#: the valve bridges `compute` can cut off (``bridges``)
+BRIDGES = ("lv",)
 
 
 def _point(name: str, value: Sequence[float] | np.ndarray | None) -> np.ndarray | None:
@@ -74,6 +90,31 @@ def _field(V: dolfinx.fem.FunctionSpace, values: np.ndarray, name: str) -> dolfi
     return f
 
 
+def _lv_bridge(V, ffun, b, s, septum, petsc_options, info) -> ValveBridge | None:
+    """`bridges.biv_lv_bridge`, or None after a failed cut (one warning, recorded in ``info``)."""
+    try:
+        br = biv_lv_bridge(V, ffun, b, s, septum, petsc_options)
+    except BridgePathError as e:  # raised on every rank together
+        if V.mesh.comm.rank == 0:
+            logger.warning(
+                "UVC: the LV valve bridge could not be cut (%s); the MV and AV facets are the "
+                "base instead",
+                e,
+            )
+        info.setdefault("bridge_fallback", {})["lv"] = str(e)
+        return None
+    info.setdefault("bridges", {})["lv"] = br.info
+    return br
+
+
+def _bridge_base(V, ffun, b, br: ValveBridge) -> np.ndarray:
+    """The ventricles' base with the bridge cut off: the ring and the BASE and valve vertices that
+    are not inside the bridge (bool per local dof)."""
+    tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
+    rims = _facet_mask(V, _owned_facets(V.mesh, ffun, tags))
+    return br.ring | (rims & ~(br.vertices & ~br.ring))
+
+
 def compute(
     mesh: dolfinx.mesh.Mesh,
     ffun: dolfinx.mesh.MeshTags,
@@ -85,6 +126,7 @@ def compute(
     septum_method: SeptumMethod = "laplace",
     t_sept: float = T_SEPT,
     z_fronts: str = "single",
+    bridges: Sequence[str] = (),
     petsc_options: dict | None = None,
 ) -> UVC:
     """Compute the Universal Ventricular Coordinates of a biventricular mesh. Collective.
@@ -112,6 +154,9 @@ def compute(
         ``"single"`` (default): z measures the true shortest distance to the base (Bayer 2018 §2.4);
         ``"per_source"``: ``@uvc``'s one fast-marching front per base vertex, which differs from it
         by at most 0.0086 in z on the reference meshes (docs/differences.md).
+    bridges
+        The valve bridges to cut off (Bayer 2018 §2.9.2, `bridges`): ``()`` (default, all valve
+        facets are the base, as ``@uvc``) or ``("lv",)``, the LV bridge (needs MV and AV).
     petsc_options
         PETSc options of every Laplace solve (default `solvers.default_petsc_options`).
 
@@ -124,7 +169,9 @@ def compute(
         records the inputs (``names``, ``apex_given`` and ``apex``, ``septum_method``,
         ``t_sept``, ``septum_seed``, ``z_fronts``, ``petsc_options``); ``info`` the choices made and
         the
-        fallbacks taken (JSON-able): ``septum_method`` (and ``septum_fallback``), ``septum_empty``,
+        fallbacks taken (JSON-able): ``bridges`` (per bridge cut: the counts of
+        `bridges.ValveBridge`), ``bridge_fallback`` (per bridge that could not be cut: why),
+        ``septum_method`` (and ``septum_fallback``), ``septum_empty``,
         ``apex_method``, ``apex``, the apex and geodesic entries of `apicobasal.z`,
         ``junction_split`` (per curve: ``threshold``, ``pieces`` or ``pca``), ``junction_fallback``,
         the ``rv_interface_*`` counts and ``base_from_valves`` (True when
@@ -136,7 +183,8 @@ def compute(
     ValueError
         For missing, misnamed or partial markers, an unknown ``septum_method``, a ``t_sept`` that
         is not positive, a ``z_fronts`` other than the two, or an ``apex`` or ``septum_seed`` that
-        is not a finite point: checked before any solve, on every rank. Also, from the steps, for a
+        is not a finite point, or ``bridges`` with an unknown bridge or without the MV and AV:
+        checked before any solve, on every rank. Also, from the steps, for a
         mesh whose septum is so thin
         that the LV has no interface inside the mesh (no junction curves, such as a one-cell-thick
         septum), and the other cases named in `rotational` and `apicobasal` (on every rank).
@@ -153,19 +201,53 @@ def compute(
         raise ValueError(f"t_sept must be positive, got {t_sept}")
     if z_fronts not in ("single", "per_source"):
         raise ValueError(f"z_fronts must be 'single' or 'per_source', got {z_fronts!r}")
+    bridges = tuple(bridges) if not isinstance(bridges, str) else (bridges,)
+    unknown = sorted(set(bridges) - set(BRIDGES))
+    if unknown:
+        raise ValueError(f"unknown bridges {unknown}; choose from {list(BRIDGES)}")
+    if "lv" in bridges and (b.mv is None or b.av is None):
+        raise ValueError("the LV bridge needs the MV and AV markers")
 
-    info: dict[str, Any] = {"base_from_valves": b.base is None}
+    info: dict[str, Any] = {}
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
     septum = rv_septum(mesh, ffun, b, septum_method, t_sept, seed_p, info)
     s = split(V, ffun, b, septum, petsc_options, info)
-    rho_f = rho(s, ffun, b, septum, petsc_options)
+    lv_br = _lv_bridge(V, ffun, b, s, septum, petsc_options, info) if "lv" in bridges else None
+    info["base_from_valves"] = b.base is None and lv_br is None
+    # ρ and φ are filled with the bridge on the LV side (ν = -1 there)
+    s_fill = s
+    base = None
+    if lv_br is not None:
+        side = s.side.copy()
+        side[lv_br.vertices] = -1
+        s_fill = dataclasses.replace(s, side=side, nu=_field(V, side.astype(float), "nu"))
+        base = _bridge_base(V, ffun, b, lv_br)
+    rho_f = rho(s_fill, ffun, b, septum, petsc_options)
     apex_used = apex_point(V, ffun, b, apex_p, petsc_options, info)
     z_f, z_laplace = z(
-        V, ffun, b, s, apex_used, petsc_options, info, septum_facets=septum, fronts=z_fronts
+        V,
+        ffun,
+        b,
+        s,
+        apex_used,
+        petsc_options,
+        info,
+        septum_facets=septum,
+        fronts=z_fronts,
+        base=base,
     )
     rot = _rotational_lv(s, ffun, b, septum, z_laplace, apex_used, petsc_options, info)
     phi_rv_values = phi_rv(s, rot, petsc_options, info)
-    phi_values = fill(s, rot.phi, phi_rv_values)
+    phi_values = fill(s_fill, rot.phi, phi_rv_values)
+    bridge = None
+    if bridges:
+        bridge = _field(V, np.zeros(phi_values.size), "bridge")
+    if lv_br is not None:
+        on = lv_br.vertices
+        z_f.x.array[on] = lv_br.z[on]
+        phi_values[on] = lv_br.phi[on]
+        assert bridge is not None
+        bridge.x.array[on] = 1.0
 
     phi = _field(V, phi_values, "phi")
     laplace = {
@@ -190,16 +272,17 @@ def compute(
             "t_sept": float(t_sept),
             "septum_seed": None if seed_p is None else [float(v) for v in seed_p],
             "z_fronts": z_fronts,
+            "bridges": list(bridges),
             "petsc_options": None if petsc_options is None else dict(petsc_options),
         },
         version=__version__,
         z=z_f,
         rho=rho_f,
         phi=phi,
-        nu=s.nu,
+        nu=s_fill.nu,
         phi_sin=_field(V, np.sin(phi_values), "phi_sin"),
         phi_cos=_field(V, np.cos(phi_values), "phi_cos"),
-        bridge=None,
+        bridge=bridge,
         septum_facets=np.asarray(septum, dtype=np.int32),
         apex=np.asarray(apex_used, dtype=float),
         info=info,

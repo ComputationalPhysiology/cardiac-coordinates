@@ -259,6 +259,7 @@ def _apicobasal(
     petsc_options: dict | None,
     info: dict[str, Any] | None,
     fronts: str = "single",
+    base_mask: np.ndarray | None = None,
 ) -> _Apicobasal:
     mesh = V.mesh
     comm = mesh.comm
@@ -266,8 +267,11 @@ def _apicobasal(
     x = dof_coordinates(V)
     nd = num_dofs(V)
     sept = np.empty(0, np.int32) if septum_facets is None else septum_facets
-    base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
-    base = _facet_mask(V, _owned_facets(mesh, ffun, base_tags))
+    if base_mask is None:
+        base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
+        base = _facet_mask(V, _owned_facets(mesh, ffun, base_tags))
+    else:
+        base = np.asarray(base_mask, dtype=bool)
     epi = _facet_mask(V, _owned_facets(mesh, ffun, [b.epi])) & ~base
     lv_d, _, fw_d = _dirichlet_dofs(V, ffun, b, sept)
     lv_endo = np.zeros(nd, bool)
@@ -393,6 +397,7 @@ def z(
     *,
     septum_facets: np.ndarray | None = None,
     fronts: str = "single",
+    base: np.ndarray | None = None,
 ) -> tuple[dolfinx.fem.Function, dolfinx.fem.Function]:
     """z and its Laplace solution (0 on the apex nodes, 1 on the base) as P1 functions on ``V``
     (owned and ghost values), see the module docstring. Collective.
@@ -403,7 +408,9 @@ def z(
     endocardium. ``fronts``: ``"single"`` (default), the distance to the base is one fast-marching
     front from all base vertices (the shortest distance, Bayer 2018 §2.4); ``"per_source"``,
     ``@uvc``'s one front per base vertex (`geodesic.fast_marching`; z differs by at most 0.0086
-    on the reference meshes).
+    on the reference meshes). ``base``: bool per local dof (owned and ghost, the same on every rank
+    that holds the dof), the base vertices (z = 1); default the BASE and valve facets. With the LV
+    valve bridge (`bridges`) it is the cut surface and the valve rims outside the bridge.
 
     ``info`` (if given) gets ``"apex_epi"`` (the epicardial LV-RV apex vertex, ``[x, y, z]``),
     ``"apex_vertex_excluded"`` (whether a vertex at ``apex`` was skipped),
@@ -419,5 +426,5 @@ def z(
         vertex, or the apex point cannot be reached from the base on the surface (on every
         rank).
     """
-    r = _apicobasal(V, ffun, b, split, apex, septum_facets, petsc_options, info, fronts)
+    r = _apicobasal(V, ffun, b, split, apex, septum_facets, petsc_options, info, fronts, base)
     return r.z, r.laplace
