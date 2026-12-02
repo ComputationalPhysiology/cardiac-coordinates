@@ -2,10 +2,17 @@
 
 ::
 
-    cardiac-coordinates INPUT -o OUTPUT [--backend vtkhdf] [--variant cobiveco|cobivecox]
-        [--markers FILE] [--names KEY=NAME] [--fiber-methods bayer|doste]
-        [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
-        [--petsc-option KEY=VALUE] [--trajectory-petsc-option KEY=VALUE]
+    cardiac-coordinates INPUT -o OUTPUT [--backend vtkhdf] [--markers FILE] [--names KEY=NAME]
+        [--petsc-option KEY=VALUE]
+        [--method cobiveco] [--variant cobiveco|cobivecox] [--fiber-methods bayer|doste]
+            [--regions [--levels ab|short-axis] [--rv-septum-fraction F]]
+            [--trajectory-petsc-option KEY=VALUE]
+        --method uvc [--apex X Y Z] [--septum-method laplace|normals [--septum-seed X Y Z]
+            [--t-sept T]] [--bridges lv [rv] | --no-bridges] [--z-fronts single|per_source]
+
+``--method cobiveco`` (the default) computes Cobiveco or CobivecoX (`result.compute`), ``--method
+uvc`` the Universal Ventricular Coordinates of Bayer et al. 2018 (`uvc.compute`, defaults as
+there: bridges on a mesh with the four valves). An option of the other method is an error.
 
 ``--names``, ``--fiber-methods``, ``--petsc-option`` and ``--trajectory-petsc-option`` take one
 item each and can be repeated, before or after INPUT. PETSc options are ``KEY=VALUE`` without the
@@ -36,8 +43,33 @@ from .inputs import SUFFIX_BACKENDS, from_cobiveco_folder, infer_backend, read
 from .io import BACKENDS, save
 from .regions import regions
 from .result import FIBER_METHODS, compute
+from .uvc import compute as uvc_compute
+from .uvc.compute import BRIDGES
 
-__all__ = ["build_parser", "main", "parse_option"]
+__all__ = ["METHODS", "build_parser", "main", "parse_option"]
+
+#: the coordinate methods of ``--method``
+METHODS = ("cobiveco", "uvc")
+#: per method, the destinations of the options only it takes, with their flags for the message
+_METHOD_OPTIONS = {
+    "cobiveco": {
+        "variant": "--variant",
+        "fiber_methods": "--fiber-methods",
+        "regions": "--regions",
+        "levels": "--levels",
+        "rv_septum_fraction": "--rv-septum-fraction",
+        "trajectory_petsc_option": "--trajectory-petsc-option",
+    },
+    "uvc": {
+        "apex": "--apex",
+        "septum_seed": "--septum-seed",
+        "septum_method": "--septum-method",
+        "t_sept": "--t-sept",
+        "bridges": "--bridges",
+        "no_bridges": "--no-bridges",
+        "z_fronts": "--z-fronts",
+    },
+}
 
 #: backends of the output: what `save` accepts
 OUTPUT_BACKENDS = BACKENDS + tuple(f"{b}-serial" for b in BACKENDS)
@@ -105,8 +137,9 @@ def build_parser() -> argparse.ArgumentParser:
     """The argument parser (one group per concern, so later options slot in)."""
     p = _Parser(
         prog="cardiac-coordinates",
-        description="Biventricular Cobiveco/CobivecoX coordinates of a mesh, saved to a file "
-        "that cardiac_coordinates.load reads (and ParaView opens, for VTKHDF).",
+        description="Biventricular Cobiveco/CobivecoX coordinates or Universal Ventricular "
+        "Coordinates (UVC) of a mesh, saved to a file that cardiac_coordinates.load reads (and "
+        "ParaView opens, for VTKHDF).",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument(
@@ -147,10 +180,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="KEY=NAME",
         help="remap a marker name, e.g. --names lv_endo=LV --names rv_endo=RV (repeatable; keys: "
-        "lv_endo, rv_endo, epi, base, mv, av, tv, pv)",
+        "lv_endo, rv_endo, epi, base, mv, av, tv, pv, and rv_septum with --method uvc)",
     )
 
-    comp = p.add_argument_group("computation")
+    p.add_argument(
+        "--method",
+        choices=METHODS,
+        default="cobiveco",
+        help="the coordinates: cobiveco (default; Cobiveco or CobivecoX, see --variant) or uvc "
+        "(Bayer et al. 2018)",
+    )
+
+    comp = p.add_argument_group("cobiveco (--method cobiveco)")
     comp.add_argument(
         "--variant",
         choices=("cobiveco", "cobivecox"),
@@ -178,6 +219,54 @@ def build_parser() -> argparse.ArgumentParser:
         "--rv-septum-fraction",
         type=float,
         help="the RV's share of the septum in [0, 1] (default 0.5)",
+    )
+
+    uvc = p.add_argument_group("uvc (--method uvc)")
+    uvc.add_argument(
+        "--apex",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="the apex point z starts from (default: Cobiveco's apex)",
+    )
+    uvc.add_argument(
+        "--septum-method",
+        choices=("laplace", "normals"),
+        help="how the RV septum is found without an RV_SEPTUM marker: laplace (default, the "
+        "ridge Laplace above 0.5) or normals (Bayer's region growing)",
+    )
+    uvc.add_argument(
+        "--septum-seed",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="a point inside the RV septum, the seed of --septum-method normals (default: the RV "
+        "endocardial vertex nearest the LV endocardium)",
+    )
+    uvc.add_argument(
+        "--t-sept",
+        type=float,
+        help="threshold of --septum-method normals on 1 - n.n' of neighbouring facets (default "
+        "0.005)",
+    )
+    bridges = uvc.add_mutually_exclusive_group()
+    bridges.add_argument(
+        "--bridges",
+        nargs="+",
+        choices=BRIDGES,
+        help="the valve bridges to cut off: lv (needs MV, AV), rv (needs TV, PV) or both "
+        "(default: those whose valves the mesh has)",
+    )
+    bridges.add_argument(
+        "--no-bridges",
+        action="store_true",
+        help="no valve bridges: every valve facet is the base (as Cobiveco's @uvc)",
+    )
+    uvc.add_argument(
+        "--z-fronts",
+        choices=("single", "per_source"),
+        help="single (default): z from the true distance to the base; per_source: @uvc's one "
+        "front per base vertex",
     )
 
     solver = p.add_argument_group("solvers")
@@ -234,6 +323,49 @@ def _check_input_backend(backend: str) -> None:
         )
 
 
+def _check_method(args: argparse.Namespace) -> None:
+    """An option of the other method is an error (argparse leaves unset options None, False or
+    [])."""
+    for method, options in _METHOD_OPTIONS.items():
+        if method == args.method:
+            continue
+        given = [
+            flag for dest, flag in options.items() if getattr(args, dest) not in (None, False, [])
+        ]
+        if given:
+            raise InputError(
+                f"{', '.join(given)} {'applies' if len(given) == 1 else 'apply'} to --method "
+                f"{method}, not {args.method}"
+            )
+    if args.method == "uvc" and args.septum_method != "normals":
+        given = [
+            f for f, v in (("--septum-seed", args.septum_seed), ("--t-sept", args.t_sept)) if v
+        ]
+        if given:
+            verb = "needs" if len(given) == 1 else "need"
+            raise InputError(f"{' and '.join(given)} {verb} --septum-method normals")
+
+
+def _uvc_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The keyword arguments of `uvc.compute` that were given (the others keep its defaults)."""
+    out: dict[str, Any] = {}
+    if args.apex is not None:
+        out["apex"] = args.apex
+    if args.septum_seed is not None:
+        out["septum_seed"] = args.septum_seed
+    if args.septum_method is not None:
+        out["septum_method"] = args.septum_method
+    if args.t_sept is not None:
+        out["t_sept"] = args.t_sept
+    if args.no_bridges:
+        out["bridges"] = ()
+    elif args.bridges:
+        out["bridges"] = tuple(args.bridges)
+    if args.z_fronts is not None:
+        out["z_fronts"] = args.z_fronts
+    return out
+
+
 def _region_options(args: argparse.Namespace) -> dict[str, Any] | None:
     """The keyword arguments of `regions.regions`, or None without ``--regions``."""
     if not args.regions:
@@ -260,14 +392,22 @@ def _summary(
     markers = ", ".join(
         f"{k}={v[0]}" for k, v in coords.markers.items() if tuple(v[1:]) in ((2,), ())
     )
+    what = getattr(coords, "variant", coords.method)  # UVC has no variant
     lines = [
-        f"cardiac-coordinates {__version__}: {coords.variant} on "
+        f"cardiac-coordinates {__version__}: {what} on "
         f"{mesh.topology.index_map(0).size_global} vertices, "
         f"{mesh.topology.index_map(tdim).size_global} cells, {mesh.comm.size} MPI rank(s)",
         f"  input:   {args.input}",
         f"  markers: {markers}",
         f"  fields:  {', '.join(coords.fields())}; {len(coords.laplace)} Laplace solutions",
     ]
+    if coords.method == "uvc":
+        built = sorted(coords.info.get("bridges", {}))
+        failed = sorted(coords.info.get("bridge_fallback", {}))
+        lines.append(
+            f"  bridges: {', '.join(built) if built else 'none'}"
+            + (f"; could not be cut: {', '.join(failed)}" if failed else "")
+        )
     if region_info is not None:
         opts, empty = region_info
         lines.append(
@@ -285,6 +425,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)  # the same argv on every rank: exits 2 on all of them
     comm = MPI.COMM_WORLD
     try:
+        _check_method(args)
         petsc_options = _options(args.petsc_option)
         trajectory_petsc_options = _options(args.trajectory_petsc_option)
         names = _names(args.names)
@@ -310,16 +451,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backend=input_backend,
                 meshtags_name=args.meshtags_name,
             )
-        coords = compute(
-            mesh,
-            ffun,
-            markers,
-            names=names,
-            variant=args.variant,
-            fiber_methods=args.fiber_methods,
-            petsc_options=petsc_options,
-            trajectory_petsc_options=trajectory_petsc_options,
-        )
+        coords: Any
+        if args.method == "uvc":
+            coords = uvc_compute(
+                mesh,
+                ffun,
+                markers,
+                names=names,
+                petsc_options=petsc_options,
+                **_uvc_options(args),
+            )
+        else:
+            coords = compute(
+                mesh,
+                ffun,
+                markers,
+                names=names,
+                variant=args.variant,
+                fiber_methods=args.fiber_methods,
+                petsc_options=petsc_options,
+                trajectory_petsc_options=trajectory_petsc_options,
+            )
         region_info = None
         result = None
         if region_options is not None:
