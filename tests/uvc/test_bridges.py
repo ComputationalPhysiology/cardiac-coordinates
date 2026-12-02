@@ -370,6 +370,8 @@ def test_ukb_shared_rim_vertex_keeps_its_phi(ukb_mean_3mm, monkeypatch):
         if ventricle == "lv":
             forced["lv"] = br
             return br
+        if "lv" not in forced:  # the LV cut failed on this gmsh mesh: skipped below
+            return br
         rim = forced["lv"].outflow_rim & ~forced["lv"].inflow_rim & ~br.vertices
         x = dof_coordinates(V)[:, 0]
         lowest = comm.allreduce(float(x[rim].min(initial=np.inf)), op=MPI.MIN)
