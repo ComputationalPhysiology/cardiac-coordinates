@@ -76,18 +76,22 @@ def _valve(V, c, key):
 
 
 def _ring_edge_jump(V, z, br, part):
-    """Max |z(w) - z(v)| over the edges from a vertex v of the ring ``part`` to a vertex w off the
-    ring (bridge or ventricle side), over all ranks."""
+    """Max |z(w) - z(v)| and max |z(w) - z(v)| / |w - v| over the edges from a vertex v of the ring
+    ``part`` to a vertex w off the ring (bridge or ventricle side), over all ranks."""
     cd = V.dofmap.list
+    x = dof_coordinates(V)
     on_part = part[cd]
     off_ring = ~br.ring[cd]
-    jump = 0.0
+    jump = slope = 0.0
     for i in range(cd.shape[1]):
         for j in range(cd.shape[1]):
             m = on_part[:, i] & off_ring[:, j]
             if np.any(m):
-                jump = max(jump, float(np.max(np.abs(z[cd[m, j]] - z[cd[m, i]]))))
-    return V.mesh.comm.allreduce(jump, op=MPI.MAX)
+                v, w = cd[m, i], cd[m, j]
+                dz = np.abs(z[w] - z[v])
+                jump = max(jump, float(dz.max()))
+                slope = max(slope, float((dz / np.linalg.norm(x[w] - x[v], axis=1)).max()))
+    return V.mesh.comm.allreduce(jump, op=MPI.MAX), V.mesh.comm.allreduce(slope, op=MPI.MAX)
 
 
 # --- arguments -----------------------------------------------------------------------------------
@@ -277,19 +281,26 @@ def test_ukb_ventricle_base(ukb_bridges):
         assert np.all(br.vertices[_valve(V, c, outflow)])
 
 
-@pytest.mark.parametrize(("ventricle", "bound"), [("lv", 0.05), ("rv", 0.08)])
-def test_ukb_bridge_z_continuous_at_the_free_wall_ring(ukb_bridges, ventricle, bound):
+#: bound on the slope of z [1/mm] along the edges leaving the free-wall ring: twice the largest
+#: measured on 10 fresh UKB meshes at 3 mm (LV 0.0073 to 0.0129, RV 0.0106 to 0.0150). A bound on
+#: the jump itself depends on the longest edge gmsh happens to make (0.0505 on a 7 mm edge).
+RING_SLOPE = 0.03
+
+
+@pytest.mark.parametrize("ventricle", ["lv", "rv"])
+def test_ukb_bridge_z_continuous_at_the_free_wall_ring(ukb_bridges, ventricle):
     """z is continuous across the free-wall ring: on its vertices the bridge and the ventricle both
-    give 1 (the ventricle's base), and no edge from it jumps by more than ``bound`` (one edge of z;
-    measured LV 0.032 on this mesh; RV 0.030 to 0.051 on 11 UKB meshes at 3 mm, median 0.008).
-    The septal ring is a step by design (1.25 against the ventricle's 1: median edge jump 0.25)."""
+    give exactly 1 (the ventricle's base), and off it z changes at most by `RING_SLOPE` per mm. The
+    septal ring is a step by design (1.25 against the ventricle's 1), steeper than that bound."""
     c, V, _, brs = ukb_bridges
     br = brs[ventricle]
     if br is None:  # the fallback was recorded and checked in the fixture
         pytest.skip(f"{ventricle} bridge fell back on this gmsh mesh")
     z = c.z.x.array
-    assert _ring_edge_jump(V, z, br, br.ring_free_wall) <= bound
-    assert _ring_edge_jump(V, z, br, br.ring_septal) > 0.2
+    assert np.all(z[br.ring_free_wall] == 1.0)
+    assert _ring_edge_jump(V, z, br, br.ring_free_wall)[1] <= RING_SLOPE
+    jump, slope = _ring_edge_jump(V, z, br, br.ring_septal)
+    assert jump > 0.2 and slope > RING_SLOPE
 
 
 @pytest.mark.parametrize("ventricle", ["lv", "rv"])

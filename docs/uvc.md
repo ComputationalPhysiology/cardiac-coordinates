@@ -485,7 +485,9 @@ What the table shows:
   with both (1.2 to 2.0 against 10.9 to 19.4 mm), with the interface alone they are smaller but still
   clear (4.0 to 7.6 against 11.0 to 19.6 mm on the patients).
 - **The free-wall ring is continuous.** z is 1 on it from both sides, and no edge from it jumps by more
-  than 0.044 on the patients and 0.051 on the UKB meshes (median below 0.01). The septal face steps
+  than 0.044 on the patients and 0.051 on the UKB meshes (median below 0.01). The jump grows with the
+  edge length; the slope of z off the ring is at most 0.013 (LV) and 0.015 (RV) per mm on ten fresh UKB
+  meshes. The septal face steps
   from about 1 to 1.25 (median edge jump 0.25), as in the paper.
 - **Ranks.** With both bridges, on 1, 2 and 3 ranks the bridges, rings, counts and `UVC.bridge` are
   identical; z differs from the serial run by at most 8.0e-10, φ by 1.0e-9 and ρ by 3.8e-10 (UKB mean
