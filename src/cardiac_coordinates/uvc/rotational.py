@@ -22,9 +22,10 @@ class 0 is the cut interface without its triangles that lie wholly on the mesh s
    remaining points; the two largest pieces are the two parts (``"threshold"``). A curve in
    several pieces (``@uvc`` always takes the fallback then): if exactly two of them are large
    (each more than a quarter of the curve's points: typically the apex vertex, class 5, cuts the
-   curve into its anterior and posterior half), they are the two parts (``"pieces"``, free of
-   any tie, `_two_pieces`). Otherwise, or if the threshold loop never splits the curve
-   (``@uvc`` raises there), by the plane through the curve's point of lowest z Laplace, spanned
+   curve into its anterior and posterior half) and the gap between them is at the apex
+   (`_gap_at_apex`), they are the two parts (``"pieces"``, free of any tie, `_two_pieces`).
+   Otherwise, or if the threshold loop never splits the curve (``@uvc`` raises there), by the plane
+   through the curve's point of lowest z Laplace, spanned
    by the direction to the mean of the LV base vertices and the curve's PCA normal (``"pca"``,
    `_pca_split`, ``@uvc``'s fallback), with one warning (rank 0) and ``info["junction_fallback"]``.
    The part on the anterior side (``antToPost = cross(baseToApex, leftToRight)``, from the base,
@@ -108,6 +109,14 @@ logger = logging.getLogger("cardiac_coordinates")
 TOL = 1e-8
 #: the apical part of the first zero surface: z Laplace at most this (``@uvc``)
 APEX_LINE_Z = 0.4
+#: the gap between the two large pieces of a junction curve is at the apex when the z Laplace of
+#: both gap ends is within this fraction of the curve's z Laplace range above its lowest value
+#: (`_gap_at_apex`). Measured 2026-12-02 (position of the higher gap end in that range): 0.0 on
+#: the UKB mean shape at 3 mm and on CHD0033401, CHD4918401 and CHD5287101 (the apex vertex is on
+#: the curve), 0.25 and 0.28 on biv_fine (a coarse mesh: one edge is 0.2 of z, the gap is one edge
+#: wide). 0.4 is ``@uvc``'s `APEX_LINE_Z` for "apical" and keeps 0.12 above the highest measured;
+#: 0.1 would send biv_fine to the PCA plane.
+GAP_AT_APEX = 0.4
 #: the apical line removes points within this many mean edge lengths (``@uvc``)
 APEX_LINE_BAND = 1.5
 #: the boundary values of φ in the LV, in ``@uvc``'s order: a point in several sets takes the
@@ -210,6 +219,31 @@ def _two_pieces(pieces: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | Non
     total = sum(p.size for p in pieces)
     large = [p for p in pieces if p.size > total / 4]
     return (large[0], large[1]) if len(large) == 2 else None
+
+
+def _gap_ends(
+    pieces: list[np.ndarray], ab: np.ndarray, x: np.ndarray
+) -> tuple[float, float, float]:
+    """The z Laplace of the two points of the two largest ``pieces`` that are nearest to each other
+    across the gap (ties to the lowest canonical ids; ``ab`` and ``x`` by canonical id), and the
+    position of the higher one in the curve's z Laplace range (0: the curve's lowest value)."""
+    from scipy.spatial import cKDTree
+
+    a, b = pieces[0], pieces[1]
+    d, j = cKDTree(x[b]).query(x[a])
+    i = int(np.argmin(d))  # the first minimum: the lowest canonical id of the points nearest
+    ea, eb = float(ab[a[i]]), float(ab[b[j[i]]])
+    allp = np.concatenate(pieces)
+    lo, hi = float(ab[allp].min()), float(ab[allp].max())
+    return ea, eb, (max(ea, eb) - lo) / (hi - lo) if hi > lo else 0.0
+
+
+def _gap_at_apex(pieces: list[np.ndarray], ab: np.ndarray, x: np.ndarray) -> bool:
+    """Whether the gap between the two largest pieces lies at the apex: both gap ends have a z
+    Laplace within `GAP_AT_APEX` of the curve's range above its lowest value (the apex vertex,
+    class 5, cuts the curve where the z Laplace is lowest; a gap elsewhere is a break of the
+    curve for another reason and the pieces are not the anterior and posterior half)."""
+    return _gap_ends(pieces, ab, x)[2] <= GAP_AT_APEX
 
 
 def _pca_split(
@@ -381,6 +415,7 @@ def _rotational_lv(
     fallback: dict[str, bool] = {}
     reasons: dict[str, str] = {}
     methods: dict[str, str] = {}
+    gap_reasons: dict[str, str] = {}
     for curve, c in (("epi", 2), ("endo", 6)):
         edges = _all_in(junc, cls_g == c)
         pieces = _components(edges)
@@ -395,6 +430,10 @@ def _rotational_lv(
             reason = f"it is not one connected curve ({len(pieces)} pieces)"
             split_parts = _two_pieces(pieces)
             method = "pieces"
+            if split_parts is not None and not _gap_at_apex(pieces, ab_g, x_g):
+                split_parts = None
+                reason = "the gap between its two large pieces is not at the apex"
+                gap_reasons[curve] = "pieces_gap_not_at_apex"
         if split_parts is None:
             method = "pca"
             split_parts = _pca_split(edges, ab_g, x_g, base_point)
@@ -417,6 +456,8 @@ def _rotational_lv(
         info["junction_split"] = methods
         if reasons:
             info["junction_fallback_reason"] = reasons
+        if gap_reasons:
+            info["junction_split_reason"] = gap_reasons
     epi_ant, epi_post = parts["epi"]
     endo_ant, endo_post = parts["endo"]
 
@@ -621,8 +662,9 @@ def phi_lv(
 
     ``info`` (if given) gets ``"junction_split"`` (``{"epi": ..., "endo": ...}``: how each curve
     was split, ``"threshold"``, ``"pieces"`` or ``"pca"``), ``"junction_fallback"`` (whether it
-    was the PCA-plane fallback, the only one that warns) and, for those,
-    ``"junction_fallback_reason"``.
+    was the PCA-plane fallback, the only one that warns), for those ``"junction_fallback_reason"``
+    and, for a curve of two large pieces whose gap is not at the apex,
+    ``"junction_split_reason"`` (``"pieces_gap_not_at_apex"``).
 
     Raises
     ------

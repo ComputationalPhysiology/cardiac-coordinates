@@ -83,7 +83,10 @@ point of lowest z Laplace. We split it into its two large pieces when exactly tw
 apex vertex cuts the curve into its anterior and posterior half) and take `@uvc`'s plane only
 otherwise. Why: on the apex band the z Laplace is exactly 0, so the plane's point is the first of 3
 to 5 ties in `@uvc`'s own point order (the order of VTK's cells; no partition-independent rule
-reproduces it), while the two pieces are tie-free.
+reproduces it), while the two pieces are tie-free. A guard keeps this to the apex: the pieces are used only if the gap between them is at
+the apex, both gap ends within 0.4 of the curve's z Laplace range above its lowest value (measured:
+0.0 for ukb_mean at 3 mm, CHD0033401, CHD4918401 and CHD5287101, 0.25 and 0.28 for biv_fine, whose
+coarse mesh makes the gap one edge wide); otherwise the PCA plane and a warning.
 
 The consequence is in the table. Where a curve is split in two pieces φ moves away from `@uvc`'s
 over the sector between the two cuts: biv_fine 2014 vertices above 0.1 of 4553, CHD5287101 1089

@@ -474,7 +474,10 @@ unless it says otherwise. None of these choices is presented as Bayer's.
   (the z Laplace is 0 on the apex band) and `@uvc` takes the first in VTK's cell order, which no
   partition-independent rule reproduces. The apex vertex (class 5) cuts the curve in two, and the two
   pieces are the anterior and posterior half: so when exactly two pieces are large (each more than a
-  quarter of the curve's points) we take them (`info["junction_split"]`: `pieces`), tie-free; otherwise
+  quarter of the curve's points) and the gap between them is at the apex (the two nearest points
+  across the gap lie within 0.4 of the curve's z Laplace range above its lowest value; measured 0.0
+  on four meshes and 0.25 to 0.28 on biv_fine; otherwise the PCA plane,
+  `info["junction_split_reason"] = "pieces_gap_not_at_apex"`) we take them (`info["junction_split"]`: `pieces`), tie-free; otherwise
   the PCA plane (`pca`, one warning, `info["junction_fallback"]`), and for a curve in one piece the
   threshold loop (`threshold`). Effect: on the meshes where `@uvc` takes the plane for two pieces, φ
   differs from `@uvc` over the sector between the two cuts (biv_fine 44 % of vertices above 0.1,

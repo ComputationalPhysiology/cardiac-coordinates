@@ -184,6 +184,68 @@ def test_phi_lv_returns_the_lv_values(request):
     assert np.abs(phi - out.phi).max() < 1e-12
 
 
+def _arc(cut):
+    """A synthetic junction curve: an open arc of 201 points at angles -2.5 .. 2.5 on the unit
+    circle (a U from the base over the apex), z Laplace |angle| / pi (0 at the apex, angle 0),
+    with the point nearest ``cut`` (an angle) removed: the two pieces by size (largest first),
+    ``ab`` and ``x`` by id."""
+    ang = np.linspace(-2.5, 2.5, 201)
+    x = np.stack([np.cos(ang), np.sin(ang), np.zeros_like(ang)], axis=1)
+    ab = np.abs(ang) / np.pi
+    k = int(np.argmin(np.abs(ang - cut)))
+    a, b = np.arange(0, k), np.arange(k + 1, ang.size)
+    return sorted([a, b], key=lambda q: -q.size), ab, x
+
+
+def test_gap_at_the_apex_is_used():
+    """Two pieces of an arc cut where the z Laplace is lowest (the apex): the gap ends are at the
+    curve's lowest values, so the pieces are the parts."""
+    pieces, ab, x = _arc(0.0)
+    assert len(rotational._two_pieces(pieces)) == 2
+    ea, eb, pos = rotational._gap_ends(pieces, ab, x)
+    assert pos < 0.05 and max(ea, eb) < 0.02
+    assert rotational._gap_at_apex(pieces, ab, x)
+
+
+def test_gap_away_from_the_apex_is_not_used():
+    """The same arc cut at angle 1.2 (z Laplace 0.38, 0.48 of the range): two large pieces (1.3
+    of 5 radians is the smaller) but the gap is not at the apex."""
+    pieces, ab, x = _arc(1.2)
+    assert rotational._two_pieces(pieces) is not None  # two large pieces
+    assert rotational._gap_ends(pieces, ab, x)[2] > rotational.GAP_AT_APEX
+    assert not rotational._gap_at_apex(pieces, ab, x)
+
+
+def test_gap_away_from_the_apex_takes_the_pca_plane(request, caplog, monkeypatch):
+    """A curve of two large pieces whose gap is not at the apex: no pieces, the PCA plane with its
+    warning (rank 0, one per curve) and the reason in info (biv_fine, the gap test forced off)."""
+    V, ffun, b, septum, s, apex, r, _ = _z("biv_fine", request)
+    monkeypatch.setattr(rotational, "_gap_at_apex", lambda *a, **k: False)
+    info: dict = {}
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        out = _rotational_lv(s, ffun, b, septum, r.laplace, apex, None, info)
+    assert info["junction_split"] == {"epi": "pca", "endo": "pca"}
+    assert info["junction_fallback"] == {"epi": True, "endo": True}
+    assert info["junction_split_reason"] == {
+        "epi": "pieces_gap_not_at_apex",
+        "endo": "pieces_gap_not_at_apex",
+    }
+    assert all("not at the apex" in v for v in info["junction_fallback_reason"].values())
+    msgs = [m for m in caplog.messages if "fallback" in m]
+    assert len(msgs) == (2 if MPI.COMM_WORLD.rank == 0 else 0), msgs
+    ant, post = _anterior_fraction(V, ffun, b, s, out.phi)
+    assert ant > 0.95 and post > 0.95, (ant, post)
+    json.dumps(info)
+
+
+def test_biv_fine_gap_ends_are_at_the_apex(request):
+    """biv_fine's gap ends sit at 0.28 and 0.25 of the curve's z Laplace range (a coarse mesh: the
+    gap is one edge wide), below `GAP_AT_APEX`; the pieces are used and info has no reason."""
+    *_, info = _phi("biv_fine", request)
+    assert "junction_split_reason" not in info
+    assert 0.3 < rotational.GAP_AT_APEX < 0.5
+
+
 @pytest.mark.parametrize("name", FIXTURES)
 def test_forced_fallback_warns_once_and_keeps_anterior_positive(name, request, caplog, monkeypatch):
     """[RF 5] With the threshold loop made to fail, every junction curve takes the PCA-plane
