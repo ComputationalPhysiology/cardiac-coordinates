@@ -476,20 +476,21 @@ unless it says otherwise. None of these choices is presented as Bayer's.
   vertex of CHD4918401, against `@uvc`); φ and ρ are unchanged. `compute(z_fronts="per_source")` is
   `@uvc`'s version.
 - **Junction split in two large pieces.** The paper does not say how the junction curve is cut into
-  its anterior and posterior part. `@uvc` cuts a curve in one piece by a threshold loop and any curve in
-  several pieces by a PCA plane through its point of lowest z Laplace. That point is one of 3 to 5 ties
-  (the z Laplace is 0 on the apex band) and `@uvc` takes the first in VTK's cell order, which no
+  its anterior and posterior part. `@uvc` cuts a curve in one piece by a threshold loop and any curve
+  in several pieces by a PCA plane through its point of lowest z Laplace. That point is one of 3 to 5
+  ties (the z Laplace is 0 on the apex band) and `@uvc` takes the first in VTK's cell order, which no
   partition-independent rule reproduces. The apex vertex (class 5) cuts the curve in two, and the two
-  pieces are the anterior and posterior half: so when exactly two pieces are large (each more than a
-  quarter of the curve's points) and the gap between them is at the apex (the two nearest points
-  across the gap lie within 0.4 of the curve's z Laplace range above its lowest value; measured 0.0
-  on four meshes and 0.25 to 0.28 on biv_fine; otherwise the PCA plane,
-  `info["junction_split_reason"] = "pieces_gap_not_at_apex"`) we take them (`info["junction_split"]`: `pieces`), tie-free; otherwise
-  the PCA plane (`pca`, one warning, `info["junction_fallback"]`), and for a curve in one piece the
-  threshold loop (`threshold`). Effect: on the meshes where `@uvc` takes the plane for two pieces, φ
-  differs from `@uvc` over the sector between the two cuts (biv_fine 44 % of vertices above 0.1,
-  CHD5287101 0.6 %, UKB mean 3 mm 3 %, up to π; CHD0033401 and CHD4918401 agree to 1e-5). It removes the
-  tie there. The PCA plane keeps it on CHD1055302 and CHD9100701 (5 000 vertices above 0.1).
+  pieces are the anterior and posterior half. So when exactly two pieces are large (each more than a
+  quarter of the curve's points) and the gap between them is at the apex, we take them
+  (`info["junction_split"]`: `pieces`), tie-free. The gap is at the apex when the two nearest points
+  across it lie within 0.4 of the curve's z Laplace range above its lowest value (measured 0.0 on four
+  meshes and 0.25 to 0.28 on biv_fine); otherwise the PCA plane is taken
+  (`info["junction_split_reason"] = "pieces_gap_not_at_apex"`). Any other curve in several pieces takes
+  the PCA plane (`pca`, one warning, `info["junction_fallback"]`), a curve in one piece the threshold
+  loop (`threshold`). Effect: on the meshes where `@uvc` takes the plane for two pieces, φ differs from
+  `@uvc` over the sector between the two cuts (biv_fine 44 % of vertices above 0.1, CHD5287101 0.6 %,
+  UKB mean 3 mm 3 %, up to π; CHD0033401 and CHD4918401 agree to 1e-5). It removes the tie there. The
+  PCA plane keeps it on CHD1055302 and CHD9100701 (5 000 vertices above 0.1).
 - **ρ = 1 at the apex vertex of the RV.** When the apex is a mesh vertex `@uvc` makes it class 5 and
   leaves it free in the RV transmural solve (its RV epicardium is class 2 only), so ρ there is 0.84 on
   geo1 and 1.06 on biv_fine. The vertex is epicardial: ρ = 1 as in the paper. Effect: one vertex (0.16 on
@@ -635,8 +636,8 @@ with `@uvc` runs so.
   - a connected part of the bridge without a ring vertex or a valve vertex;
   - a cut surface in fewer than two parts.
 
-  On fresh gmsh meshes of the UKB mean shape at 3 mm the start search failed on about one BiV mesh in
-  ten, and on none of 15 LV-only meshes.
+  On fresh gmsh meshes of the UKB mean shape at 3 mm the start search failed on 3 of 20 BiV meshes,
+  and on 4 of 20 LV-only meshes (2026-12-02; on none of 15 LV-only meshes at 3 and 5 mm before).
 - **The RV bridge** follows the same rules with the TV as inflow (φ = −π) and the PV as outflow valve
   (φ = +π); the author's "the outflow valve belongs to the bridge" holds for the PV as for the AV, so
   the bridge is grown by the PV collar. Where the RV differs:
@@ -652,7 +653,11 @@ with `@uvc` runs so.
     share a cell on the meshes measured, but the LV bridge's AV collar can reach the RV cut on the
     epicardium between the aortic and the pulmonary root (0 to 4 vertices on UKB meshes, 1 on one of ten
     patients). Such a vertex is on both rings and takes the RV bridge's values (z, φ, ρ, ν,
-    `UVC.bridge` = 2), counted in `info["bridges_shared_vertices"]`. If the bridges ever shared a cell,
+    `UVC.bridge` = 2), counted in `info["bridges_shared_vertices"]`, except on a valve rim: there it
+    keeps its own bridge's φ, so φ = +π stays on every AV and PV vertex and −π on every MV and TV vertex
+    of a bridge (author's ruling, 2026-12-02; the shared vertices measured are on no rim, a test forces
+    one). The LV bridge's ρ can differ slightly from that of `bridges=("lv",)` at and next to a shared
+    vertex, as its ring value there comes from the RV ventricle's ρ. If the bridges ever shared a cell,
     the RV bridge would fall back.
 
 ### UKB meshes

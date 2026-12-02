@@ -173,7 +173,8 @@ states, continuity at the free-wall ring, robustness and rank independence (`tes
 ### LV bridge
 
 **The cut succeeded on all ten CobivecoX patients, on 17 of 20 fresh UKB mean shapes at 3 mm (BiV) and
-on all 15 UKB LV-only meshes tried (3 and 5 mm). On every mesh it cut:**
+on 31 of 35 UKB LV-only meshes tried (15 at 3 and 5 mm, then 16 of 20 fresh ones at 3 mm). On every
+mesh it cut:**
 
 - **z** spans exactly [1, 1.25] in the bridge, with the ring values exact, and stays at most 1 (+1e-10)
   off the bridge.
@@ -283,7 +284,11 @@ the epicardium between the aortic and the pulmonary root: 0 to 4 shared vertices
 the cached one), 1 on CHD0017001 and none on the other nine patients. A shared vertex is on both rings
 and on the ventricles' base; it takes the RV bridge's values (z, φ, ρ, ν = +1, `UVC.bridge` = 2), so
 the LV bridge's one cell at that vertex joins its own values to the RV bridge's there (on the UKB mesh
-z 1.14 against 1.25, φ π against −0.7 to −1.0). `info["bridges_shared_vertices"]` counts them.
+z 1.14 against 1.25, φ π against −0.7 to −1.0). A shared vertex on a valve rim keeps its own bridge's
+φ instead (−π or +π), so the rim values hold on every valve vertex (author's ruling; no measured shared
+vertex is on a rim, a test forces one). The LV bridge's ρ can differ slightly from `bridges=("lv",)`
+at a shared vertex, as its ring value there comes from the RV ventricle. `info["bridges_shared_vertices"]`
+counts them.
 Bridges that share a cell would fall back for the RV (never seen).
 
 **Fallback per bridge.** When one cut fails, `compute` warns once, records the reason in

@@ -172,7 +172,8 @@ def test_ukb_both_bridges_by_default(ukb_bridges):
     touch: the LV bridge's AV collar reaches the RV cut on the epicardium between the aortic and
     the pulmonary root (0 to 4 shared vertices on 11 UKB meshes at 3 mm, 2 on this one). A shared
     vertex is on both rings and takes the RV bridge's values, so ``UVC.bridge`` is 2 on the RV
-    bridge, 1 on the rest of the LV bridge and 0 elsewhere."""
+    bridge, 1 on the rest of the LV bridge and 0 elsewhere; but a shared vertex on a valve rim
+    keeps its own bridge's φ (-π or +π; author's ruling 2026-12-02)."""
     c, V, _, brs = ukb_bridges
     assert c.options["bridges"] == ["lv", "rv"]
     assert set(np.unique(c.bridge.x.array)) <= {0.0, 1.0, 2.0}
@@ -186,7 +187,11 @@ def test_ukb_both_bridges_by_default(ukb_bridges):
     assert np.array_equal(c.bridge.x.array == 2.0, rv.vertices)
     assert np.array_equal(c.bridge.x.array == 1.0, lv.vertices & ~shared)
     assert np.all(c.z.x.array[shared] == rv.z[shared])
-    assert np.all(c.phi.x.array[shared] == rv.phi[shared])
+    lv_rim = (lv.inflow_rim | lv.outflow_rim) & ~(rv.inflow_rim | rv.outflow_rim)
+    assert np.all(c.phi.x.array[shared & ~lv_rim] == rv.phi[shared & ~lv_rim])
+    assert np.all(c.phi.x.array[shared & lv_rim] == lv.phi[shared & lv_rim])
+    assert np.all(c.phi.x.array[lv.outflow_rim & ~lv.inflow_rim] == PHI_OUTFLOW)
+    assert np.all(c.phi.x.array[rv.outflow_rim & ~rv.inflow_rim] == PHI_OUTFLOW)
 
 
 @pytest.mark.parametrize("ventricle", ["lv", "rv"])
@@ -314,6 +319,47 @@ def _check_fallback(c, messages, mesh, ffun, markers):
     return c.info["bridge_fallback"]
 
 
+def test_ukb_shared_rim_vertex_keeps_its_phi(ukb_mean_3mm, monkeypatch):
+    """A vertex shared by both bridges takes the RV bridge's values, but one on a valve rim keeps
+    its own bridge's φ (author's ruling, 2026-12-02), so φ = +π stays on every AV vertex. The
+    shared vertices measured are on no rim (1 on this mesh, 1 on CHD0017001), so the case is
+    forced: the RV bridge is given one AV vertex of the LV bridge, with z = 1.1 and φ = 0."""
+    import dataclasses
+    import importlib
+
+    compute_module = importlib.import_module("cardiac_coordinates.uvc.compute")
+
+    mesh, ffun, markers = ukb_mean_3mm
+    real = compute_module.biv_bridge
+    comm = mesh.comm
+    forced = {}
+
+    def with_shared_rim(V, ffun, b, s, septum, ventricle, *args, **kwargs):
+        br = real(V, ffun, b, s, septum, ventricle, *args, **kwargs)
+        if ventricle == "lv":
+            forced["lv"] = br
+            return br
+        rim = forced["lv"].outflow_rim & ~forced["lv"].inflow_rim & ~br.vertices
+        x = dof_coordinates(V)[:, 0]
+        lowest = comm.allreduce(float(x[rim].min(initial=np.inf)), op=MPI.MIN)
+        one = rim & (x == lowest)
+        z, phi = br.z.copy(), br.phi.copy()
+        z[one], phi[one] = 1.1, 0.0
+        forced["one"] = one
+        return dataclasses.replace(br, vertices=br.vertices | one, z=z, phi=phi)
+
+    monkeypatch.setattr(compute_module, "biv_bridge", with_shared_rim)
+    c, messages = _compute_logged(mesh, ffun, markers)
+    if "lv" not in c.info.get("bridges", {}) or "rv" not in c.info.get("bridges", {}):
+        return  # a cut failed on this gmsh mesh: no shared vertex to force
+    one = forced["one"]
+    assert _count(c.z.function_space, one) >= 1
+    assert c.info["bridges_shared_vertices"] >= 1
+    assert np.all(c.bridge.x.array[one] == 2.0) and np.all(c.z.x.array[one] == 1.1)
+    assert np.all(c.phi.x.array[one] == PHI_OUTFLOW)  # the LV bridge's rim value, not 0
+    assert np.allclose(c.phi_sin.x.array[one], 0.0) and np.allclose(c.phi_cos.x.array[one], -1.0)
+
+
 def test_ukb_failed_path_falls_back(ukb_mean_3mm, monkeypatch):
     """[RF 4] Cuts whose path step fails warn once each (rank 0), record why, and keep the valve
     facets as the base: the result is the one without bridges, with a bridge field of zeros."""
@@ -386,6 +432,38 @@ def test_ukb_failed_rv_cut_falls_back_for_the_rv_only(ukb_mean_3mm, monkeypatch)
         assert np.all(np.abs(c.z.x.array[_valve(V, c, key)] - 1.0) <= 1e-9), key
 
 
+def test_ukb_failed_lv_cut_falls_back_for_the_lv_only(ukb_mean_3mm, monkeypatch):
+    """The mirror of the test above: a failed LV cut falls back for the LV side only, and the RV
+    bridge and every field are exactly those of ``bridges=("rv",)``."""
+    mesh, ffun, markers = ukb_mean_3mm
+    real = cut._path
+
+    def no_lv_path(G, key, source, target):
+        if key.startswith("lv"):
+            raise cut._failed(G, cut.PATHS[key], cut.BridgePathError("forced: no path"))
+        return real(G, key, source, target)
+
+    monkeypatch.setattr(cut, "_path", no_lv_path)
+    c, messages = _compute_logged(mesh, ffun, markers)
+    reason = c.info["bridge_fallback"]["lv"]
+    assert ("LV bridge path MV(-70) -> AV(+70)" in reason and "forced" in reason) or (
+        "LV bridge, start points on the MV" in reason
+    ), reason
+    lv_msgs = [m for m in messages if "LV valve bridge" in m]
+    assert len(lv_msgs) == (1 if MPI.COMM_WORLD.rank == 0 else 0), messages
+    assert "lv" not in c.info.get("bridges", {}) and "bridges_shared_vertices" not in c.info
+    assert not np.any(c.bridge.x.array == 1.0)
+    ref = compute(mesh, ffun, markers, bridges=("rv",))
+    assert c.info.get("bridges") == ref.info.get("bridges")
+    assert c.info["bridge_fallback"].get("rv") == ref.info.get("bridge_fallback", {}).get("rv")
+    assert np.array_equal(c.bridge.x.array, ref.bridge.x.array)
+    for k in ("z", "phi", "rho", "nu"):
+        assert np.allclose(getattr(c, k).x.array, getattr(ref, k).x.array, atol=1e-8), k
+    V = c.z.function_space
+    for key in ("mv", "av"):  # the LV valves are base (z = 1) again
+        assert np.all(np.abs(c.z.x.array[_valve(V, c, key)] - 1.0) <= 1e-9), key
+
+
 def test_ukb_rv_bridge_alone(ukb_mean_3mm):
     """``bridges=("rv",)``: the RV bridge only, the LV's MV and AV facets are base again."""
     mesh, ffun, markers = ukb_mean_3mm
@@ -418,6 +496,7 @@ def test_ukb_bridge_rank_independent(ukb_mean_3mm_geo):
     # the counts and distances bit for bit; the clipping sizes are solver values (Krylov noise)
     noisy = ("z_clipped", "phi_clipped")
     assert c.info.get("bridge_fallback") == c1.info.get("bridge_fallback")
+    assert c.info.get("bridges_shared_vertices") == c1.info.get("bridges_shared_vertices")
     built = [v for v in BRIDGE if _built_or_fell_back(c, messages, v)]
     for v in BRIDGE:
         ours_info = (c.info.get("bridges") or {}).get(v, {})
@@ -461,7 +540,12 @@ def test_lv_only_cut(ukb_lv_3mm):
     epicardium and the surfaces facing the RV (RV_SEPTUM, SEPTAL_BRIDGE), which also split the
     ring. Measured before the collar: 317 bridge vertices, ring 37 septal + 38 free wall (mean
     distance 5.8 against 12.4 mm), 61 of the 156 MV and 28 of the 44 AV vertices; with the
-    collar every AV vertex."""
+    collar every AV vertex.
+
+    gmsh does not mesh the atlas identically on every run, and the CobivecoX start search finds no
+    MV start vertex on some LV-only meshes: 4 of 20 fresh 3 mm meshes (2026-12-02; 0 of 15 in an
+    earlier sample). The test then checks that the cut fails with the start search's
+    `BridgePathError` (what `compute` falls back on) and stops there."""
     mesh, ffun, markers = ukb_lv_3mm
     assert "RV_ENDO" not in markers and "TV" not in markers and "PV" not in markers
     m = {k: v[0] for k, v in markers.items()}
@@ -471,7 +555,11 @@ def test_lv_only_cut(ukb_lv_3mm):
     outer = [m["EPI"], *facing_rv]
     axis = lv_long_axis(V, ffun, b)
 
-    one = cut.split_bridge(V, ffun, b, "lv", axis, outer=outer)
+    try:
+        one = cut.split_bridge(V, ffun, b, "lv", axis, outer=outer)
+    except cut.BridgePathError as e:  # raised on every rank together
+        assert "LV bridge, start points on the MV" in str(e), e
+        return
     assert V.mesh.comm.allreduce(int(np.count_nonzero(one.cells))) > 0
     assert set(one.valve_centres) == {"mv", "av"} and set(one.planes) == {"lv_1", "lv_2"}
 
