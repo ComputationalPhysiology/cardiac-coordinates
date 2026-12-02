@@ -500,14 +500,15 @@ unless it says otherwise. None of these choices is presented as Bayer's.
   paper cuts "at the LV-RV apical boundary shown in Fig. 2A", the same band without the projection; the
   cut sets are 24 to 63 points and φ differs above 0.1 on 0 to 2.2 % of the vertices. The paper's band is
   simpler but no more robust (both fail on UKB 4 to 5 mm).
-- **ν is 0/1 internally with the threshold 0.51** (Fig. 1 of the paper and `@uvc`); the paper's text
-  says ν = ±1 and a threshold of 0.5 ("≤ 0.5"). The two thresholds differ only on vertices with
+- **ν takes the values ±1 (the paper's) and the LV threshold is 0.51** (Fig. 1 of the paper and
+  `@uvc`, which labels ν 0/1); the paper's text says "≤ 0.5". The two thresholds differ only on vertices with
   0.5 < u ≤ 0.51 (3 to 438 vertices, 0.07 to 0.2 %), but those move ρ by up to 1 on 0.2 to 1.5 % of the
-  vertices and φ by up to π. The public ν is ±1 as in the paper.
+  vertices and φ by up to π. Our ν is ±1 everywhere, as in the paper; 0/1 is `@uvc`'s convention
+  (labels only, no effect on the values).
 - **The geodesic starts at the epicardial apex point of the RV, and a vertex at the given apex is
   skipped** (`@uvc`: that vertex is class 5, not RV epicardium, by an accident of the classing; the paper
   uses the apex point itself). It matters only when the apex is a mesh vertex (geo1, biv_fine): z then
-  differs by up to 0.12 on 96 % and 20 % of the vertices. The case is recorded
+  differs by up to 0.12 (geo1, 96 % of the vertices) and 0.14 (biv_fine, 20 %). The case is recorded
   (`info["apex_vertex_excluded"]`).
 - **Ties are broken by the lowest canonical vertex id**, where `@uvc` takes the first in VTK's cell order
   (the order of the cells of the exported file, which does not depend on the order of the vertices but
@@ -534,9 +535,11 @@ unless it says otherwise. None of these choices is presented as Bayer's.
   §2.9.2 are implemented (the LV bridge first: the UKB LV-only meshes need it); the wall between the
   inflow and outflow valve is then treated as ordinary wall. Recorded in `info["base_from_valves"]`.
 - **No remeshing.** `@uvc` takes the LV and the RV from the isoline of the first Laplace solution with
-  its mesh splitting; here the split cuts the input mesh: a cell is LV or RV by the mean of the solution
-  over its vertices, and the two submeshes meet one cell layer from the isoline (the class-0 interface
-  triangles). The ±π/2 values on the RV side are taken from the nearest LV vertex of that layer, as `@uvc`
+  its mesh splitting; here the split cuts the input mesh: a cell is LV (RV) only if all its vertices have the
+  first Laplace solution below (at least) 0.51 (`vtkThreshold` on points), each side keeps its largest
+  face-connected component of cells, and a vertex without a cell of its side takes the value of the
+  nearest vertex of that side (`split.fill`). The two submeshes meet one cell layer from the isoline
+  (the class-0 interface triangles). The ±π/2 values on the RV side are taken from the nearest LV vertex of that layer, as `@uvc`
   does with `vtkMapPointIds`. ν, the split, agrees with `@uvc` on every vertex of the 13 meshes.
 - **Fallbacks.** Where `@uvc` raises we warn once, use a fallback and record it: the PCA plane when the
   threshold loop never splits a curve; a geodesic that stops above the base is continued along vertices

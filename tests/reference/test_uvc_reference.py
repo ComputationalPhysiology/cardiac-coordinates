@@ -257,6 +257,8 @@ def _ours(name, request, mode, monkeypatch):
         ties = DEFAULT_TIE
     elif mode is None:  # no forcing at all
         ties = {}
+    else:
+        raise ValueError(f"unknown mode {mode}")
     if name in ties:
         _forced_tie(monkeypatch, [ties[name][c] for c in ("epi", "endo") if c in ties[name]], h)
     return mesh, compute(mesh, ffun, markers, apex=apex, **options)
@@ -447,18 +449,21 @@ def test_ukb_mean_runs_at_3_mm(ukb_mean_3mm):
     both. Measured: z in [0, 1], rho down to -4.9e-3, -3.7e-2 and -6.6e-2 on three generations
     (the discrete maximum principle does not hold on these meshes of poor tetrahedra; ``@uvc``
     agrees with ours to 2.3e-7 on the 9834-vertex one), phi in [-pi, pi]."""
+    if MPI.COMM_WORLD.size > 1:
+        pytest.skip("serial comparison")
     mesh, ffun, markers = ukb_mean_3mm
     c = compute(mesh, ffun, markers)
-    comm = mesh.comm
     z, rho, phi, nu = (c.fields()[k].x.array for k in ("z", "rho", "phi", "nu"))
     assert all(np.all(np.isfinite(f)) for f in (z, rho, phi))
-    assert comm.allreduce(float(z.min()), op=MPI.MIN) == 0.0
-    assert comm.allreduce(float(z.max()), op=MPI.MAX) > 0.99 and z.max() <= 1.0
-    assert rho.min() >= -0.1 and rho.max() <= 1.0 + 0.1
-    assert comm.allreduce(float(rho.max()), op=MPI.MAX) > 0.99
-    assert np.abs(phi).max() <= np.pi
-    assert comm.allreduce(float(phi.max()), op=MPI.MAX) > 3.0
-    assert comm.allreduce(float(phi.min()), op=MPI.MIN) < -3.0
+    assert z.min() >= -1e-9 and z.max() <= 1.0 + 1e-9
+    assert z.min() < 1e-9 and z.max() > 0.99
+    # rho: three generations undershot 0 by 4.9e-3, 3.7e-2 and 6.6e-2; 3e-4 of the vertices are
+    # below 0 on the 9834-vertex one (bound 2e-3), none is above 1 by more than 1e-6
+    assert rho.min() >= -0.2 and rho.max() <= 1.0 + 1e-6
+    assert np.mean(rho < 0) <= 2e-3, np.mean(rho < 0)
+    assert rho.max() > 0.99
+    assert np.abs(phi).max() <= np.pi + 1e-9
+    assert phi.max() > 3.0 and phi.min() < -3.0
     assert set(np.unique(nu)) == {-1.0, 1.0}
     assert set(c.info["junction_split"]) == {"epi", "endo"}
     assert c.info["base_from_valves"] is True

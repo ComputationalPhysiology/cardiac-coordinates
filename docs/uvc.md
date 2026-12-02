@@ -89,7 +89,8 @@ The consequence is in the table. Where a curve is split in two pieces φ moves a
 over the sector between the two cuts: biv_fine 2014 vertices above 0.1 of 4553, CHD5287101 1089
 of 182 922, ukb_mean at 3 mm 327 of 9 834 (up to π); on CHD0033401 and CHD4918401 the two cuts
 are the same to 1e-5. With `@uvc`'s plane and tie forced on our side (the test's second run) φ agrees
-again to 1e-5 on these meshes (biv_fine 1.6e-6 max, CHD0033401 1.4e-5).
+again to 1e-5 on these meshes (biv_fine 1.6e-6 max, CHD0033401 1.4e-5). The two-piece split also gives a slightly lower anterior-positive fraction than the PCA plane on biv_fine (the
+posterior third of the LV has φ < 0 on 0.913 of its vertices, 1.0 before; the test bound is 0.88).
 
 Where a curve still takes the PCA plane the tie still matters: CHD1055302 and CHD9100701 differ from
 `@uvc` on 2796 and 5157 vertices (up to π) with our choice (the lowest canonical id). Forcing
