@@ -30,11 +30,17 @@ Steps (``createGraphandSplitMesh.m`` at v1.1.1):
 MATLAB (v1.1.1) does not remesh here: ``SplitMesh.m`` thresholds the original cells, so the
 staircase cut is the code's own. All work runs on data gathered on every rank and put in a
 canonical (coordinate-sorted) order, so every rank and every partition gives the same labels.
+
+The two cuts are independent: `split_bridge` cuts one ventricle (the LV from MV and AV only, the
+RV from TV and PV only), also on a mesh of one ventricle (UVC's LV valve bridge,
+`uvc.bridges`); `split_bridges` makes both cuts on the same gathered data, in MATLAB's order
+(all start points, then the paths), and gives the same result as before the split into
+`split_bridge` (bit for bit on the ten CobivecoX cases).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import dolfinx
@@ -56,6 +62,7 @@ __all__ = [
     "MM_PER_EDGE",
     "ROTATIONS",
     "RV_BRIDGE",
+    "Bridge",
     "BridgePathError",
     "Bridges",
     "axel_rot",
@@ -63,6 +70,7 @@ __all__ = [
     "find_points_in_graph",
     "fit_surface",
     "shortest_path",
+    "split_bridge",
     "split_bridges",
     "valve_geometry",
 ]
@@ -101,6 +109,17 @@ PATHS = {
     "rv_1": "RV bridge path TV(+75) -> PV(-70)",
     "rv_2": "RV bridge path TV(-20) -> PV(+70)",
 }
+#: the ends of each path: (valve, i) with i the start point of ``ROTATIONS[valve][i]``
+PATH_ENDS = {
+    "lv_1": (("mv", 1), ("av", 0)),
+    "lv_2": (("mv", 0), ("av", 1)),
+    "rv_1": (("tv", 0), ("pv", 1)),
+    "rv_2": (("tv", 1), ("pv", 0)),
+}
+#: the inflow and outflow valve of each ventricle's bridge
+VENTRICLE_VALVES = {"lv": ("mv", "av"), "rv": ("tv", "pv")}
+#: the rounded transventricular value of each ventricle (``tv``)
+SIDE_TV = {"lv": 0.0, "rv": 1.0}
 
 
 class BridgePathError(ValueError):
@@ -373,42 +392,43 @@ def _canonical_surface(surf, canon: np.ndarray, x: np.ndarray) -> tuple[np.ndarr
     return x[c[order]], tri
 
 
-def split_bridges(
+@dataclass(frozen=True)
+class _Graph:
+    """The data of the cut, gathered on every rank in canonical order (sorted by the exact input
+    coordinates): ``x`` the vertices, ``canon`` the canonical id per global dof, ``local`` per
+    local dof (owned and ghost), ``cells`` the owned cells of all ranks and ``cell_canon`` the
+    local cells (owned and ghost) as canonical ids, ``tv`` per vertex, ``nodes`` the path-graph
+    candidates (surface vertices neither epicardial nor in the septal volume, either ventricle),
+    ``surf_tri`` the boundary-surface triangles, ``epi_idx``/``epi_tree`` the epicardial vertices,
+    ``mm`` one code millimetre in mesh units."""
+
+    x: np.ndarray
+    canon: np.ndarray
+    local: np.ndarray
+    cells: np.ndarray
+    cell_canon: np.ndarray
+    tv: np.ndarray
+    nodes: np.ndarray
+    surf_tri: np.ndarray
+    epi_idx: np.ndarray
+    epi_tree: cKDTree
+    mm: float
+
+
+def _gather_graph(
     V: dolfinx.fem.FunctionSpace,
     ffun: dolfinx.mesh.MeshTags,
-    b: Boundaries,
-    septum: Septum,
-    axes: HeartAxes,
-    ridge_laplace: dolfinx.fem.Function | None = None,
-    petsc_options: dict | None = None,
-) -> Bridges:
-    """Split the intervalvular bridges off the ventricles on the P1 space ``V`` (collective).
-
-    ``ridge_laplace`` is `Transmural.ridge_laplace` (CobivecoX); it defines the septal volume whose
-    vertices the paths avoid (MATLAB ``idsSept``: the vertices inside the 0.5 level set of
-    ``m1.ridgeLaplace``). If not given it is solved here (with ``petsc_options``).
-
-    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found; the
-    message names the bridge path, the mean edge length and what to do.
-    """
-    missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
-    if missing:
-        raise ValueError(f"split_bridges needs all four valves; missing {missing}")
+    tags: list[int],
+    tv: np.ndarray,
+    sept: np.ndarray,
+    epi: np.ndarray,
+) -> _Graph:
+    """`_Graph` from per-local-dof ``tv`` (0 LV, 1 RV), ``sept`` and ``epi`` (bool) and the facet
+    ``tags`` of the boundary surface. Collective."""
     mesh = V.mesh
     comm = mesh.comm
     tdim = mesh.topology.dim
     mm = mean_edge_length(mesh) / MM_PER_EDGE  # one code millimetre in mesh units
-
-    if ridge_laplace is None:
-        ridge_laplace = _ridge_laplace(V, ffun, b, septum, "cobivecox", petsc_options)
-    # idsSept: MATLAB remeshes the 0.5 level set of ridgeLaplace, averages the classes to points
-    # and keeps class 2. Every remeshed cell around an original vertex with ridge > 0.5 lies on the
-    # > 0.5 side, so the set is the point-wise ridge > 0.5 (no reduction over ranks needed)
-    sept = ridge_laplace.x.array > 0.5
-    outer = [b.epi] + ([b.base] if b.base is not None else [])
-    epi = np.zeros_like(sept)
-    epi[boundary_dofs(V, ffun, outer)] = True  # classes 1|2
-    tv = septum.tv.x.array
 
     # gather the owned vertices; canonical order = sorted by the exact input coordinates (the
     # last bits of tabulate_dof_coordinates depend on the partition, and the order breaks the ties
@@ -431,72 +451,136 @@ def split_bridges(
     n_cells = mesh.topology.index_map(tdim).size_local
     cells = gather(comm, canon[g[V.dofmap.list[:n_cells]]].reshape(-1, V.dofmap.list.shape[1]))
 
-    tags = [b.lv_endo, b.rv_endo, b.epi, b.base, b.mv, b.av, b.tv, b.pv]
-    surface = boundary_surface(V, ffun, [t for t in tags if t is not None])
+    surface = boundary_surface(V, ffun, tags)
     surf_tri = canon[surface.dofs_global][surface.triangles]
     on_surface = np.zeros(order.size, dtype=bool)
     on_surface[canon[surface.dofs_global]] = True
 
+    epi_idx = np.flatnonzero(epi_c)
+    return _Graph(
+        x=x,
+        canon=canon,
+        local=canon[g],
+        cells=cells,
+        cell_canon=canon[g[V.dofmap.list]],
+        tv=tv_c,
+        # filterGlobalIndicesEndo.m (with the ventricle, `_nodes`): no septal volume, no epicardium
+        nodes=on_surface & ~sept_c & ~epi_c,
+        surf_tri=surf_tri,
+        epi_idx=epi_idx,
+        epi_tree=cKDTree(x[epi_idx]),
+        mm=mm,
+    )
+
+
+def _nodes(G: _Graph, side: str) -> np.ndarray:
+    """The path-graph vertices of one ventricle (``filterGlobalIndicesEndo.m``)."""
+    return G.nodes & (G.tv == SIDE_TV[side])
+
+
+def _failed(G: _Graph, what: str, err: BridgePathError) -> BridgePathError:
+    # the same data on every rank: every rank raises the same error
+    h = MM_PER_EDGE * G.mm
+    return BridgePathError(f"{what}: {err}; mean edge length h = {h:g}. {REMEDY}")
+
+
+def _start(
+    G: _Graph, starts: dict[str, tuple[np.ndarray, np.ndarray]], k: str, side: str
+) -> tuple[int, int]:
+    """The graph vertices of the two start points of valve ``k`` (``findPointInGraph.m``)."""
+    p1, p2 = starts[k]
+    try:
+        return find_points_in_graph(
+            G.x, p1, p2, ~_nodes(G, side), FIND_TOL_MM * G.mm, FIND_STEP_MM * G.mm
+        )
+    except BridgePathError as err:
+        what = f"{side.upper()} bridge, start points on the {k.upper()}"
+        raise _failed(G, what, err) from None
+
+
+def _path(G: _Graph, key: str, source: int, target: int) -> np.ndarray:
+    """The shortest path of cut ``key`` (`PATHS`) between two graph vertices."""
+    try:
+        return shortest_path(G.x, G.surf_tri, _nodes(G, key[:2]), source, target)
+    except BridgePathError as err:
+        raise _failed(G, PATHS[key], err) from None
+
+
+def _paths(G: _Graph, side: str, s: dict[str, tuple[int, int]]) -> dict[str, np.ndarray]:
+    """The two paths of one ventricle from the start vertices ``s`` (per valve, `_start`)."""
+    out = {}
+    for key in (f"{side}_1", f"{side}_2"):
+        (k0, i0), (k1, i1) = PATH_ENDS[key]
+        out[key] = _path(G, key, s[k0][i0], s[k1][i1])
+    return out
+
+
+def _cut(
+    G: _Graph, side: str, paths: dict[str, np.ndarray]
+) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray]]]:
+    """The vertices cut off for one ventricle (bool per canonical vertex) and its two planes."""
+    band = np.zeros(G.x.shape[0], dtype=bool)
+    planes = {}
+    for key in (f"{side}_1", f"{side}_2"):
+        path = paths[key]
+        # findMatchingPointinEpi.m: the nearest epicardial vertex of each path vertex
+        ids = np.concatenate([path, G.epi_idx[G.epi_tree.query(G.x[path])[1]]])
+        pts = G.x[ids]
+        band |= _band(G.x, pts, BAND_RADIUS_MM * G.mm)
+        normal = _last_principal_component(pts, np.ones(len(pts)))
+        planes[key] = (pts.mean(axis=0), normal)
+    band &= G.tv == SIDE_TV[side]
+    return cut_off(G.x, G.cells, band), planes
+
+
+def _surface_tags(b: Boundaries, extra: Sequence[int] = ()) -> list[int]:
+    all_tags = [b.lv_endo, b.rv_endo, b.epi, b.base, b.mv, b.av, b.tv, b.pv]
+    tags = [int(t) for t in all_tags if t is not None]
+    return tags + [int(t) for t in extra if t not in tags]
+
+
+def split_bridges(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    septum: Septum,
+    axes: HeartAxes,
+    ridge_laplace: dolfinx.fem.Function | None = None,
+    petsc_options: dict | None = None,
+) -> Bridges:
+    """Split the intervalvular bridges off the ventricles on the P1 space ``V`` (collective).
+
+    ``ridge_laplace`` is `Transmural.ridge_laplace` (CobivecoX); it defines the septal volume whose
+    vertices the paths avoid (MATLAB ``idsSept``: the vertices inside the 0.5 level set of
+    ``m1.ridgeLaplace``). If not given it is solved here (with ``petsc_options``).
+
+    Both cuts are those of `split_bridge` (one ventricle each), on the same gathered data; the
+    start points of all valves are searched first, then the paths, as in MATLAB.
+
+    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found; the
+    message names the bridge path, the mean edge length and what to do.
+    """
+    missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
+    if missing:
+        raise ValueError(f"split_bridges needs all four valves; missing {missing}")
+    if ridge_laplace is None:
+        ridge_laplace = _ridge_laplace(V, ffun, b, septum, "cobivecox", petsc_options)
+    sept, epi = _septal_volume(ridge_laplace), _outer(V, ffun, b)
+    G = _gather_graph(V, ffun, _surface_tags(b), septum.tv.x.array, sept, epi)
+
     valves = {
-        k: _canonical_surface(boundary_surface(V, ffun, [getattr(b, k)]), canon, x)
+        k: _canonical_surface(boundary_surface(V, ffun, [getattr(b, k)]), G.canon, G.x)
         for k in ("mv", "av", "tv", "pv")
     }
     centres, normals, starts = valve_geometry(valves, axes.long_axis)
-
-    # filterGlobalIndicesEndo.m: one ventricle, without the septal volume and the epicardium
-    nodes = {
-        "lv": on_surface & (tv_c == 0) & ~sept_c & ~epi_c,
-        "rv": on_surface & (tv_c == 1) & ~sept_c & ~epi_c,
-    }
-    epi_idx = np.flatnonzero(epi_c)
-    epi_tree = cKDTree(x[epi_idx])
-
-    h = MM_PER_EDGE * mm
-
-    def failed(what: str, err: BridgePathError) -> BridgePathError:
-        # the same data on every rank: every rank raises the same error
-        return BridgePathError(f"{what}: {err}; mean edge length h = {h:g}. {REMEDY}")
-
-    def start(k: str, side: str) -> tuple[int, int]:
-        try:
-            return find_points_in_graph(
-                x, *starts[k], ~nodes[side], FIND_TOL_MM * mm, FIND_STEP_MM * mm
-            )
-        except BridgePathError as err:
-            what = f"{side.upper()} bridge, start points on the {k.upper()}"
-            raise failed(what, err) from None
-
-    def find_path(key: str, source: int, target: int) -> np.ndarray:
-        try:
-            return shortest_path(x, surf_tri, nodes[key[:2]], source, target)
-        except BridgePathError as err:
-            raise failed(PATHS[key], err) from None
-
-    mv_p, mv_m = start("mv", "lv")
-    av_p, av_m = start("av", "lv")
-    tv_p, tv_m = start("tv", "rv")
-    pv_p, pv_m = start("pv", "rv")
-    paths = {
-        "lv_1": find_path("lv_1", mv_m, av_p),
-        "lv_2": find_path("lv_2", mv_p, av_m),
-        "rv_1": find_path("rv_1", tv_p, pv_m),
-        "rv_2": find_path("rv_2", tv_m, pv_p),
-    }
+    s = {k: _start(G, starts, k, side) for side, pair in VENTRICLE_VALVES.items() for k in pair}
+    paths = {**_paths(G, "lv", s), **_paths(G, "rv", s)}
 
     planes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     cut: dict[str, np.ndarray] = {}
-    for side, side_tv in (("rv", 1.0), ("lv", 0.0)):
-        band = np.zeros(order.size, dtype=bool)
-        for key in (f"{side}_1", f"{side}_2"):
-            path = paths[key]
-            # findMatchingPointinEpi.m: the nearest epicardial vertex of each path vertex
-            ids = np.concatenate([path, epi_idx[epi_tree.query(x[path])[1]]])
-            pts = x[ids]
-            band |= _band(x, pts, BAND_RADIUS_MM * mm)
-            normal = _last_principal_component(pts, np.ones(len(pts)))
-            planes[key] = (pts.mean(axis=0), normal)
-        band &= tv_c == side_tv
-        cut[side] = cut_off(x, cells, band)
+    for side in ("rv", "lv"):
+        cut[side], p = _cut(G, side, paths)
+        planes.update(p)
 
     # SplitMesh.m: cells with a cut-off vertex; the LV cut (second in MATLAB) overwrites
     def labels(cell_canon: np.ndarray) -> np.ndarray:
@@ -505,19 +589,18 @@ def split_bridges(
         lab[cut["lv"][cell_canon].any(axis=1)] = LV_BRIDGE
         return lab
 
-    cell_label = labels(canon[g[V.dofmap.list]])
+    cell_label = labels(G.cell_canon)
 
     # point labels (MATLAB pointData.RegionIdVentricle, LV overwrites): where CobivecoX takes the
     # bridge values; the other vertices of bridge cells are interface vertices of the ventricles
     point_lv = cut["lv"]
     point_rv = cut["rv"] & ~cut["lv"]
-    all_labels = labels(cells)
+    all_labels = labels(G.cells)
     vertex_of = {}
     for name, value in (("lv", LV_BRIDGE), ("rv", RV_BRIDGE), ("vent", 0)):
-        flags = np.zeros(order.size, dtype=bool)
-        flags[cells[all_labels == value]] = True
+        flags = np.zeros(G.x.shape[0], dtype=bool)
+        flags[G.cells[all_labels == value]] = True
         vertex_of[name] = flags
-    local = canon[g]
     masks = {
         "lv_bridge": point_lv,
         "rv_bridge": point_rv,
@@ -526,11 +609,117 @@ def split_bridges(
         "lv_interface": vertex_of["lv"] & vertex_of["vent"],
         "rv_interface": vertex_of["rv"] & vertex_of["vent"],
     }
-    bdofs = {k: np.flatnonzero(m[local]).astype(np.int32) for k, m in masks.items()}
+    bdofs = {k: np.flatnonzero(m[G.local]).astype(np.int32) for k, m in masks.items()}
     return Bridges(
         cell_label=cell_label,
         valve_centres=centres,
         valve_normals=normals,
         planes=planes,
         boundary_dofs=bdofs,
+    )
+
+
+def _septal_volume(ridge_laplace: dolfinx.fem.Function) -> np.ndarray:
+    # idsSept: MATLAB remeshes the 0.5 level set of ridgeLaplace, averages the classes to points
+    # and keeps class 2. Every remeshed cell around an original vertex with ridge > 0.5 lies on the
+    # > 0.5 side, so the set is the point-wise ridge > 0.5 (no reduction over ranks needed)
+    return ridge_laplace.x.array > 0.5
+
+
+def _outer(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    tags: Sequence[int] | None = None,
+) -> np.ndarray:
+    """Bool per local dof: on the epicardial set (classes 1|2: EPI and BASE, or ``tags``)."""
+    if tags is None:
+        tags = [b.epi] + ([b.base] if b.base is not None else [])
+    epi = np.zeros(V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts, dtype=bool)
+    epi[boundary_dofs(V, ffun, list(tags))] = True
+    return epi
+
+
+@dataclass(frozen=True)
+class Bridge:
+    """The bridge of one ventricle (`split_bridge`).
+
+    - ``ventricle``: ``"lv"`` or ``"rv"``.
+    - ``cells``: per local cell (owned and ghost), bool: a cell with a cut-off vertex
+      (``SplitMesh.m``).
+    - ``boundary_dofs``: local dofs (owned and ghost) of ``bridge``: the cut-off vertices (MATLAB's
+      point labels); ``cells``: all vertices of the bridge cells; ``interface``: the vertices of
+      bridge cells that are also on a cell outside the bridge (the cut surface).
+    - ``valve_centres``, ``valve_normals``: of its two valves (as `Bridges`).
+    - ``planes``: of its two cuts (as `Bridges`).
+    """
+
+    ventricle: str
+    cells: np.ndarray
+    boundary_dofs: dict[str, np.ndarray]
+    valve_centres: dict[str, np.ndarray]
+    valve_normals: dict[str, np.ndarray]
+    planes: dict[str, tuple[np.ndarray, np.ndarray]]
+
+
+def split_bridge(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: Boundaries,
+    ventricle: str,
+    long_axis: np.ndarray,
+    *,
+    tv: np.ndarray | None = None,
+    septal: np.ndarray | None = None,
+    outer: Sequence[int] | None = None,
+) -> Bridge:
+    """Cut the bridge of one ventricle off the mesh (collective): the LV bridge from MV and AV only,
+    the RV bridge from TV and PV only, each cut as in `split_bridges`.
+
+    ``long_axis``: orients the valve normals (`HeartAxes.long_axis`). ``tv``: per local dof, 0 in
+    the LV and 1 in the RV (`transventricular.Septum.tv`); None for a mesh of this ventricle
+    alone. ``septal``: per local dof, True in the septal volume the paths avoid (`split_bridges`:
+    ridge Laplace > 0.5); None for none. ``outer``: the facet tags of the epicardial set (the paths
+    avoid it, the cut surface is fitted through its vertices nearest the paths): default EPI and
+    BASE as `split_bridges`; on an LV-only mesh also the septal surfaces facing the RV. With the
+    `split_bridges` inputs, the cut is the same as there.
+
+    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found, and
+    ValueError for an unknown ``ventricle`` or a missing valve of it.
+    """
+    if ventricle not in VENTRICLE_VALVES:
+        raise ValueError(f"ventricle must be 'lv' or 'rv', got {ventricle!r}")
+    pair = VENTRICLE_VALVES[ventricle]
+    missing = [k for k in pair if getattr(b, k) is None]
+    if missing:
+        raise ValueError(
+            f"the {ventricle.upper()} bridge needs the valves {pair}; missing {missing}"
+        )
+    nd = V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts
+    tv_v = np.full(nd, SIDE_TV[ventricle]) if tv is None else np.asarray(tv, dtype=float)
+    sept = np.zeros(nd, dtype=bool) if septal is None else np.asarray(septal, dtype=bool)
+    epi = _outer(V, ffun, b, outer)
+    G = _gather_graph(V, ffun, _surface_tags(b, outer or ()), tv_v, sept, epi)
+
+    valves = {
+        k: _canonical_surface(boundary_surface(V, ffun, [getattr(b, k)]), G.canon, G.x)
+        for k in pair
+    }
+    centres, normals, starts = valve_geometry(valves, long_axis)
+    s = {k: _start(G, starts, k, ventricle) for k in pair}
+    cut, planes = _cut(G, ventricle, _paths(G, ventricle, s))
+
+    in_bridge = cut[G.cells].any(axis=1)
+    on_bridge = np.zeros(G.x.shape[0], dtype=bool)
+    on_bridge[G.cells[in_bridge]] = True
+    on_rest = np.zeros(G.x.shape[0], dtype=bool)
+    on_rest[G.cells[~in_bridge]] = True
+    masks = {"bridge": cut, "cells": on_bridge, "interface": on_bridge & on_rest}
+    return Bridge(
+        ventricle=ventricle,
+        cells=cut[G.cell_canon].any(axis=1),
+        boundary_dofs={k: np.flatnonzero(m[G.local]).astype(np.int32) for k, m in masks.items()},
+        valve_centres=centres,
+        valve_normals=normals,
+        planes=planes,
     )
