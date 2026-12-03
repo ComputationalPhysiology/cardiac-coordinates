@@ -601,6 +601,22 @@ def canonical_surface_getter(V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.Me
     return surface
 
 
+def orientation_tags(b: Any) -> list[int]:
+    """The facet tags whose vertices orient the long axis: MV and AV, else BASE (a flat base).
+
+    Raises
+    ------
+    ValueError
+        If the boundaries have none of them.
+    """
+    tags = [t for t in (b.mv, b.av) if t is not None]
+    if not tags and b.base is not None:
+        tags = [b.base]
+    if not tags:
+        raise ValueError("the boundaries have neither MV/AV nor BASE facets to orient the axis")
+    return tags
+
+
 def lv_long_axis(
     V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: Boundaries
 ) -> np.ndarray:
@@ -615,8 +631,7 @@ def lv_long_axis(
     surface = canonical_surface_getter(V, ffun)
     endo_pts, endo_tri = surface([b.lv_endo])
     # a flat base (no MV/AV; an LV-only mesh) orients from the BASE facets' vertices
-    valve_tags = [t for t in (b.mv, b.av) if t is not None] or [b.base]
-    valve_pts, _ = surface(valve_tags)
+    valve_pts, _ = surface(orientation_tags(b))
     direction = center_of_area(endo_pts, endo_tri) - valve_pts.mean(axis=0)
     return compute_long_axis(endo_pts, endo_tri, direction)
 

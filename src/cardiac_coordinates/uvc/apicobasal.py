@@ -156,7 +156,7 @@ def lv_apex_point(
     ValueError
         For a ``point`` that is not three finite numbers (on every rank).
     """
-    from .bridges import canonical_surface_getter
+    from .bridges import canonical_surface_getter, orientation_tags
 
     if point is not None:
         p = np.asarray(point, dtype=float).ravel()
@@ -169,8 +169,7 @@ def lv_apex_point(
         p = epi[np.argmin(np.linalg.norm(epi - p, axis=1))]
         method = "user"
     else:
-        valve_tags = [t for t in (b.mv, b.av) if t is not None] or [b.base]
-        centre = surface(valve_tags)[0].mean(axis=0)
+        centre = surface(orientation_tags(b))[0].mean(axis=0)
         axis = np.asarray(long_axis, dtype=float).ravel()
         p = epi[np.argmax((epi - centre) @ axis)]
         method = "lv_axis"
