@@ -134,8 +134,10 @@ class ValveBridge:
       ``vertices``, ``ring``, ``ring_septal``, ``ring_free_wall``, ``ring_collar``, ``inflow_rim``,
       ``outflow_rim``, ``outflow_rim_total`` (all outflow vertices), ``rim_shared`` (vertices
       on both valves, in neither φ set), those of `septal_ring` (``parts``, ``islands``, ``joined``,
-      ``septal_distance``, ``free_wall_distance``), and ``z_clipped``, ``phi_clipped`` (the
-      largest change by the clipping to [1, 1.25] and [-π, π]).
+      ``septal_distance``, ``free_wall_distance``), ``z_clipped``, ``phi_clipped`` (the
+      largest change by the clipping to [1, 1.25] and [-π, π]), and ``start_fallbacks`` (the
+      records of the cut's paths that took the fallback start search, `bridges.Bridge.fallbacks`;
+      empty when the authors' search worked).
     """
 
     ventricle: str
@@ -325,6 +327,8 @@ def valve_bridge(
         "outflow_rim": _count(V, outflow),
         "outflow_rim_total": _count(V, out_all),
         "rim_shared": _count(V, shared),
+        # the paths of the cut whose ends came from the fallback start search (empty: none)
+        "start_fallbacks": [dict(r) for r in br.fallbacks],
     }
     for key, what in (("inflow_rim", inflow_key), ("outflow_rim", outflow_key)):
         if info[key] == 0:  # reduced counts: every rank raises together

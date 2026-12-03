@@ -415,18 +415,58 @@ is optional (author's decision), and where the code has no answer, BASE is taken
   changes by at most 9.3e-4 (median at most 2e-5), so the reference cases keep BASE and meshes without
   it get nearly the same length scale. On the UKB mean shape (5 mm) `ab` is 0 at the apex, 1 on every valve, and
   its Spearman correlation with the height along the long axis is 0.97.
-- Coarse UKB meshes: the bridge start search (`findPointInGraph`, tolerances in code millimetres,
-  scaled by h / 1.275 here) looks for an endocardial path-graph vertex near each start point. On the
-  UKB mean shape at `char_length` 6 and 10 mm (mean edge length h 5.1 and 6.0 mm) it finds no vertex
-  within its tolerance (6 mm) or picks an isolated one (10 mm: a tricuspid start vertex with no
-  neighbour in the path graph), and `split_bridges` raises a `bridges.BridgePathError` (a
-  `ValueError`) that names the bridge path and the mean edge length and suggests refining or
-  re-meshing. Sizes 2.5, 3, 4, 5 (the default) and 7.5 mm worked in the sweep of Task 17b. MATLAB
-  uses the same search, with absolute tolerances. gmsh does not mesh the atlas identically on
-  every run (the vertex count varies by a few per cent), and the same error also occurs on some
-  finer meshes: in repeated runs (2026-11-30) it failed for 1 of 13 meshes at 5 mm, 1 of 8 at 4 mm
-  and 1 of 8 at 3 mm, each time with no path-graph vertex within the tolerance of a start point.
-  Meshing again then helps. The tests use the default size on a cached mesh.
+- Bridge start search, fallback (not in the authors' code; author's decision, 2026-11-30). The
+  start search (`findPointInGraph`, tolerances in code millimetres, scaled by h / 1.275 here) looks
+  for an endocardial path-graph vertex in a box around each start point; the box grows 6 times, to
+  1.3 code millimetres (1.02 h). MATLAB uses the same search, with absolute tolerances, and stops
+  with an error where it finds no vertex or the two vertices of a path are not connected. On fresh
+  gmsh meshes of the UKB mean shape this happens on some meshes, because gmsh does not mesh the
+  atlas identically on every run and the wall near the valves is one to two cells thick. In 24
+  fresh meshes per size (2026-11-30) it failed on 2 at 3 mm, 3 at 5 mm (the default), 1 at 6 mm
+  and 3 at 10 mm. Every failure was the same: the start point at the mitral valve had no path-graph
+  vertex in the largest box; the nearest one was 1.04 to 1.47 h away (box 1.02 h). No case of a
+  vertex without a path to the other valve occurred (an earlier sweep saw one at 10 mm).
+
+  Where the authors' rule fails for a path, the cut does not raise: `split_bridges` (CobivecoX) and
+  `split_bridge` (the UVC valve bridges; author's decision, 2026-12-03) take the path's ends
+  from `bridges.connected_endpoints`, the smallest rule that keeps the code's intent (ends near the
+  given points, joined through the allowed vertices):
+  - The allowed path-graph vertices (one ventricle, endocardial, outside the septal volume) fall
+    into connected parts.
+  - Only the parts that hold a vertex of each of the path's two valves count.
+  - In each such part, the ends are the vertices nearest to the two start points.
+  - The part whose farther end is nearest wins.
+
+  The vertices are in the canonical order (sorted by their exact coordinates), and ties go to the
+  lowest index, so the result does not depend on the partition. The start search keeps its result
+  per start point. The rule runs per path, and only where the authors' rule fails for that path.
+  That happens either because one of the path's two start points has no vertex in the box, or
+  because the two vertices found are not connected. If only one end failed, the end the search
+  found is kept when its connected part reaches the other valve, and only the failed end is
+  re-chosen (the nearest vertex of that part). Otherwise both ends come from the rule above. A
+  path whose two ends were found and joined is the authors' rule bit for bit, also when the other
+  path from the same valve falls back; the 10 reference cases do not change. (Where the first
+  start point of a valve fails, MATLAB stops; here the second is still searched, from the
+  largest box, as if the first had matched on its last try.)
+
+  There is one warning per path that falls back, logged on rank 0 (logger `cardiac_coordinates`,
+  WARNING). It names the path, which end failed, the box after the tries, the points and their
+  distance to the chosen vertices in units of h. The path is also recorded in `Bridges.fallbacks`
+  and `Coordinates.options["bridge_fallbacks"]` (with `fell_back`, the ends re-chosen), which
+  `save` and `load` carry; for UVC in `Bridge.fallbacks` and `info["bridges"][<"lv" or "rv">]
+  ["start_fallbacks"]`. Distances are rounded to 3 significant digits there. The meshes that failed came out like the others: bridge `rt` in [1, 1.5],
+  LV-bridge `ab` in [1.01, 1.49], and bridge vertex fractions within the range of the meshes
+  where the authors' rule worked.
+
+  The fallback has limits. The cut still raises `bridges.BridgePathError` (a `ValueError`;
+  CobivecoX stops there, UVC keeps that bridge's valve facets as the base) in two cases:
+  - no connected part touches both valves;
+  - a re-chosen end is more than `bridges.FALLBACK_MAX_H` = 3 h from its start point.
+
+  The real failures needed 1.04 to 1.47 h. In a test with a start point moved off the valve, an end
+  about 5 h away made the cut fail later with a plain `ValueError` (the band no longer split the
+  mesh). The error names the bridge path, the distance in h and the mean edge length, and
+  suggests refining or re-meshing.
 
 ### Regions
 
@@ -639,15 +679,17 @@ with `@uvc` runs so.
 - **Fallback.** When the cut fails, `compute` warns once, records the reason in
   `info["bridge_fallback"]["lv"]` and keeps the valve facets as the base for that bridge. A failed cut
   (`BridgePathError`) is any of:
-  - no start vertex or no path;
+  - no start vertex or no path, even with the fallback start search of the cut (above);
   - a band that does not cut the mesh (`cut_off`'s ValueError, re-raised as `BridgePathError` by
     `split_bridge`; `split_bridges` and CobivecoX still raise the ValueError);
   - a bridge without MV or AV vertices;
   - a connected part of the bridge without a ring vertex or a valve vertex;
   - a cut surface in fewer than two parts.
 
-  On fresh gmsh meshes of the UKB mean shape at 3 mm the start search failed on 3 of 20 BiV meshes,
-  and on 4 of 20 LV-only meshes (2026-12-02; on none of 15 LV-only meshes at 3 and 5 mm before).
+  On fresh gmsh meshes of the UKB mean shape at 3 mm the authors' start search failed on 3 of 20 BiV
+  meshes and on 4 of 20 LV-only meshes (2026-12-02), where `compute` fell back to the valve facets.
+  With the fallback start search the cut succeeded on all 39 BiV and 20 LV-only fresh meshes tried
+  (2026-12-03; the authors' search failed on one of each).
 - **The RV bridge** follows the same rules with the TV as inflow (φ = −π) and the PV as outflow valve
   (φ = +π); the author's "the outflow valve belongs to the bridge" holds for the PV as for the AV, so
   the bridge is grown by the PV collar. Where the RV differs:

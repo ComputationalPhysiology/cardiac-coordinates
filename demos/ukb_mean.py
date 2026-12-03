@@ -32,40 +32,27 @@ outdir = Path("ukb_mean")
 # markers.
 #
 # ```{note}
-# The loop below meshes the atlas again if `compute` fails to find the start of a bridge path.
-# This is a known limitation of the start search, which is ported from the authors' code with
-# its tolerances (see [Differences](/docs/differences.md#cobivecox-without-base-ukb-meshes)).
-# The search looks for the endocardial vertex nearest to a point at a fixed angle around a valve.
-# gmsh does not mesh the atlas identically on every run, and on about one mesh in ten (at 3 to
-# 5 mm; always at 6 and 10 mm) it finds no vertex within its tolerance and `compute` raises a
-# `BridgePathError` (a `ValueError`) that says which bridge path failed. A new mesh then works.
-# Any other error is raised as it is.
+# gmsh does not mesh the atlas identically on every run. On some meshes (3 of 24 fresh meshes
+# at 5 mm in our runs), the start search of the bridge paths, ported from the authors' code with
+# its tolerances, finds no endocardial vertex close enough to a start point at the mitral valve.
+# `compute` then uses a documented fallback for that path, logs one warning per path that falls
+# back (logger `cardiac_coordinates`) and records it in `coords.options["bridge_fallbacks"]` (see
+# [Differences](/docs/differences.md#cobivecox-without-base-ukb-meshes)).
 # ```
 
-ATTEMPTS = 3
-
-for attempt in range(1, ATTEMPTS + 1):
-    geo = cardiac_geometries.mesh.ukb(
-        outdir,
-        mode=-1,
-        case="ED",
-        char_length_max=5.0,
-        char_length_min=5.0,
-        create_fibers=False,
-        comm=comm,
-    )
-    try:
-        coords = cardiac_coordinates.compute(
-            geo.mesh, geo.ffun, geo.markers, fiber_methods=["doste"]
-        )
-    except cardiac_coordinates.BridgePathError as e:
-        if attempt == ATTEMPTS:
-            raise
-        print(f"attempt {attempt}: {e}; meshing again")
-    else:
-        break
+geo = cardiac_geometries.mesh.ukb(
+    outdir,
+    mode=-1,
+    case="ED",
+    char_length_max=5.0,
+    char_length_min=5.0,
+    create_fibers=False,
+    comm=comm,
+)
+coords = cardiac_coordinates.compute(geo.mesh, geo.ffun, geo.markers, fiber_methods=["doste"])
 
 print(geo.markers)
+print("bridge paths from the fallback:", [r["path"] for r in coords.options["bridge_fallbacks"]])
 print(coords.variant)
 print(sorted(coords.laplace))
 print("valve centres:", {k: np.round(v, 1) for k, v in coords.valve_centres.items()})

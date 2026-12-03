@@ -448,6 +448,62 @@ def test_ukb_failed_lv_cut_falls_back_for_the_lv_only(ukb_mean_3mm, monkeypatch)
         assert np.all(np.abs(c.z.x.array[_valve(V, c, key)] - 1.0) <= 1e-9), key
 
 
+class _Fallbacks(logging.Handler):
+    """Collects the fallback warnings of the start search (`bridges`)."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        if "bridge fallback" in record.getMessage():
+            self.messages.append(record.getMessage())
+
+
+def test_ukb_start_search_fallback_builds_both_bridges(ukb_mean_3mm, monkeypatch):
+    """Where the authors' start search finds no vertex (forced: an empty box), the cut takes the
+    fallback start search (`bridges.connected_endpoints`), so both bridges are built, not replaced
+    by valve facets: one warning per path (rank 0), the four paths recorded in the bridges'
+    ``start_fallbacks`` (both ends re-chosen, within `bridges.FALLBACK_MAX_H`), and the paper's
+    values on the bridges."""
+    mesh, ffun, markers = ukb_mean_3mm
+    monkeypatch.setattr(cut, "FIND_TOL_MM", -1.0)  # no vertex is ever in the box
+    monkeypatch.setattr(cut, "FIND_STEP_MM", 0.0)
+    handler = _Fallbacks()
+    logger = logging.getLogger("cardiac_coordinates")
+    logger.addHandler(handler)
+    try:
+        c, messages = _compute_logged(mesh, ffun, markers)
+    finally:
+        logger.removeHandler(handler)
+    assert "bridge_fallback" not in c.info and not messages, messages
+    assert len(handler.messages) == (4 if MPI.COMM_WORLD.rank == 0 else 0), handler.messages
+    V = c.z.function_space
+    for v in BRIDGE:
+        rec = c.info["bridges"][v]["start_fallbacks"]
+        assert [r["path"] for r in rec] == [f"{v}_1", f"{v}_2"], rec
+        for r in rec:
+            assert len(r["fell_back"]) == 2 and "no allowed vertex" in r["reason"], r
+            assert all(0 <= d <= cut.FALLBACK_MAX_H for d in r["distance_h"]), r
+        on = c.bridge.x.array == BRIDGE[v][0]
+        assert _count(V, on) > 0
+        assert _range(V.mesh.comm, c.z.x.array[on]) == (RING_FREE_WALL, RING_SEPTUM)
+
+
+def test_ukb_start_search_fallback_too_far_falls_back_to_the_valves(ukb_mean_3mm, monkeypatch):
+    """A fallback end farther than `bridges.FALLBACK_MAX_H` from its start point (forced: a cap
+    of 0 with an empty box) is a failed cut: the bridge falls back to its valve facets as the base,
+    with the reason naming the path and the distance."""
+    mesh, ffun, markers = ukb_mean_3mm
+    monkeypatch.setattr(cut, "FIND_TOL_MM", -1.0)
+    monkeypatch.setattr(cut, "FIND_STEP_MM", 0.0)
+    monkeypatch.setattr(cut, "FALLBACK_MAX_H", -1.0)
+    c, messages = _compute_logged(mesh, ffun, markers)
+    reason = _check_fallback(c, messages, mesh, ffun, markers)
+    for v in BRIDGE:
+        assert f"{v.upper()} bridge path" in reason[v] and "h from its start point" in reason[v]
+
+
 def test_ukb_rv_bridge_alone(ukb_mean_3mm):
     """``bridges=("rv",)``: the RV bridge only, the LV's MV and AV facets are base again."""
     mesh, ffun, markers = ukb_mean_3mm
@@ -521,9 +577,10 @@ def test_lv_only_cut(ukb_lv_3mm):
     collar every AV vertex.
 
     gmsh does not mesh the atlas identically on every run, and the CobivecoX start search finds no
-    MV start vertex on some LV-only meshes: 4 of 20 fresh 3 mm meshes (2026-12-02; 0 of 15 in an
-    earlier sample). The test then checks that the cut fails with the start search's
-    `BridgePathError` (what `compute` falls back on) and stops there."""
+    MV start vertex on some LV-only meshes (4 of 20 fresh 3 mm meshes, 2026-12-02); the fallback
+    start search then chooses the ends (recorded in ``fallbacks``). Should the cut still fail, the
+    test checks that it fails with a `BridgePathError` naming the LV bridge (what `compute` falls
+    back on) and stops there."""
     mesh, ffun, markers = ukb_lv_3mm
     assert "RV_ENDO" not in markers and "TV" not in markers and "PV" not in markers
     m = {k: v[0] for k, v in markers.items()}
@@ -536,8 +593,10 @@ def test_lv_only_cut(ukb_lv_3mm):
     try:
         one = cut.split_bridge(V, ffun, b, "lv", axis, outer=outer)
     except cut.BridgePathError as e:  # raised on every rank together
-        assert "LV bridge, start points on the MV" in str(e), e
+        assert "LV bridge" in str(e), e
         return
+    for r in one.fallbacks:
+        assert r["path"] in ("lv_1", "lv_2") and max(r["distance_h"]) <= cut.FALLBACK_MAX_H, r
     assert V.mesh.comm.allreduce(int(np.count_nonzero(one.cells))) > 0
     assert set(one.valve_centres) == {"mv", "av"} and set(one.planes) == {"lv_1", "lv_2"}
 

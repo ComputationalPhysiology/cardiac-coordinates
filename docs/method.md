@@ -60,6 +60,9 @@ The order is the code's `computeAllCobiveco` and `computeAllCobivecoX`:
 5. **CobivecoX: intervalvular bridges.** Valve centres, start points at fixed angles around the
    valves, shortest paths on the endocardial graphs, and a fitted cut surface `z = f(x, y)` that
    cuts the LV bridge (between MV and AV) and the RV bridge (between TV and PV) off the ventricles.
+   Where the authors' start search finds no path, a fallback picks the path's ends (logged, and
+   recorded in `options["bridge_fallbacks"]`; see
+   [Differences](differences.md#cobivecox-without-base-ukb-meshes)).
    The coordinates of the ventricles are then solved on the ventricular cells, those of the bridges
    on the bridge cells.
 6. **Rotational `rt`.** Trajectory distances from the posterior and anterior ridge along the

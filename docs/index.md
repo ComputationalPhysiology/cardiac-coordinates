@@ -87,9 +87,11 @@ runs under `mpirun`. `--names`, `--fiber-methods`, `--petsc-option` and
 PETSc options are `KEY=VALUE` without the leading dash:
 `--petsc-option ksp_type=cg --petsc-option pc_type=hypre --petsc-option ksp_rtol=1e-10`
 (`--petsc-option -ksp_type=cg` is read as an unknown option; `--petsc-option=-ksp_type=cg` works).
-Values `true`/`false`, integers and floats are converted; other values are strings. A CobivecoX
-bridge path that cannot be found (`BridgePathError`, a mesh too coarse or irregular near the
-valves) ends with exit code 2 and a message saying which path failed.
+Values `true`/`false`, integers and floats are converted; other values are strings. Where the
+authors' start search of a CobivecoX bridge path fails, a documented fallback is used and logged
+([Differences](differences.md#cobivecox-without-base-ukb-meshes)); a bridge path that cannot be
+found even then (`BridgePathError`, a mesh too coarse or irregular near the valves) ends with exit
+code 2 and a message saying which path failed.
 
 ## Solvers
 

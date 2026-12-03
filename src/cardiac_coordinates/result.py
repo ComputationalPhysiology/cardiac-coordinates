@@ -137,7 +137,10 @@ class Coordinates(CardiacCoordinates):
       ``petsc_options``, ``trajectory_petsc_options``, ``fiber_methods``; None means the package
       defaults, see `solvers`), and ``doste_apex``: with ``"doste"`` the apices used
       (`fiber_laplace.find_apex`) as ``{"lv": [x, y, z], "rv": [x, y, z] or None}`` in plain
-      floats, else None.
+      floats, else None. ``bridge_fallbacks``: CobivecoX only (else None), the bridge paths whose
+      ends came from the fallback start search because the authors' rule failed on this mesh
+      (`bridges.Bridges.fallbacks`, a list of plain dicts; empty when the authors' rule worked
+      everywhere; see docs/differences.md).
     - ``regions``: loaded tags cover the ghost cells as well (io4dolfinx's ``read_meshtags``),
       whereas `regions.regions` returns the owned cells only.
     """
@@ -326,6 +329,7 @@ def _compute(
     axes = heart_axes(V, ffun, b, septum, variant)
     laplace = {"tv": septum.laplace, "tm": tr.laplace, "ridge": tr.ridge_laplace}
     bridge: dolfinx.fem.Function | None = None
+    bridge_fallbacks: list[dict] | None = None
     valve_centres: dict[str, np.ndarray] = {}
     if variant == "cobiveco":
         rot = rotational(V, ffun, b, septum, tr, axes, petsc_options, trajectory_petsc_options)
@@ -343,6 +347,7 @@ def _compute(
         laplace["ab"] = extra["ab_ventricles"]
         laplace.update(extra)
         valve_centres = {k: np.asarray(v, dtype=float).copy() for k, v in br.valve_centres.items()}
+        bridge_fallbacks = [dict(r) for r in br.fallbacks]
         if info is not None:
             info["cobivecox"] = cinfo
     if info is not None:
@@ -383,6 +388,7 @@ def _compute(
             ),
             "fiber_methods": fiber_methods,
             "doste_apex": doste_apex,
+            "bridge_fallbacks": bridge_fallbacks,
         },
         version=__version__,
     )
