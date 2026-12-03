@@ -27,10 +27,10 @@ import numpy as np
 
 from ..parallel import Submesh, or_reduce
 from ..solvers import laplace as _laplace
-from .inputs import UVCBoundaries
+from .inputs import LVBoundaries, UVCBoundaries
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets, fill
 
-__all__ = ["rho"]
+__all__ = ["rho", "rho_lv"]
 
 
 def _boundary_dofs(sub: Submesh) -> np.ndarray:
@@ -87,4 +87,38 @@ def rho(
     )
     out = dolfinx.fem.Function(V, name="rho")
     out.x.array[:] = fill(split, u_lv.x.array, u_rv.x.array)
+    return out
+
+
+def rho_lv(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: LVBoundaries,
+    petsc_options: dict | None = None,
+) -> dolfinx.fem.Function:
+    """ρ of an LV-only mesh as a P1 function (owned and ghost values): a Laplace solution on the
+    whole mesh, 0 on the LV endocardium, 1 on the epicardium and on the surfaces that faced the
+    RV (``b.rv_facing``), free (natural boundary) on the base and the valves. Clipped to [0, 1]
+    (the discrete maximum principle; on obtuse tetrahedra it can fail slightly).
+
+    At a rim vertex the lowest class wins as in `split._dirichlet_dofs` (base and valves 1 <
+    epicardium 2 < LV endocardium 3 < RV-facing surfaces 6): a vertex on the base is free, on the
+    epicardium and the endocardium it is 1, on the endocardium and an RV-facing surface it is 0.
+    Collective.
+    """
+    mesh = V.mesh
+    base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
+    base = _facet_mask(V, _owned_facets(mesh, ffun, base_tags))
+    epi = _facet_mask(V, _owned_facets(mesh, ffun, [b.epi])) & ~base
+    endo = _facet_mask(V, _owned_facets(mesh, ffun, [b.lv_endo])) & ~(base | epi)
+    facing = _facet_mask(V, _owned_facets(mesh, ffun, b.rv_facing)) & ~(base | endo)
+    one = epi | facing
+    u = _laplace(
+        V,
+        [(np.flatnonzero(endo), 0.0), (np.flatnonzero(one), 1.0)],
+        petsc_options,
+        name="rho_lv",
+    )
+    out = dolfinx.fem.Function(V, name="rho")
+    out.x.array[:] = np.clip(u.x.array, 0.0, 1.0)
     return out

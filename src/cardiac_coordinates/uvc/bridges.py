@@ -643,6 +643,7 @@ def bridge_rho(
     br: ValveBridge,
     rho: np.ndarray,
     petsc_options: dict | None = None,
+    outer: Sequence[int] | None = None,
 ) -> np.ndarray:
     """ρ in the bridge: a Laplace solution on the bridge cells with 0 on the ventricle's
     endocardium (the LV endocardium; for the RV bridge RV_ENDO and RV_SEPTUM), 1 on
@@ -652,10 +653,11 @@ def bridge_rho(
     and the ventricle's ρ does not change: an extra ρ = 1 on BASE in the ventricle's own solve
     moved ρ next to the bridge by up to 0.85 (548 vertices > 0.1 on CHD3667101), since the
     ventricle's BASE is free there. Clipped to [0, 1] (the discrete maximum principle). Returns
-    values per local dof of ``V`` (NaN off the bridge). Collective."""
+    values per local dof of ``V`` (NaN off the bridge). ``outer``: the tags of the bridge's outer
+    surface (default EPI and BASE, those present). Collective."""
     mesh = V.mesh
-    tags = [t for t in (b.epi, b.base) if t is not None]
-    outer = _facet_mask(V, _owned_facets(mesh, ffun, tags))
+    tags = [t for t in (b.epi, b.base) if t is not None] if outer is None else list(outer)
+    outer_dofs = _facet_mask(V, _owned_facets(mesh, ffun, tags))
     valves = _facet_mask(V, _owned_facets(mesh, ffun, list(b.valves.values())))
     if br.ventricle == "lv":
         endo_tags = [b.lv_endo]
@@ -664,7 +666,7 @@ def bridge_rho(
     endo = _facet_mask(V, _owned_facets(mesh, ffun, endo_tags))
     ring = br.ring
     zero = endo & ~ring
-    one = outer & ~valves & ~endo & ~ring
+    one = outer_dofs & ~valves & ~endo & ~ring
     sub = submesh(mesh, np.flatnonzero(br.cells).astype(np.int32))
     pd = sub.parent_dofs
     g = dolfinx.fem.Function(sub.V)
