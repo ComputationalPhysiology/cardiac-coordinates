@@ -40,6 +40,7 @@ RV from TV and PV only), also on a mesh of one ventricle (UVC's LV valve bridge,
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -58,6 +59,7 @@ from .transmural import ridge_laplace as _ridge_laplace
 from .transventricular import Septum, boundary_dofs
 
 __all__ = [
+    "FALLBACK_MAX_H",
     "LV_BRIDGE",
     "MM_PER_EDGE",
     "ROTATIONS",
@@ -66,7 +68,9 @@ __all__ = [
     "BridgePathError",
     "Bridges",
     "axel_rot",
+    "connected_endpoints",
     "cut_off",
+    "find_point_results",
     "find_points_in_graph",
     "fit_surface",
     "shortest_path",
@@ -100,6 +104,12 @@ FIND_TOL_MM = 0.1
 FIND_STEP_MM = 0.2
 FIND_TRIES = 7
 
+#: the fallback start search (`connected_endpoints`) gives up, with `BridgePathError`, when a
+#: re-chosen end is farther than this from its start point (in mean edge lengths h). The UKB
+#: failures needed 1.04 to 1.47 h; with an end about 5 h away the band of the cut no longer split
+#: the mesh (a plain ValueError from `cut_off`)
+FALLBACK_MAX_H = 3.0
+
 #: what to do when a bridge path cannot be found (`BridgePathError`)
 REMEDY = "The mesh is likely too coarse or irregular near the valves; refine or re-mesh it."
 #: the paths of each bridge (`split_bridges`), as in ``createGraphandSplitMesh.m``
@@ -121,14 +131,24 @@ VENTRICLE_VALVES = {"lv": ("mv", "av"), "rv": ("tv", "pv")}
 #: the rounded transventricular value of each ventricle (``tv``)
 SIDE_TV = {"lv": 0.0, "rv": 1.0}
 
+logger = logging.getLogger("cardiac_coordinates")
+
+
+def _end_label(valve: str, index: int) -> str:
+    """``MV(-70)`` etc., as in `PATHS`."""
+    return f"{valve.upper()}({ROTATIONS[valve][index]:+g})"
+
 
 class BridgePathError(ValueError):
     """No start vertex or no path for an intervalvular bridge (CobivecoX, `split_bridges`).
 
     The start search (``findPointInGraph.m``) and the shortest paths are ported with the code's
     tolerances; on a mesh that is coarse or irregular near the valves they can find no endocardial
-    vertex near a start point, or no path between the start vertices. Refining or re-meshing helps.
-    Raised on every rank together (the search runs on data gathered on every rank).
+    vertex near a start point, or no path between the start vertices. `split_bridges` and
+    `split_bridge` then fall back to `connected_endpoints`, and raise this error only when that
+    fails too (no connected part of the path graph touches both valves, or a re-chosen end is more
+    than `FALLBACK_MAX_H` from its start point). Refining or re-meshing helps. Raised on every
+    rank together (the search runs on data gathered on every rank).
     """
 
 
@@ -149,6 +169,14 @@ class Bridges:
       2/1, the LV overwriting), where CobivecoX puts the bridge values (``ab > 1``);
       ``lv_cells``/``rv_cells``: all vertices of the LV/RV bridge cells; ``lv_interface``/
       ``rv_interface``: vertices of LV/RV bridge cells that are also on a ventricle cell.
+    - ``fallbacks``: one record per path whose ends came from the fallback search
+      (`connected_endpoints`) because the authors' rule failed; empty where it succeeded. Each
+      record is a dict of plain JSON values: ``path`` (a key of `PATHS`), ``reason`` (why the
+      authors' rule failed: which end, and the box after the tries, in h), ``tries`` (of the
+      start search), ``fell_back`` (the ends not found by the authors' rule, e.g.
+      ``["MV(-70)"]``; the other end is the start search's vertex), ``points`` (the two
+      requested start points), ``vertices`` (the chosen vertices) and ``distance_h`` (from each
+      point to its vertex, in units of the mean edge length h, 3 significant digits).
     """
 
     cell_label: np.ndarray
@@ -156,6 +184,7 @@ class Bridges:
     valve_normals: dict[str, np.ndarray]
     planes: dict[str, tuple[np.ndarray, np.ndarray]]
     boundary_dofs: dict[str, np.ndarray]
+    fallbacks: tuple[dict, ...] = ()
 
 
 # --- valve geometry (pure numpy) ---------------------------------------------------------------
@@ -240,26 +269,50 @@ def find_points_in_graph(
     (``ismembertol(..., 'ByRows', true, 'DataScale', 1)``); the tolerance grows by ``step`` up to
     ``tries`` times and is not reset between the two points (as in MATLAB). MATLAB takes the first
     match in its vertex order; here the nearest match (then the lowest index). Raises
-    `BridgePathError` when a point has no match.
+    `BridgePathError` when a point has no match (see `find_point_results` for the result per
+    point).
+    """
+    results = find_point_results(points, p1, p2, excluded, tol, step, tries)
+    for p, (index, t) in zip((p1, p2), results):
+        if index is None:
+            raise BridgePathError(
+                f"no graph vertex within {t:g} of the start point {np.asarray(p)} "
+                f"(after {tries} tries)"
+            )
+    return results[0][0], results[1][0]  # type: ignore[return-value]
+
+
+def find_point_results(
+    points: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    excluded: np.ndarray,
+    tol: float,
+    step: float,
+    tries: int = FIND_TRIES,
+) -> list[tuple[int | None, float]]:
+    """`find_points_in_graph` per point, without raising: ``[(index or None, tolerance), ...]``
+    for ``p1`` and ``p2``, the tolerance being the box size after the point's search.
+
+    The tolerance is not reset between the points (as in MATLAB). Where ``p1`` has no match, MATLAB
+    stops; here ``p2`` is still searched, from the largest box of ``p1`` (as if ``p1`` had matched
+    on its last try), so the cut can keep the paths whose start points were found.
     """
     points = np.asarray(points, dtype=float)
     allowed = ~np.asarray(excluded, dtype=bool)
-    out = []
+    out: list[tuple[int | None, float]] = []
     for p in (p1, p2):
+        found: int | None = None
         for i in range(tries):
             cand = np.flatnonzero(allowed & np.all(np.abs(points - p) <= tol, axis=1))
             if cand.size:
                 d = np.linalg.norm(points[cand] - p, axis=1)
-                out.append(int(cand[np.argmin(d)]))
+                found = int(cand[np.argmin(d)])
                 break
             if i < tries - 1:
                 tol += step
-        else:
-            raise BridgePathError(
-                f"no graph vertex within {tol:g} of the start point {np.asarray(p)} "
-                f"(after {tries} tries)"
-            )
-    return out[0], out[1]
+        out.append((found, tol))
+    return out
 
 
 def _edges(triangles: np.ndarray) -> np.ndarray:
@@ -289,6 +342,74 @@ def shortest_path(
     while path[-1] != source:
         path.append(int(pred[path[-1]]))
     return np.asarray(path[::-1], dtype=np.int64)
+
+
+def connected_endpoints(
+    points: np.ndarray,
+    triangles: np.ndarray,
+    nodes: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    near1: np.ndarray,
+    near2: np.ndarray,
+    keep1: int | None = None,
+    keep2: int | None = None,
+) -> tuple[int, int]:
+    """The fallback start search (not in the authors' code; the cut uses it only where
+    ``findPointInGraph.m`` or the shortest path fails, see docs/differences.md).
+
+    The allowed subgraph (the triangle edges between ``nodes``, bool per point) falls into
+    connected parts. A part qualifies when it holds a vertex of ``near1`` and one of ``near2``
+    (bool per point: the vertices of the two valves). In each qualifying part, the endpoints are
+    the vertices nearest to ``p1`` and ``p2`` (Euclidean; ties to the lowest index). The chosen
+    part has the smallest larger distance of its two endpoints (ties: the smaller sum, then the
+    lowest index of its first endpoint). Returns ``(i1, i2)``, joined by a path through ``nodes``.
+
+    ``keep1`` (or ``keep2``): a vertex the authors' search found for ``p1`` (``p2``) while the
+    other point failed. It is kept when its part holds a vertex of the other valve (``near2``,
+    ``near1``); the other end is then the vertex of that part nearest to the other point.
+    Otherwise both ends are chosen as above.
+
+    With the points in a canonical order (sorted by their exact coordinates, as in
+    the cut) the result does not depend on the partition. Raises `BridgePathError` when
+    no part qualifies.
+    """
+    points = np.asarray(points, dtype=float)
+    nodes = np.asarray(nodes, dtype=bool)
+    near1 = np.asarray(near1, dtype=bool)
+    near2 = np.asarray(near2, dtype=bool)
+    n = len(points)
+    e = _edges(triangles)
+    e = e[nodes[e[:, 0]] & nodes[e[:, 1]]]
+    graph = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n))
+    _, comp = connected_components(graph, directed=False)
+    allowed = np.flatnonzero(nodes)
+    c = comp[allowed]
+    if keep1 is not None or keep2 is not None:
+        if keep1 is not None and keep2 is not None:
+            raise ValueError("keep at most one end")
+        kept = int(keep1 if keep1 is not None else keep2)  # type: ignore[arg-type]
+        other_p, other_near = (p2, near2) if keep1 is not None else (p1, near1)
+        members = allowed[c == comp[kept]]
+        if nodes[kept] and other_near[members].any():
+            other = int(members[np.argmin(np.linalg.norm(points[members] - other_p, axis=1))])
+            return (kept, other) if keep1 is not None else (other, kept)
+    ok = np.intersect1d(c[near1[allowed]], c[near2[allowed]])
+    best: tuple[float, float, int, int] | None = None
+    for part in ok:
+        members = allowed[c == part]  # ascending: argmin takes the lowest index of a tie
+        i1 = int(members[np.argmin(np.linalg.norm(points[members] - p1, axis=1))])
+        i2 = int(members[np.argmin(np.linalg.norm(points[members] - p2, axis=1))])
+        d1 = float(np.linalg.norm(points[i1] - p1))
+        d2 = float(np.linalg.norm(points[i2] - p2))
+        key = (max(d1, d2), d1 + d2, i1, i2)
+        if best is None or key < best:
+            best = key
+    if best is None:
+        raise BridgePathError(
+            "no connected part of the path graph touches both valves (fallback search)"
+        )
+    return best[2], best[3]
 
 
 # --- cut ---------------------------------------------------------------------------------------
@@ -400,7 +521,7 @@ class _Graph:
     local cells (owned and ghost) as canonical ids, ``tv`` per vertex, ``nodes`` the path-graph
     candidates (surface vertices neither epicardial nor in the septal volume, either ventricle),
     ``surf_tri`` the boundary-surface triangles, ``epi_idx``/``epi_tree`` the epicardial vertices,
-    ``mm`` one code millimetre in mesh units."""
+    ``mm`` one code millimetre in mesh units, ``rank`` this rank (for logging once)."""
 
     x: np.ndarray
     canon: np.ndarray
@@ -413,6 +534,7 @@ class _Graph:
     epi_idx: np.ndarray
     epi_tree: cKDTree
     mm: float
+    rank: int
 
 
 def _gather_graph(
@@ -470,6 +592,7 @@ def _gather_graph(
         epi_idx=epi_idx,
         epi_tree=cKDTree(x[epi_idx]),
         mm=mm,
+        rank=comm.rank,
     )
 
 
@@ -484,18 +607,14 @@ def _failed(G: _Graph, what: str, err: BridgePathError) -> BridgePathError:
     return BridgePathError(f"{what}: {err}; mean edge length h = {h:g}. {REMEDY}")
 
 
-def _start(
+def _found(
     G: _Graph, starts: dict[str, tuple[np.ndarray, np.ndarray]], k: str, side: str
-) -> tuple[int, int]:
-    """The graph vertices of the two start points of valve ``k`` (``findPointInGraph.m``)."""
-    p1, p2 = starts[k]
-    try:
-        return find_points_in_graph(
-            G.x, p1, p2, ~_nodes(G, side), FIND_TOL_MM * G.mm, FIND_STEP_MM * G.mm
-        )
-    except BridgePathError as err:
-        what = f"{side.upper()} bridge, start points on the {k.upper()}"
-        raise _failed(G, what, err) from None
+) -> list[tuple[int | None, float]]:
+    """``findPointInGraph.m`` for the two start points of valve ``k``, per point: (graph vertex or
+    None, box after the search) (`find_point_results`)."""
+    return find_point_results(
+        G.x, *starts[k], ~_nodes(G, side), FIND_TOL_MM * G.mm, FIND_STEP_MM * G.mm
+    )
 
 
 def _path(G: _Graph, key: str, source: int, target: int) -> np.ndarray:
@@ -506,12 +625,92 @@ def _path(G: _Graph, key: str, source: int, target: int) -> np.ndarray:
         raise _failed(G, PATHS[key], err) from None
 
 
-def _paths(G: _Graph, side: str, s: dict[str, tuple[int, int]]) -> dict[str, np.ndarray]:
-    """The two paths of one ventricle from the start vertices ``s`` (per valve, `_start`)."""
+def _valve_vertices(V: dolfinx.fem.FunctionSpace, G: _Graph, surfaces: dict) -> dict:
+    """Per valve, bool per canonical vertex: on that valve's surface."""
+    out = {}
+    for k, surf in surfaces.items():
+        out[k] = np.zeros(G.x.shape[0], dtype=bool)
+        out[k][G.canon[surf.dofs_global]] = True
+    return out
+
+
+def _paths(
+    G: _Graph,
+    side: str,
+    found: dict[str, list[tuple[int | None, float]]],
+    starts: dict[str, tuple[np.ndarray, np.ndarray]],
+    valve_vertex: dict[str, np.ndarray],
+    fallbacks: list[dict],
+) -> dict[str, np.ndarray]:
+    """The two paths of one ventricle: the authors' rule (the start search ``found``, `_found`,
+    then the shortest path), and where it fails for a path, the fallback `connected_endpoints`,
+    logged once (rank 0) and appended to ``fallbacks``. Every rank holds the same data, so every
+    rank takes the same branch and raises the same `BridgePathError`."""
+    h = MM_PER_EDGE * G.mm
     out = {}
     for key in (f"{side}_1", f"{side}_2"):
-        (k0, i0), (k1, i1) = PATH_ENDS[key]
-        out[key] = _path(G, key, s[k0][i0], s[k1][i1])
+        (k1, j1), (k2, j2) = PATH_ENDS[key]
+        (v1, t1), (v2, t2) = found[k1][j1], found[k2][j2]
+        labels = (_end_label(k1, j1), _end_label(k2, j2))
+        keep1: int | None = None
+        keep2: int | None = None
+        if v1 is not None and v2 is not None:
+            try:
+                out[key] = _path(G, key, v1, v2)
+                continue
+            except BridgePathError:
+                reason = f"no path between the start vertices of {labels[0]} and {labels[1]}"
+        else:
+            reason = "; ".join(
+                f"{lab}: no allowed vertex within {t / h:.3g} h after {FIND_TRIES} tries"
+                for lab, v, t in zip(labels, (v1, v2), (t1, t2))
+                if v is None
+            )
+            keep1, keep2 = v1, v2  # the end the search found, if any
+        p1, p2 = starts[k1][j1], starts[k2][j2]
+        allowed = _nodes(G, side)
+        try:
+            i1, i2 = connected_endpoints(
+                G.x, G.surf_tri, allowed, p1, p2, valve_vertex[k1], valve_vertex[k2], keep1, keep2
+            )
+        except BridgePathError as err:
+            raise _failed(G, PATHS[key], BridgePathError(f"{reason}; {err}")) from None
+        kept = (keep1 is not None and i1 == keep1, keep2 is not None and i2 == keep2)
+        d = [float(f"{np.linalg.norm(G.x[i] - p) / h:.3g}") for i, p in ((i1, p1), (i2, p2))]
+        too_far = [
+            f"{lab} vertex {dist:.3g} h from its start point (> {FALLBACK_MAX_H:g} h)"
+            for lab, dist, k in zip(labels, d, kept)
+            if not k and dist > FALLBACK_MAX_H
+        ]
+        if too_far:
+            far = BridgePathError(f"{reason}; fallback: {', '.join(too_far)}")
+            raise _failed(G, PATHS[key], far)
+        fallbacks.append(
+            {
+                "path": key,
+                "reason": reason,
+                "tries": FIND_TRIES,
+                "fell_back": [lab for lab, k in zip(labels, kept) if not k],
+                "points": [[float(v) for v in p1], [float(v) for v in p2]],
+                "vertices": [[float(v) for v in G.x[i1]], [float(v) for v in G.x[i2]]],
+                "distance_h": d,
+            }
+        )
+        if G.rank == 0:  # the same data on every rank: log once
+            ends = ", ".join(
+                f"{lab} point {np.array2string(np.asarray(p), precision=4)} -> vertex at "
+                f"{dist:.3g} h" + (" (the start search's vertex, kept)" if k else "")
+                for lab, p, dist, k in zip(labels, (p1, p2), d, kept)
+            )
+            logger.warning(
+                "%s: the start search of the authors' code (findPointInGraph) failed (%s); "
+                "bridge fallback: nearest vertices in the connected part of the path graph that "
+                "touches both valves: %s; see docs/differences.md",
+                PATHS[key],
+                reason,
+                ends,
+            )
+        out[key] = _path(G, key, i1, i2)
     return out
 
 
@@ -557,8 +756,14 @@ def split_bridges(
     Both cuts are those of `split_bridge` (one ventricle each), on the same gathered data; the
     start points of all valves are searched first, then the paths, as in MATLAB.
 
-    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found; the
-    message names the bridge path, the mean edge length and what to do.
+    The start search runs per point. Where it fails for a start point of a path, or the shortest
+    path between the two vertices found fails, that path's ends come from the fallback
+    `connected_endpoints` (keeping the end the search found, where its connected part reaches the
+    other valve): one warning per path that falls back is logged on rank 0 (logger
+    ``cardiac_coordinates``), and the path is recorded in `Bridges.fallbacks`. Raises
+    `BridgePathError` (on every rank) when the fallback finds no ends either, or a re-chosen end
+    is more than `FALLBACK_MAX_H` (3 h) from its start point; the message names the bridge path,
+    the distance, the mean edge length and what to do.
     """
     missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
     if missing:
@@ -568,13 +773,16 @@ def split_bridges(
     sept, epi = _septal_volume(ridge_laplace), _outer(V, ffun, b)
     G = _gather_graph(V, ffun, _surface_tags(b), septum.tv.x.array, sept, epi)
 
-    valves = {
-        k: _canonical_surface(boundary_surface(V, ffun, [getattr(b, k)]), G.canon, G.x)
-        for k in ("mv", "av", "tv", "pv")
-    }
+    surfaces = {k: boundary_surface(V, ffun, [getattr(b, k)]) for k in ("mv", "av", "tv", "pv")}
+    valves = {k: _canonical_surface(surf, G.canon, G.x) for k, surf in surfaces.items()}
     centres, normals, starts = valve_geometry(valves, axes.long_axis)
-    s = {k: _start(G, starts, k, side) for side, pair in VENTRICLE_VALVES.items() for k in pair}
-    paths = {**_paths(G, "lv", s), **_paths(G, "rv", s)}
+    found = {k: _found(G, starts, k, side) for side, pair in VENTRICLE_VALVES.items() for k in pair}
+    valve_vertex = _valve_vertices(V, G, surfaces)
+    fallbacks: list[dict] = []
+    paths = {
+        **_paths(G, "lv", found, starts, valve_vertex, fallbacks),
+        **_paths(G, "rv", found, starts, valve_vertex, fallbacks),
+    }
 
     planes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     cut: dict[str, np.ndarray] = {}
@@ -616,6 +824,7 @@ def split_bridges(
         valve_normals=normals,
         planes=planes,
         boundary_dofs=bdofs,
+        fallbacks=tuple(fallbacks),
     )
 
 
@@ -652,6 +861,7 @@ class Bridge:
       bridge cells that are also on a cell outside the bridge (the cut surface).
     - ``valve_centres``, ``valve_normals``: of its two valves (as `Bridges`).
     - ``planes``: of its two cuts (as `Bridges`).
+    - ``fallbacks``: the records of its paths that took the fallback start search (as `Bridges`).
     """
 
     ventricle: str
@@ -660,6 +870,7 @@ class Bridge:
     valve_centres: dict[str, np.ndarray]
     valve_normals: dict[str, np.ndarray]
     planes: dict[str, tuple[np.ndarray, np.ndarray]]
+    fallbacks: tuple[dict, ...] = ()
 
 
 def split_bridge(
@@ -684,9 +895,11 @@ def split_bridge(
     BASE as `split_bridges`; on an LV-only mesh also the septal surfaces facing the RV. With the
     `split_bridges` inputs, the cut is the same as there.
 
-    Raises `BridgePathError` (on every rank) when a start vertex or a path is not found or the
-    band does not cut the mesh (`cut_off`'s ValueError; `split_bridges` keeps raising that
-    ValueError), and ValueError for an unknown ``ventricle`` or a missing valve of it.
+    Where the start search or a shortest path fails, the fallback runs as in `split_bridges`
+    (logged, recorded in `Bridge.fallbacks`). Raises `BridgePathError` (on every rank) when the
+    fallback fails too, or the band does not cut the mesh (`cut_off`'s ValueError;
+    `split_bridges` keeps raising that ValueError), and ValueError for an unknown ``ventricle``
+    or a missing valve of it.
     """
     if ventricle not in VENTRICLE_VALVES:
         raise ValueError(f"ventricle must be 'lv' or 'rv', got {ventricle!r}")
@@ -702,13 +915,12 @@ def split_bridge(
     epi = _outer(V, ffun, b, outer)
     G = _gather_graph(V, ffun, _surface_tags(b, outer or ()), tv_v, sept, epi)
 
-    valves = {
-        k: _canonical_surface(boundary_surface(V, ffun, [getattr(b, k)]), G.canon, G.x)
-        for k in pair
-    }
+    surfaces = {k: boundary_surface(V, ffun, [getattr(b, k)]) for k in pair}
+    valves = {k: _canonical_surface(surf, G.canon, G.x) for k, surf in surfaces.items()}
     centres, normals, starts = valve_geometry(valves, long_axis)
-    s = {k: _start(G, starts, k, ventricle) for k in pair}
-    paths = _paths(G, ventricle, s)
+    found = {k: _found(G, starts, k, ventricle) for k in pair}
+    fallbacks: list[dict] = []
+    paths = _paths(G, ventricle, found, starts, _valve_vertices(V, G, surfaces), fallbacks)
     try:
         cut, planes = _cut(G, ventricle, paths)
     except BridgePathError:
@@ -729,4 +941,5 @@ def split_bridge(
         valve_centres=centres,
         valve_normals=normals,
         planes=planes,
+        fallbacks=tuple(fallbacks),
     )

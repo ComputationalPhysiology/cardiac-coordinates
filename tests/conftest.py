@@ -362,8 +362,8 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
 def ukb_mean_geo(request, tmp_path_factory):
     """The UKB mean shape (ED) with outflow tracts and valves at its default size
     (``char_length`` 5 mm, mean edge length 4.8 mm): (geometry, folder), see
-    `_ukb_mean_geometry`. (At 10 mm, h 6.0 mm, the CobivecoX bridge paths find no start vertex
-    connected to the other valve: the wall is about one cell thick; docs/differences.md.)"""
+    `_ukb_mean_geometry`. (On some fresh meshes the authors' start search of a CobivecoX bridge
+    path fails and the fallback runs; docs/differences.md.)"""
     return _ukb_mean_geometry(request, tmp_path_factory, 5.0)
 
 

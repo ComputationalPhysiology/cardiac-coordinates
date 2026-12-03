@@ -10,6 +10,7 @@ from cardiac_coordinates.bridges import (
     ROTATIONS,
     BridgePathError,
     axel_rot,
+    connected_endpoints,
     cut_off,
     find_points_in_graph,
     fit_surface,
@@ -132,6 +133,106 @@ def test_shortest_path():
     assert list(shortest_path(pts, tri, nodes, 1, 3)) == [1, 0, 3]
     with pytest.raises(BridgePathError, match="no path"):
         shortest_path(pts, np.array([[0, 1, 3]]), np.ones(4, bool), 0, 2)
+
+
+def _strip(n=11):
+    """A strip of triangles along x, vertices (i, j, 0) for i < n, j in (0, 1), numbered i * 2 + j;
+    the "valves" are the vertices at x = 0 and x = n - 1. Returns (points, triangles, at_0,
+    at_end)."""
+    i, j = np.meshgrid(np.arange(n), np.arange(2), indexing="ij")
+    pts = np.c_[i.ravel(), j.ravel(), np.zeros(2 * n)].astype(float)
+    k = np.arange(n - 1) * 2
+    tri = np.vstack([np.c_[k, k + 2, k + 1], np.c_[k + 1, k + 2, k + 3]])
+    return pts, tri, pts[:, 0] == 0, pts[:, 0] == n - 1
+
+
+def test_connected_endpoints_no_vertex_in_box():
+    """MATLAB's search fails (nothing within its largest box); the fallback takes the nearest
+    allowed vertex to each point, ties to the lowest index, and a path joins them."""
+    pts, tri, at_0, at_end = _strip()
+    nodes = np.ones(len(pts), dtype=bool)
+    p1, p2 = np.array([-2.0, 0.5, 0.0]), np.array([10.0, 0.0, 3.0])
+    with pytest.raises(BridgePathError, match="no graph vertex"):
+        find_points_in_graph(pts, p1, p2, ~nodes, tol=0.1, step=0.2)
+    i1, i2 = connected_endpoints(pts, tri, nodes, p1, p2, at_0, at_end)
+    assert (i1, i2) == (0, 20)  # (0, 0, 0) and (0, 1, 0) are equally near p1: the lower index
+    assert len(shortest_path(pts, tri, nodes, i1, i2)) > 1
+
+
+def test_connected_endpoints_isolated_vertex():
+    """MATLAB's search finds a vertex with no path to the other end (an allowed vertex whose
+    neighbours are all excluded); the fallback takes the component joining both valves."""
+    pts, tri, at_0, at_end = _strip()
+    m = len(pts)
+    pts = np.vstack([pts, [[-0.5, 0.8, 1.0], [-1.0, 0.8, 1.0], [-0.5, 1.8, 1.0]]])
+    tri = np.vstack([tri, [[m, m + 1, m + 2]]])
+    nodes = np.ones(len(pts), dtype=bool)
+    nodes[[m + 1, m + 2]] = False  # vertex m: allowed, but every edge leads to an excluded one
+    at_0, at_end = np.r_[at_0, True, False, False], np.r_[at_end, False, False, False]
+    p1, p2 = pts[m], pts[20]
+    i1, i2 = find_points_in_graph(pts, p1, p2, ~nodes, tol=0.1, step=0.2)
+    assert (i1, i2) == (m, 20)
+    with pytest.raises(BridgePathError, match="no path"):
+        shortest_path(pts, tri, nodes, i1, i2)
+    i1, i2 = connected_endpoints(pts, tri, nodes, p1, p2, at_0, at_end)
+    assert (i1, i2) == (1, 20)  # (0, 1, 0): nearest to p1 in the strip
+    assert len(shortest_path(pts, tri, nodes, i1, i2)) > 1
+
+
+def test_connected_endpoints_component_choice():
+    """Of two components joining both valves, the one whose farther endpoint is nearer wins."""
+    pts, tri, at_0, at_end = _strip()
+    far = pts + [0.0, 0.0, 5.0]
+    pts2 = np.vstack([far, pts])  # the far strip first: lower indices
+    tri2 = np.vstack([tri, tri + len(pts)])
+    nodes = np.ones(len(pts2), dtype=bool)
+    p1, p2 = np.array([-2.0, 0.0, 1.0]), np.array([12.0, 1.0, 1.0])
+    i1, i2 = connected_endpoints(
+        pts2, tri2, nodes, p1, p2, np.r_[at_0, at_0], np.r_[at_end, at_end]
+    )
+    assert (i1, i2) == (len(pts) + 0, len(pts) + 21)
+
+
+def test_connected_endpoints_keeps_found_end():
+    """A found end is kept when its part reaches the other valve; the failed end is the nearest
+    vertex of that part. If its part does not reach the other valve, both ends are re-chosen."""
+    pts, tri, at_0, at_end = _strip()
+    nodes = np.ones(len(pts), dtype=bool)
+    p1, p2 = np.array([-2.0, 0.5, 0.0]), np.array([10.0, 0.0, 3.0])
+    # keep vertex 3 (1, 1, 0) for p1, although 0 is nearer: MATLAB found it
+    assert connected_endpoints(pts, tri, nodes, p1, p2, at_0, at_end, keep1=3) == (3, 20)
+    assert connected_endpoints(pts, tri, nodes, p1, p2, at_0, at_end, keep2=21) == (0, 21)
+    # an isolated kept vertex: its part does not reach the other valve
+    m = len(pts)
+    pts = np.vstack([pts, [[-0.5, 0.8, 1.0], [-1.0, 0.8, 1.0], [-0.5, 1.8, 1.0]]])
+    tri = np.vstack([tri, [[m, m + 1, m + 2]]])
+    nodes = np.r_[nodes, True, False, False]
+    at_0, at_end = np.r_[at_0, True, False, False], np.r_[at_end, False, False, False]
+    assert connected_endpoints(pts, tri, nodes, pts[m], p2, at_0, at_end, keep1=m) == (1, 20)
+
+
+def test_find_point_results_per_point():
+    """Per point: the found vertex or None, with the tolerance after the search (not reset
+    between the points, as MATLAB); the same vertices as `find_points_in_graph`."""
+    from cardiac_coordinates.bridges import find_point_results
+
+    pts = np.array([[0.0, 0, 0], [1.0, 0, 0], [0.25, 0, 0], [2.0, 0, 0]])
+    excluded = np.array([True, False, False, False])
+    res = find_point_results(pts, pts[0], pts[3], excluded, tol=0.1, step=0.2)
+    assert [r[0] for r in res] == [2, 3]
+    assert np.isclose(res[0][1], 0.3) and np.isclose(res[1][1], 0.3)
+    res = find_point_results(pts, np.array([10.0, 0, 0]), pts[3], excluded, tol=0.1, step=0.2)
+    assert res[0][0] is None and np.isclose(res[0][1], 1.3)
+    assert res[1][0] == 3  # the second point is still searched
+
+
+def test_connected_endpoints_no_component_raises():
+    """No component of the allowed subgraph touches both valves: `BridgePathError`."""
+    pts, tri, at_0, at_end = _strip()
+    nodes = np.ones(len(pts), dtype=bool)
+    nodes[[10, 11]] = False  # cut the strip at x = 5
+    with pytest.raises(BridgePathError, match="no connected part"):
+        connected_endpoints(pts, tri, nodes, pts[0], pts[20], at_0, at_end)
 
 
 def test_fit_surface_interpolates_and_averages_duplicates():
@@ -314,8 +415,8 @@ def test_bridges_mpi(_reference_root):
 @pytest.mark.slow
 @pytest.mark.mpi
 def test_bridge_path_error_on_all_ranks(_reference_root, monkeypatch):
-    """A failed start search raises `BridgePathError` on every rank (no rank is left waiting in a
-    collective), naming the bridge, the valve, h and what to do."""
+    """A failed start search whose fallback fails too raises `BridgePathError` on every rank (no
+    rank is left waiting in a collective), naming the bridge, the valve, h and what to do."""
     import cardiac_coordinates
     from cardiac_coordinates import bridges
 
@@ -324,11 +425,17 @@ def test_bridge_path_error_on_all_ranks(_reference_root, monkeypatch):
     _, (mesh, ffun, markers) = _case(_reference_root, case, comm)
     monkeypatch.setattr(bridges, "FIND_TOL_MM", -1.0)  # an empty box: no vertex ever matches
     monkeypatch.setattr(bridges, "FIND_STEP_MM", 0.0)
+
+    def no_part(*args, **kwargs):
+        raise BridgePathError("no connected part of the path graph touches both valves")
+
+    monkeypatch.setattr(bridges, "connected_endpoints", no_part)
     assert cardiac_coordinates.BridgePathError is BridgePathError
     with pytest.raises(BridgePathError) as e:
         _pipeline(mesh, ffun, markers)
     msg = str(e.value)
     assert "LV bridge" in msg and "MV" in msg, msg
+    assert "no allowed vertex" in msg and "no connected part" in msg, msg
     assert "mean edge length h = " in msg, msg
     assert "too coarse or irregular near the valves; refine or re-mesh" in msg, msg
     assert comm.allreduce(1) == comm.size  # every rank got here
@@ -393,3 +500,183 @@ def test_split_bridge_per_ventricle(_reference_root):
         assert all(np.array_equal(a, c) for a, c in zip(lv.planes[k], br.planes[k], strict=True))
     with pytest.raises(ValueError, match="ventricle must be"):
         split_bridge(V, ffun, b, "la", ax.long_axis)
+
+
+# --- fallback start search on the UKB mean shape -----------------------------------------------
+
+
+#: bridges: rt, ab in [1, 1.5] up to this margin (test_cobivecox.BRIDGE_MARGIN)
+_BRIDGE_MARGIN = 0.03
+
+
+def _force_fallback(monkeypatch):
+    """An empty box: ``findPointInGraph`` never matches, so every path takes the fallback."""
+    from cardiac_coordinates import bridges
+
+    monkeypatch.setattr(bridges, "FIND_TOL_MM", -1.0)
+    monkeypatch.setattr(bridges, "FIND_STEP_MM", 0.0)
+
+
+def _bridge_fractions(c):
+    """Fraction of the vertices on the LV and the RV bridge (all ranks)."""
+    comm = c.mesh.comm
+    n = c.bridge.function_space.dofmap.index_map.size_local
+    counts = comm.allreduce(np.bincount(np.rint(c.bridge.x.array[:n]).astype(int), minlength=3))
+    return counts[1:] / counts.sum()
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+@pytest.mark.filterwarnings("ignore:Optimization of lambda failed")  # see docs/differences.md
+def test_bridge_fallback_ukb(ukb_mean, monkeypatch, caplog, tmp_path_factory):
+    """Where ``findPointInGraph`` fails, `compute` falls back instead of raising: the result is
+    sane (bridge ``rt``, ``ab`` in range, bridge sizes as with the authors' rule on the same mesh),
+    each fallback is logged once on rank 0 and recorded in ``options["bridge_fallbacks"]``, which
+    save and load carry."""
+    import logging
+
+    from cardiac_coordinates import compute, load, save
+
+    mesh, ffun, markers = ukb_mean
+    comm = mesh.comm
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        plain = compute(mesh, ffun, markers)
+    assert plain.options["bridge_fallbacks"] == []
+    assert not [r for r in caplog.records if "fallback" in r.getMessage()]
+
+    _force_fallback(monkeypatch)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        c = compute(mesh, ffun, markers)
+    logged = [r.getMessage() for r in caplog.records if "fallback" in r.getMessage()]
+    assert len(logged) == (4 if comm.rank == 0 else 0)  # one per path, rank 0 only
+    for msg in logged:
+        assert "bridge path" in msg and " h" in msg and "tries" in msg, msg
+
+    rec = c.options["bridge_fallbacks"]
+    assert [r["path"] for r in rec] == ["lv_1", "lv_2", "rv_1", "rv_2"]
+    for r in rec:
+        assert "no allowed vertex" in r["reason"] and "[" not in r["reason"], r
+        assert len(r["fell_back"]) == 2, r
+        assert r["tries"] == 7
+        assert len(r["points"]) == 2 and all(len(p) == 3 for p in r["points"])
+        assert len(r["distance_h"]) == 2 and all(0 <= d < 2 for d in r["distance_h"]), r
+
+    n = c.bridge.function_space.dofmap.index_map.size_local
+    bridge = c.bridge.x.array[:n]
+    on = bridge > 0
+    for k in ("rt", "ab"):
+        a = getattr(c, k).x.array[:n][on]
+        assert np.all((a >= 1 - _BRIDGE_MARGIN) & (a <= 1.5 + _BRIDGE_MARGIN)), k
+    frac, frac0 = _bridge_fractions(c), _bridge_fractions(plain)
+    assert np.all(frac > 0) and np.allclose(frac, frac0, rtol=0.5), (frac, frac0)
+
+    folder = comm.bcast(str(tmp_path_factory.mktemp("fallback")) if comm.rank == 0 else None)
+    save(c, f"{folder}/c.vtkhdf")
+    assert load(f"{folder}/c.vtkhdf", comm=comm).options["bridge_fallbacks"] == rec
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_bridge_fallback_one_point(ukb_mean, monkeypatch):
+    """Only the MV(-70) start point fails (its search result patched to no vertex): only its
+    path (lv_1) falls back and is recorded, with its AV end kept; the other path from the MV
+    (lv_2) and the RV paths are the authors' rule, bit for bit."""
+    from cardiac_coordinates import bridges
+
+    mesh, ffun, markers = ukb_mean
+    *_, plain = _pipeline(mesh, ffun, markers)
+    search = bridges.find_point_results
+    calls = []
+
+    def mv_minus_fails(*args, **kwargs):
+        out = search(*args, **kwargs)
+        calls.append(1)
+        if len(calls) == 1:  # the MV, searched first: MV(+70) found, MV(-70) not
+            out[1] = (None, out[1][1])
+        return out
+
+    monkeypatch.setattr(bridges, "find_point_results", mv_minus_fails)
+    *_, br = _pipeline(mesh, ffun, markers)
+    assert len(calls) == 4
+    assert [r["path"] for r in br.fallbacks] == ["lv_1"]
+    rec = br.fallbacks[0]
+    assert rec["fell_back"] == ["MV(-70)"], rec
+    assert "MV(-70)" in rec["reason"] and "[" not in rec["reason"], rec
+    for key in ("lv_2", "rv_1", "rv_2"):
+        for a, b in zip(br.planes[key], plain.planes[key]):
+            assert np.array_equal(a, b), key
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_bridge_fallback_distance_cap(ukb_mean, monkeypatch):
+    """MV(-70) moved 3.5 h along the valve normal: no vertex in the box, and the fallback's
+    nearest vertex is farther than `FALLBACK_MAX_H` from it, so `BridgePathError` is raised on
+    every rank, naming the path, the distance in h and what to do (instead of the cut failing
+    later with a plain ValueError, as it did at about 5 h)."""
+    from cardiac_coordinates import bridges
+    from cardiac_coordinates.parallel import mean_edge_length
+
+    mesh, ffun, markers = ukb_mean
+    h = mean_edge_length(mesh)
+    geometry = bridges.valve_geometry
+
+    def moved(valves, long_axis):
+        centres, normals, starts = geometry(valves, long_axis)
+        p, m = starts["mv"]
+        starts["mv"] = (p, m - 3.5 * h * normals["mv"])
+        return centres, normals, starts
+
+    monkeypatch.setattr(bridges, "valve_geometry", moved)
+    assert bridges.FALLBACK_MAX_H == 3.0
+    with pytest.raises(BridgePathError) as e:
+        _pipeline(mesh, ffun, markers)
+    msg = str(e.value)
+    assert "LV bridge path MV(-70) -> AV(+70)" in msg, msg
+    assert "MV(-70)" in msg and " h from its start point" in msg and "> 3 h" in msg, msg
+    assert "refine or re-mesh" in msg, msg
+    assert mesh.comm.allreduce(1) == mesh.comm.size  # every rank got here
+
+
+def _same_records(a, b):
+    """Fallback records equal, ``distance_h`` (3 digits) up to its last digit (h varies in its
+    last bits with the partition)."""
+
+    def rest(recs):
+        return [{k: v for k, v in r.items() if k != "distance_h"} for r in recs]
+
+    return rest(a) == rest(b) and all(
+        np.allclose(r["distance_h"], s["distance_h"], rtol=1e-2) for r, s in zip(a, b)
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_bridge_fallback_mpi(ukb_mean_geo, monkeypatch):
+    """The fallback gives the same bridge cells on any number of ranks as serially."""
+    from cardiac_geometries.geometry import Geometry
+    from scipy.spatial import cKDTree
+
+    _force_fallback(monkeypatch)
+    comm = MPI.COMM_WORLD
+    geo, folder = ukb_mean_geo
+    markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+    *_, br = _pipeline(geo.mesh, geo.ffun, markers)
+    mesh = geo.mesh
+    nc = mesh.topology.index_map(3).size_local
+    mid = mesh.geometry.x[mesh.geometry.dofmaps[0][:nc]].mean(axis=1)
+    mids = comm.gather(mid, root=0)
+    labs = comm.gather(br.cell_label[:nc], root=0)
+    recs = comm.allgather(br.fallbacks)
+    assert len(recs[0]) == 4 and all(_same_records(r, recs[0]) for r in recs)
+
+    geo1 = Geometry.from_folder(MPI.COMM_SELF, folder)
+    *_, br1 = _pipeline(geo1.mesh, geo1.ffun, markers)
+    assert _same_records(br1.fallbacks, br.fallbacks)
+    if comm.rank != 0:
+        return
+    mid1 = geo1.mesh.geometry.x[geo1.mesh.geometry.dofmaps[0]].mean(axis=1)
+    dist, idx = cKDTree(mid1).query(np.vstack(mids))
+    assert dist.max() < 1e-8
+    assert np.array_equal(np.concatenate(labs), br1.cell_label[idx])
