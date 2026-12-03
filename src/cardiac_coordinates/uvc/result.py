@@ -18,22 +18,26 @@ SEPTUM_TAGS = "septum_facets"
 
 @dataclass
 class UVC(CardiacCoordinates):
-    """The Universal Ventricular Coordinates of a biventricular mesh.
+    """The Universal Ventricular Coordinates of a biventricular or LV-only mesh.
 
     A `CardiacCoordinates` with ``method = "uvc"`` (the base's fields are documented there);
     those specific to UVC are:
 
     - ``z``, ``rho``, ``phi``, ``nu``, ``phi_sin``, ``phi_cos``: the coordinates, P1 functions on
       the mesh vertices (also on a higher-order mesh): ``z`` apicobasal, ``rho`` transmural,
-      ``phi`` rotational, ``nu`` ventricle (-1 LV, +1 RV), ``phi_sin`` and ``phi_cos`` the sine
-      and cosine of ``phi``.
+      ``phi`` rotational, ``nu`` ventricle (-1 LV, +1 RV; -1 everywhere on an LV-only mesh),
+      ``phi_sin`` and ``phi_cos`` the sine and cosine of ``phi``.
     - ``bridge``: when ``compute`` cut valve bridges off (``bridges=...``, else None): 0
       ventricles, 1 LV bridge, 2 RV bridge (a vertex on both bridges is 2); 0 on a bridge whose
       cut failed.
-    - ``septum_facets``: the RV septum: the facets of ``mesh`` owned by this rank (local indices).
+    - ``septum_facets``: the RV septum: the facets of ``mesh`` owned by this rank (local indices);
+      empty on an LV-only mesh.
     - ``apex``: the apex used, a point (3,).
-    - ``info``: what the computation did, JSON-able: the fallbacks taken and the numbers that
-      justify the choices.
+    - ``info``: what the computation did, JSON-able: ``geometry`` (``"biv"`` or ``"lv"``), the
+      fallbacks taken and the numbers that justify the choices; on an LV-only mesh also
+      ``phi_anchor`` (the anchor of φ and its sign rule, ``phi_sign_check``) and
+      ``centreline_levels``. ``options`` records ``septum_point`` and ``anterior_point`` (None
+      unless given; LV-only meshes) besides the other inputs of ``compute``.
     """
 
     method: ClassVar[str] = "uvc"

@@ -90,6 +90,19 @@ def lv_ellipsoid_serial(_lv_ellipsoid_geo):
 
 
 @pytest.fixture(scope="session")
+def lv_ellipsoid_p2(_lv_ellipsoid_geo, tmp_path_factory):
+    """The `lv_ellipsoid` with geometry degree 2 (the same vertices plus mid-edge nodes)."""
+    from cardiac_geometries.mesh import lv_ellipsoid
+
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(
+        tmp_path_factory.mktemp("lv_ellipsoid_p2") if comm.rank == 0 else None, root=0
+    )
+    geo = lv_ellipsoid(outdir, psize_ref=3, order=2, comm=comm)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
 def _biv_fine_geo(tmp_path_factory):
     from cardiac_geometries.mesh import biv_ellipsoid
 
