@@ -122,6 +122,17 @@ def _release_asset(name, url, size, sha256):
     return target
 
 
+# The UKB mean shape (ED, mode -1) at char_length 3 mm, meshed once with gmsh 4.15.2 and
+# published as a release asset: gmsh does
+# not mesh it identically on every run, and on about 3 of 20 runs the LV bridge cannot be cut.
+PINNED_UKB_URL = (
+    "https://github.com/ComputationalPhysiology/cardiac-coordinates/releases/download/"
+    "test-data-v3/ukb_mean_3mm_mesh.tar.gz"
+)
+PINNED_UKB_SIZE = 1_117_255
+PINNED_UKB_SHA256 = "1b629c62d4cd30702d362145a748acf9b67f5e676973b3ed16ab3583b946486e"
+
+
 def _pinned_meshes_archive():
     """Path of the pinned-mesh archive in ``~/.cache/cardiac-coordinates``, downloaded once and
     checked for size and sha256. Skips when it cannot be downloaded, except on CI (``CI`` set),
@@ -202,10 +213,9 @@ def biv_fine_pinned_pair(tmp_path_factory):
     return tuple(out)
 
 
-@pytest.fixture(scope="session")
-def _biv_fine_pinned_msh(tmp_path_factory):
-    """Path of the pinned ``biv_fine.msh`` (gmsh 4.15.2). Rank 0 fetches and unpacks it and
-    broadcasts the path or the error, so that every rank skips (or fails on CI, ``CI`` set)
+def _unpack_msh(tmp_path_factory, archive, member):
+    """Path of ``member`` of the archive that ``archive()`` returns. Rank 0 fetches and unpacks it
+    and broadcasts the path or the error, so that every rank skips (or fails on CI, ``CI`` set)
     alike."""
     import tarfile
 
@@ -213,18 +223,34 @@ def _biv_fine_pinned_msh(tmp_path_factory):
     path, error = None, None
     if comm.rank == 0:
         try:
-            out = tmp_path_factory.mktemp("biv_fine_pinned_msh")
-            with tarfile.open(_pinned_meshes_archive()) as t:
-                t.extract("biv_fine.msh", out, filter="data")
-            path = str(out / "biv_fine.msh")
+            out = tmp_path_factory.mktemp("pinned_msh")
+            with tarfile.open(archive()) as t:
+                t.extract(member, out, filter="data")
+            path = str(out / member)
         except (Exception, pytest.skip.Exception) as e:  # `_pinned_meshes_archive` skips
             error = f"{type(e).__name__}: {e}"
     path, error = comm.bcast((path, error), root=0)
     if error is not None:
         if os.environ.get("CI"):
-            raise RuntimeError(f"pinned biv_fine mesh not available: {error}")
-        pytest.skip(f"pinned biv_fine mesh not available: {error}")
+            raise RuntimeError(f"pinned {member} not available: {error}")
+        pytest.skip(f"pinned {member} not available: {error}")
     return path
+
+
+@pytest.fixture(scope="session")
+def _biv_fine_pinned_msh(tmp_path_factory):
+    """Path of the pinned ``biv_fine.msh`` (gmsh 4.15.2)."""
+    return _unpack_msh(tmp_path_factory, _pinned_meshes_archive, "biv_fine.msh")
+
+
+@pytest.fixture(scope="session")
+def _ukb_mean_3mm_pinned_msh(tmp_path_factory):
+    """Path of the pinned ``ukb_mean_3mm.msh`` (gmsh 4.15.2)."""
+
+    def archive():
+        return _release_asset("UKB mean mesh", PINNED_UKB_URL, PINNED_UKB_SIZE, PINNED_UKB_SHA256)
+
+    return _unpack_msh(tmp_path_factory, archive, "ukb_mean_3mm.msh")
 
 
 def _read_pinned(comm, path):
@@ -247,6 +273,26 @@ def biv_fine_pinned_serial(_biv_fine_pinned_msh, tmp_path_factory):
     out = tmp_path_factory.mktemp(f"biv_fine_pinned_serial_{MPI.COMM_WORLD.rank}_")
     path = shutil.copy(_biv_fine_pinned_msh, out)
     return _read_pinned(MPI.COMM_SELF, path)
+
+
+def _int_tags(mesh, ffun, markers):
+    return mesh, ffun, {k: [int(v[0])] for k, v in markers.items()}
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_3mm_pinned(_ukb_mean_3mm_pinned_msh):
+    """The UKB mean shape at 3 mm on the pinned mesh, distributed: ``(mesh, ffun, markers)``,
+    markers ``name -> [tag]``. Both valve bridges can be cut on it."""
+    return _int_tags(*_read_pinned(MPI.COMM_WORLD, _ukb_mean_3mm_pinned_msh))
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_3mm_pinned_serial(_ukb_mean_3mm_pinned_msh, tmp_path_factory):
+    """The same mesh as `ukb_mean_3mm_pinned`, whole on every rank (MPI.COMM_SELF), each rank from
+    its own copy."""
+    out = tmp_path_factory.mktemp(f"ukb_mean_3mm_pinned_serial_{MPI.COMM_WORLD.rank}_")
+    path = shutil.copy(_ukb_mean_3mm_pinned_msh, out)
+    return _int_tags(*_read_pinned(MPI.COMM_SELF, path))
 
 
 @pytest.fixture(scope="session")
