@@ -103,10 +103,20 @@ plot(coords.bridge, "bridge")
 # `bridges=()` keeps every valve facet in the base, as Cobiveco's `@uvc` does (the reference
 # comparison in [UVC](/docs/uvc.md#reference-comparison) runs so); `apex`, `septum_method`,
 # `septum_seed` and `z_fronts` are the other options. Without bridges `z` is at most 1 and the
-# valves are the base:
+# valves are the base.
+#
+# ```{note}
+# Without bridges the rotational step can raise a `ValueError` on some 3 mm meshes, as it does
+# on coarser ones (see [UVC](/docs/uvc.md#ukb-mean-shape-char_length-at-most-35-mm)); the demo
+# then prints the error instead of stopping.
+# ```
 
-plain = uvc.compute(geo.mesh, geo.ffun, geo.markers, bridges=())
-print(plain.bridge, plain.info["base_from_valves"], float(plain.z.x.array.max()))
+try:
+    plain = uvc.compute(geo.mesh, geo.ffun, geo.markers, bridges=())
+except ValueError as e:
+    print(f"bridges=() failed on this mesh: {e}")
+else:
+    print(plain.bridge, plain.info["base_from_valves"], float(plain.z.x.array.max()))
 
 # ## Save and load
 #

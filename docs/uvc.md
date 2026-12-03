@@ -279,7 +279,9 @@ step raises a `ValueError`. The sweep (ours and `@uvc` alike, `@uvc` fails in th
 run, 3713 to 3865 vertices, so that one size sometimes runs through and cannot be a test.) The φ
 column is the old rule (PCA plane in both codes); the differences at 1.5, 2.5 and 3.5 mm are the
 tie. ν, z and ρ match `@uvc` at every size that runs (z ≤ 5e-4, ρ ≤ 0.023 with `@uvc`'s fronts).
-No change of the rules was found that rescues 4 to 5 mm (two pieces, the paper's apical band for
+With `bridges=()` the same step raised (fewer than 3 points for the apical PCA plane) on one fresh
+3 mm mesh, in the docs build of 2026-12-03 (CI's gmsh), while 30 local fresh 3 mm meshes ran with and
+without bridges; the cause is not yet investigated. No change of the rules was found that rescues 4 to 5 mm (two pieces, the paper's apical band for
 the septal cut, both: all still fail, since the failure is upstream of the split). A junction
 defined from the faces between LV and RV cells rather than from interior vertices is the likely
 robust fix and is not done. The slow test runs `compute` on the 3 mm mesh and checks the ranges (gmsh's 3 mm mesh varies by a few
