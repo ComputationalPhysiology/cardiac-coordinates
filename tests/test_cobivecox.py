@@ -1,3 +1,4 @@
+import logging
 import os
 
 from mpi4py import MPI
@@ -233,8 +234,6 @@ def _fmt(st):
 VENTRICLE_RT = {"median": 0.005, "p95": 0.025}  # circular
 VENTRICLE_AB = {"median": 0.01, "p95": 0.06}
 BRIDGE_MEDIAN = {"rt": 0.005, "ab": 0.025}  # each bridge
-#: bridges: rt, ab in [1, 1.5] up to the trajectory-distance error near the cuts
-BRIDGE_MARGIN = 0.03  # observed: ab down to 0.973 (CHD3667101)
 
 
 @pytest.mark.slow
@@ -263,12 +262,10 @@ def test_reference_rt_ab(_reference_root, case):
     assert np.all((ours["ab"][vent] >= 0) & (ours["ab"][vent] <= 1))
     assert np.all(np.abs(ours["rtSin"]) <= 1) and np.all(np.abs(ours["rtCos"]) <= 1)
     assert np.allclose(ours["rtSin"][~vent], np.sin(2 * np.pi * ours["rt"][~vent]))
-    # bridges: the code's scaling, not clipped: rt = 1 + (1 - ratio)/2, ab = 1 + ratio/2 with
-    # ratio in [0, 1] up to the trajectory-distance error near the cuts
+    # bridges: the code's scaling, rt = 1 + (1 - ratio)/2, ab = 1 + ratio/2, ratio clipped to [0, 1]
     for k in ("rt", "ab"):
         v = ours[k][~vent]
-        lo, hi = 1.0 - BRIDGE_MARGIN, 1.5 + BRIDGE_MARGIN
-        assert np.all((v >= lo) & (v <= hi)), (k, v.min(), v.max())
+        assert np.all((v >= 1.0) & (v <= 1.5)), (k, v.min(), v.max())
     if comm.rank != 0:
         return
     stats = region_stats(ours, os.path.join(case_dir, "result.vtu"), mesh_h=ours["h"])
@@ -315,7 +312,11 @@ def test_cobivecox_without_base(ukb_mean):
     assert np.all((v["ab"][vent] >= 0) & (v["ab"][vent] <= 1))
     assert np.all(np.abs(v["rt_sin"]) <= 1) and np.all(np.abs(v["rt_cos"]) <= 1)
     for k in ("rt", "ab"):
-        assert np.all((v[k][~vent] >= 1 - BRIDGE_MARGIN) & (v[k][~vent] <= 1.5 + BRIDGE_MARGIN)), k
+        assert np.all((v[k][~vent] >= 1.0) & (v[k][~vent] <= 1.5)), k
+    # the clipping is recorded; on fresh meshes it is usually 0, rarely large (docs/differences.md)
+    clipped = c.options["bridge_clipped"]
+    assert set(clipped) == {"lv", "rv"}
+    assert all(clipped[s][k] >= 0.0 for s in clipped for k in ("rt", "ab"))
     # ab: 0 at the apex, 1 at the valves, increasing from the apex towards the base
     x = c.tv.function_space.tabulate_dof_coordinates()[:n]
     s = (x - c.axes.apex) @ -c.axes.long_axis
@@ -323,3 +324,42 @@ def test_cobivecox_without_base(ukb_mean):
     ab_all = np.concatenate(comm.allgather(v["ab"][vent]))
     rho = np.corrcoef(np.argsort(np.argsort(s_all)), np.argsort(np.argsort(ab_all)))[0, 1]
     assert rho > 0.9, rho
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+@pytest.mark.filterwarnings("ignore:Optimization of lambda failed")  # see docs/differences.md
+def test_cobivecox_bridge_ratio_clipped(ukb_mean, monkeypatch, caplog):
+    """A second trajectory distance of the opposite sign (forced on the LV bridge's rt: d2 = -d1/2,
+    as the discretisation error gives next to the class where a distance is 0) puts the ratio
+    d1/(d1 + d2) at 2: rt stays in [1, 1.5] on the bridges, and the change, half of the ratio's
+    (2 - 1)/2, is recorded in ``options["bridge_clipped"]`` and logged (on rank 0) as a warning."""
+    from cardiac_coordinates import cobivecox, compute
+
+    real = cobivecox.trajectory_distance
+    d1 = {}
+
+    def flipped(V, T, start, opts, label, eps):
+        f = real(V, T, start, opts, label, eps)
+        if label == "rt_lv_1":
+            d1["x"] = f.x.array.copy()
+        elif label == "rt_lv_2":
+            f.x.array[:] = -0.5 * d1["x"]
+        return f
+
+    monkeypatch.setattr(cobivecox, "trajectory_distance", flipped)
+    mesh, ffun, markers = ukb_mean
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        c = compute(mesh, ffun, markers)
+    n = c.rt.function_space.dofmap.index_map.size_local
+    bridge = c.bridge.x.array[:n]
+    for k in ("rt", "ab"):
+        v = getattr(c, k).x.array[:n][bridge > 0]
+        assert np.all((v >= 1.0) & (v <= 1.5)), (k, v.min(), v.max())
+    clipped = c.options["bridge_clipped"]
+    assert clipped["lv"]["rt"] == pytest.approx(0.5), clipped
+    logged = [r.getMessage() for r in caplog.records if "clipping" in r.getMessage()]
+    if mesh.comm.rank == 0:
+        assert any(m.startswith("LV bridge") and "rt by up to 0.5" in m for m in logged), logged
+    else:
+        assert not logged

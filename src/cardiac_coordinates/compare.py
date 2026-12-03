@@ -192,18 +192,27 @@ def region_stats(ours: dict, vtu: Path | str, mesh_h: float) -> dict:
     ``rt`` (circular on the ventricles, plain on the bridges), ``rtSin``, ``rtCos``, ``ab``, each
     with bands of the distance to the nearest internal boundary (septum, ridge, cut faces;
     `INTERNAL`), and ``near`` the statistics within 2h of each internal boundary separately.
+    The reference's bridge ``rt`` and ``ab`` are clipped to [1, 1.5] as ours are;
+    ``ref_bridge_clipped`` is the largest change (docs/differences.md).
     """
     from scipy.spatial import cKDTree
 
     ref = reference_values(ours["x"], Path(vtu), ["rt", "rtSin", "rtCos", "ab", "tv"])
     theirs_bridge = (ref["ab"] > 1.0) | (ref["rt"] > 1.0)
     theirs = np.where(theirs_bridge, np.where(ref["tv"] < 0.5, 1, 2), 0)
+    ref_clipped = 0.0
+    for k in ("rt", "ab"):
+        raw = ref[k][theirs_bridge]
+        clipped = np.clip(raw, 1.0, 1.5)
+        ref[k][theirs_bridge] = clipped
+        ref_clipped = max(ref_clipped, float(np.max(np.abs(raw - clipped), initial=0.0)))
     mine = np.rint(ours["bridge"]).astype(int)
     dist = {k: cKDTree(ours[k]).query(ours["x"])[0] for k in INTERNAL}
     nearest = np.min(np.vstack([dist[k] for k in INTERNAL]), axis=0)
     out: dict = {
         "n_nodes": int(len(mine)),
         "n_extrapolated": int(ours.get("n_extrapolated", -1)),
+        "ref_bridge_clipped": ref_clipped,
         "label_mismatch": int(np.sum(mine != theirs)),
         "label_mismatch_by": {
             f"ours{a}_theirs{b}": int(np.sum((mine == a) & (theirs == b)))

@@ -68,7 +68,8 @@ The order is the code's `computeAllCobiveco` and `computeAllCobivecoX`:
 6. **Rotational `rt`.** Trajectory distances from the posterior and anterior ridge along the
    (flipped) transmural gradient give a ratio, scaled to [0, 2/3] on the free walls and [2/3, 1] on
    the septum. On the CobivecoX bridges, the same construction between the inflow and outflow
-   valves gives `rt` in [1, 1.5].
+   valves gives `rt` in [1, 1.5] (the ratio clipped to [0, 1], see
+   [Differences](differences.md#cobivecox-coordinates-computerotationalbridgesm-computeapicobasalbridgesm-computerotationalventriclesm-computeapicobasalventriclesm)).
 7. **Apicobasal `ab`.** On ten isosurfaces of `tm`, contour lines of `rtSin` and `rtCos` (48 lines
    through the apex, split there into 96 halves) run from the apex to the base. A Laplace solution
    from the apex to the base orders the points along each line; the normalised length along the
