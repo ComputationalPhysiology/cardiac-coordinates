@@ -68,6 +68,8 @@ def test_lv_boundaries_rejects():
     for markers, names in bad:
         with pytest.raises(ValueError):
             lv_boundaries(markers, names)
+    with pytest.raises(ValueError, match="no RV_ENDO marker.*rv_endo"):
+        lv_boundaries({**ok, "TV": (7, 2)})
 
 
 def test_is_lv_only():

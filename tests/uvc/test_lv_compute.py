@@ -233,6 +233,7 @@ def test_compute_lv_ellipsoid(request, caplog):
         else:
             assert pa[k] == ps[k], k
     assert c.info["centreline_levels"] == ser.info["centreline_levels"]
+    assert c.info["centreline_held_from"] is None  # a flat base: nothing held
 
 
 @pytest.mark.mpi
@@ -355,6 +356,40 @@ def test_compute_lv_p2_equals_p1(lv_ellipsoid, lv_ellipsoid_p2):
         d = _circular(a[k][1], b[k][1]) if k == "phi" else np.abs(a[k][1] - b[k][1])
         assert d.max() <= bounds[k], (k, d.max())
         assert np.percentile(d, 95) <= p95[k], (k, np.percentile(d, 95))
+
+
+@pytest.mark.mpi
+@pytest.mark.slow
+def test_compute_lv_ukb_rank_independent(ukb_lv_3mm, ukb_lv_3mm_serial):
+    """The UKB LV-only result is the same on any number of ranks (spec section 6)."""
+    c = uvc_compute(*ukb_lv_3mm)
+    ser = uvc_compute(*ukb_lv_3mm_serial)
+    ga, gb = _all(c), _all(ser)
+    assert set(ga) == set(gb)
+    assert ("bridge" in ga) == (c.bridge is not None)
+    for k in ga:
+        assert np.array_equal(ga[k][0], gb[k][0]), k
+        d = np.abs(ga[k][1] - gb[k][1]).max()
+        assert d < RANK_TOL.get(k, 1e-7), (k, d)  # the bridge labels (k == "bridge") are equal
+    if c.bridge is not None:
+        assert np.array_equal(ga["bridge"][1], gb["bridge"][1])
+    assert np.array_equal(c.apex, ser.apex)
+    pa, ps = c.info["phi_anchor"], ser.info["phi_anchor"]
+    assert set(pa) == set(ps)
+    for k in pa:
+        if k == "phi_sign_check":  # a dict of floats (summed per facet in local vertex order)
+            assert set(pa[k]) == set(ps[k])
+            for kk in pa[k]:
+                if isinstance(pa[k][kk], float):
+                    assert pa[k][kk] == pytest.approx(ps[k][kk], abs=1e-9), kk
+                else:
+                    assert pa[k][kk] == ps[k][kk], kk
+        elif isinstance(pa[k], list):
+            np.testing.assert_allclose(pa[k], ps[k], rtol=0, atol=1e-12, err_msg=k)
+        else:
+            assert pa[k] == ps[k], k
+    assert c.info["centreline_levels"] == ser.info["centreline_levels"]
+    assert c.info["centreline_held_from"] == ser.info["centreline_held_from"]
 
 
 @pytest.mark.mpi

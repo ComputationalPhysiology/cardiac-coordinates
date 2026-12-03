@@ -189,7 +189,13 @@ def lv_boundaries(
         name = names.get(key, DEFAULT_NAMES[key])
         if name in markers:
             raise ValueError(
-                f"marker {name!r} ({key}) is present: not an LV-only mesh (use the BiV UVC)"
+                f"marker {name!r} ({key}) is present"
+                + (
+                    ": TV/PV mean a BiV mesh, but the mesh has no RV_ENDO marker (or it is "
+                    'named differently: give names={"rv_endo": ...})'
+                    if key != "rv_endo"
+                    else ": not an LV-only mesh (use the BiV UVC)"
+                )
             )
     tags: dict[str, int | None] = {}
     for key in LV_NAMES:

@@ -262,12 +262,14 @@ def phi_anchor(
 @dataclass
 class Centreline:
     """The centreline of the LV cavity: ``z`` (k,) increasing, ``centres`` (k, 3), ``tangents``
-    (k, 3) unit, apex to base; ``n_levels``, the number of z bins used (k of them hold facets)."""
+    (k, 3) unit, apex to base; ``n_levels``, the number of z bins used (k of them hold facets);
+    ``held_from``, the z of the last bin from which the centre is held (None: nothing held)."""
 
     z: np.ndarray
     centres: np.ndarray
     tangents: np.ndarray
     n_levels: int
+    held_from: float | None = None
 
     def at(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Centres and unit tangents at the given z, (n, 3) each: linear in z between the
@@ -322,6 +324,7 @@ def centreline(
     zd = np.asarray(z.x.array)[dofs]
     zf = zd.mean(axis=1)
     keep = np.all(zd <= 1.0, axis=1)  # a vertex with z > 1: on a valve bridge
+    cut = bool(comm.allreduce(int(not keep.all()), op=MPI.MAX))  # a bridge was cut
     dofs, x, area, zf = dofs[keep], x[keep], area[keep], zf[keep]
     level = np.clip(np.floor(zf * n), 0, n - 1).astype(int)
     mid = x.mean(axis=1)
@@ -340,9 +343,18 @@ def centreline(
     full = present & (_max_gaps(gather(comm, level), angles, n) <= math.radians(MAX_GAP_DEG))
     centres = sums[:, 1:4] / np.where(present, sums[:, 0], 1.0)[:, None]
     zc = sums[:, 4] / np.where(present, sums[:, 0], 1.0)
+    held_from = None
     if full.any():
         top = int(np.flatnonzero(full).max())
         centres[top + 1 :] = centres[top]
+        if present[top + 1 :].any():
+            held_from = float(zc[top])
+    elif cut:
+        _warn(
+            V,
+            "LV-only centreline: a valve bridge was cut and no z bin leaves a gap of at most "
+            f"{MAX_GAP_DEG:g} degrees, so the centre is not held anywhere",
+        )
     centres, zc = centres[present], zc[present]
     k = zc.size
     diff = np.zeros((k, 3))
@@ -354,7 +366,7 @@ def centreline(
         (norm > ON_AXIS * h)[:, None], diff / np.maximum(norm, 1e-300)[:, None], -axis
     )
     tangents[tangents @ axis > 0] *= -1.0  # apex to base
-    return Centreline(z=zc, centres=centres, tangents=tangents, n_levels=n)
+    return Centreline(z=zc, centres=centres, tangents=tangents, n_levels=n, held_from=held_from)
 
 
 def _plain_angle(

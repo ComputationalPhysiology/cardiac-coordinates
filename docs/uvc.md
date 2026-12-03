@@ -406,7 +406,7 @@ The check is a scratch script and is not part of the package.
 **A mesh with the left ventricle alone gets a UVC in which z and ρ are those of the BiV UVC and φ is a
 plain angle around the centreline of the LV cavity.** Bayer et al. (2018) and `@uvc` need both
 ventricles; this definition of φ has no paper or code ([Differences](differences.md#lv-only-uvc)).
-Use it for LV-only models, such as the KCL patient mesh below. The demo [LV-only UVC](/demos/uvc_lv_only.py)
+Use it for LV-only models, such as the KCL patient mesh [above](#published-uvc-fields-kclcarp-pipeline). The demo [LV-only UVC](/demos/uvc_lv_only.py)
 runs it on the UK Biobank LV and on an LV ellipsoid.
 
 **Inputs and detection.** A mesh without an `RV_ENDO` marker is LV-only (`info["geometry"]` is `"lv"`,
@@ -469,11 +469,11 @@ between them, constant outside), so that it follows a curved ventricle. The bins
   narrower than the mesh holds a ragged piece of the ring whose centre is off the axis by a fraction
   of h: with 20 bins on an LV ellipsoid at 3 mm the largest error of φ was 0.40 rad, with 4 it is 0.11
   rad next to the apex and 0.04 rad elsewhere. The count used is `info["centreline_levels"]` (4 on the
-  ellipsoid, 13 on the UK Biobank LV, 20 on the KCL mesh below).
+  ellipsoid, 13 on the UK Biobank LV, 20 on the KCL mesh above).
 - A facet goes to the bin of its mean z. A facet with any vertex at z > 1 (on the bridge) goes to none.
 - Above the last bin whose facets leave no angular gap wider than 60° around the long axis (the
   bridge leaves only part of the ring in the top bins), the centre is held at that bin's.
-- A vertex within a fraction of an edge of the centreline has no angle: it takes the circular mean of
+- A vertex within 1e-6 mean edge lengths of the centreline (`ON_AXIS`) has no angle: it takes the circular mean of
   its neighbours' angles.
 
 **Plain angle and BiV φ.** The BiV φ is the solution of Laplace problems between the LV's interface
@@ -504,8 +504,10 @@ rises, hence the minus sign.
 
 The `info` keys of an LV-only result are `geometry`, `phi_anchor` (`clue`, `direction`, `centre`,
 `sign`, `sign_rule`, `chirality`, and `skipped`, `surface` and `phi_sign_check` where they apply),
-`centreline_levels`, `rho_clipped`, `untagged_boundary_facets`, and the bridge entries and
-`base_from_valves` as for the BiV UVC.
+`centreline_levels`, `centreline_held_from` (the z from which the centre is held; null if nowhere),
+`apex_method` and `apex`, the z entries `apex_epi`, `apex_nodes`, `geodesic_length` and
+`geodesic_points`, `rho_clipped`, `untagged_boundary_facets`, and the bridge entries and
+`base_from_valves` as for the BiV UVC. On an LV-only mesh `laplace` holds `z` only.
 
 ## Valve bridges
 

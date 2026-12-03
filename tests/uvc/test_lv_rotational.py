@@ -165,7 +165,7 @@ def test_anterior_point_overrides(lv_ellipsoid):
     assert np.all(p1[:n][on_side] > 0) and np.all(p2[:n][on_side] < 0)
 
 
-def test_centreline_gap_rule(lv_ellipsoid):
+def test_centreline_gap_rule(lv_ellipsoid, caplog):
     V, ffun, b, axis, anchor, line0, phi, z0 = _ellipsoid_phi(lv_ellipsoid, "dist")
     h = mean_edge_length(V.mesh)
     centre = np.asarray(anchor.info["centre"])
@@ -188,10 +188,12 @@ def test_centreline_gap_rule(lv_ellipsoid):
     line = centreline(V, ffun, b, z, axis)
     # the bins above x = -2 hold half the ring (a gap of 180 degrees > MAX_GAP_DEG): the centres
     # from the last full bin on are equal
+    assert line0.held_from is None
     held = np.flatnonzero(np.all(line.centres == line.centres[-1], axis=1))
     assert np.array_equal(held, np.arange(held[0], line.z.size))
     assert held.size >= 2
     top = held[0]  # the last full bin
+    assert line.held_from == pytest.approx(line.z[top])
     assert line.centres[top][0] < -2.0 + h  # it lies at or below x = -2 (within a band)
     # the bins below it saw no change
     np.testing.assert_array_equal(line.centres[:top], line0.centres[:top])
@@ -205,6 +207,14 @@ def test_centreline_gap_rule(lv_ellipsoid):
     c, _ = line.at(np.array([-1.0, 0.0]))
     np.testing.assert_array_equal(c, np.broadcast_to(line.centres[0], (2, 3)))
     assert MAX_GAP_DEG == 60.0
+    # a cut with no full bin (half the ring is cut at every level): nothing is held, one warning
+    z2 = dolfinx.fem.Function(V)
+    z2.x.array[:] = z0.x.array
+    z2.x.array[x[:, 1] > 0] = 1.1
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        line2 = centreline(V, ffun, b, z2, axis)
+    assert line2.held_from is None
+    assert sum("no z bin leaves a gap" in r.getMessage() for r in caplog.records) == 1
 
 
 @pytest.mark.slow

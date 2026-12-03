@@ -543,11 +543,9 @@ def z_lv(
         When the base, the epicardium or the LV endocardium has no vertex, or the apex point
         cannot be reached from the base on the surface (on every rank).
     """
-    nd = num_dofs(V)
 
     def vertices(canon, epi, h):
         lv_endo = _facet_mask(V, _owned_facets(V.mesh, ffun, [b.lv_endo]))
-        assert lv_endo.shape[0] == nd
         epi_apex = _nearest_of(
             V, canon, epi, np.asarray(apex, dtype=float).reshape(3), "epicardium"
         )

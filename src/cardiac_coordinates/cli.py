@@ -185,7 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="KEY=NAME",
         help="remap a marker name, e.g. --names lv_endo=LV --names rv_endo=RV (repeatable; keys: "
-        "lv_endo, rv_endo, epi, base, mv, av, tv, pv, and rv_septum with --method uvc)",
+        "lv_endo, rv_endo, epi, base, mv, av, tv, pv, and rv_septum, septal_bridge with "
+        "--method uvc)",
     )
 
     p.add_argument(
@@ -278,8 +279,9 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=3,
         type=float,
         metavar=("X", "Y", "Z"),
-        help="LV-only meshes: a point whose direction from the LV centreline is phi = 0 (default: "
-        "the RV septum marker's centre, else the aortic valve's, else the global x axis)",
+        help="LV-only meshes: a point whose direction from the straight LV long axis through the "
+        "endocardial centre is phi = 0 (default: the centre of the first of RV_SEPTUM, "
+        "SEPTAL_BRIDGE, AV that is present, else the fixed global x or y axis; docs/uvc.md)",
     )
     uvc.add_argument(
         "--anterior-point",

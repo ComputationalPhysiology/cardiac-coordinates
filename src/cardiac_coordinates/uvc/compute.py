@@ -340,8 +340,9 @@ def compute(
         ``untagged_boundary_facets`` (the boundary facets without any of the markers),
         ``phi_anchor`` (`lv_rotational.Anchor.info`: ``clue``, ``direction``, ``sign``,
         ``sign_rule``, ..., and ``phi_sign_check`` when the markers' RV septum anchors φ and
-        `lv_rotational.sign_check` applies) and ``centreline_levels`` (the z bins of the
-        centreline).
+        `lv_rotational.sign_check` applies), ``centreline_levels`` (the z bins of the
+        centreline) and ``centreline_held_from`` (the z from which its centre is held, None
+        if nowhere).
 
     Raises
     ------
@@ -588,6 +589,7 @@ def _compute_lv(
         z_f.x.array[on] = br.z[on]
     line = centreline(V, ffun, b, z_f, long_axis)
     info["centreline_levels"] = int(line.n_levels)
+    info["centreline_held_from"] = line.held_from
     # the mirror check (spec §5.3) for the septal anchor of the markers; a user's sign needs none
     if anchor.clue == "rv_septum" and anchor.info["sign_rule"] != "anterior_point":
         sign_check(anchor, line, b, V, ffun)
