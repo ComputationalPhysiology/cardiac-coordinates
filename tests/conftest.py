@@ -341,7 +341,11 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
     outdir = comm.bcast(outdir, root=0)
-    reuse = os.path.isfile(os.path.join(outdir, "info.json"))
+    # rank 0 decides for all: ranks that disagree (one reading the cached mesh, one meshing anew,
+    # as when another session is still writing it) wait in different collectives forever
+    reuse = comm.bcast(
+        os.path.isfile(os.path.join(outdir, "info.json")) if comm.rank == 0 else None, root=0
+    )
     kwargs = dict(
         char_length_max=char_length, char_length_min=char_length, create_fibers=False, comm=comm
     )
