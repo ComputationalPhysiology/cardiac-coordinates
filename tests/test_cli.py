@@ -367,3 +367,95 @@ def test_cli_bridge_path_error(biv_flat, shared_tmp, capsys, monkeypatch):
     assert code == 2
     if MPI.COMM_WORLD.rank == 0:
         assert message in err and "Traceback" not in err
+
+
+# --- --method uvc ----------------------------------------------------------------------------
+
+
+@pytest.mark.mpi
+def test_cli_uvc(biv_fine, shared_tmp, capsys):
+    """``--method uvc`` writes a file that `load` returns as `UVC`, with the fields of
+    `uvc.compute` on the same input and the options given on the command line."""
+    from cardiac_coordinates.uvc import UVC
+    from cardiac_coordinates.uvc import compute as uvc_compute
+
+    comm = MPI.COMM_WORLD
+    path = _write(shared_tmp, biv_fine)
+    mfile = _write_json(shared_tmp / "m.json", _markers_json(biv_fine))
+    out = shared_tmp / "uvc.vtkhdf"
+    argv = [str(path), "-o", str(out), "--markers", str(mfile), "--method", "uvc"]
+    argv += ["--z-fronts", "per_source", "--no-bridges"]
+    assert main(argv) == 0
+    printed = capsys.readouterr().out
+    if comm.rank == 0:
+        assert "uvc on" in printed and "bridges: none" in printed
+
+    mesh, ffun, m = read(path, comm, markers=mfile)
+    expected = uvc_compute(mesh, ffun, m, z_fronts="per_source", bridges=())
+    got = load(out, comm)
+    assert isinstance(got, UVC)
+    assert got.options["z_fronts"] == "per_source" and got.options["bridges"] == []
+    assert got.options["apex_given"] is False and got.options["septum_method"] == "laplace"
+    a = _gathered(expected.fields())
+    b = _gathered(got.fields())
+    assert set(a) == set(b) == {"z", "rho", "phi", "nu", "phi_sin", "phi_cos"}
+    for k in a:
+        assert np.array_equal(a[k][0], b[k][0]), k
+        np.testing.assert_allclose(a[k][1], b[k][1], rtol=0, atol=1e-8, err_msg=k)
+
+
+def test_cli_uvc_options_parsed():
+    """The UVC options reach `uvc.compute` as its keyword arguments; unset ones keep its
+    defaults (the bridges included: None, those whose valves the mesh has)."""
+    from cardiac_coordinates.cli import _uvc_options, build_parser
+
+    io = ["heart.vtkhdf", "-o", "out.vtkhdf", "--method", "uvc"]
+    args = build_parser().parse_args(io)
+    assert _uvc_options(args) == {}
+    args = build_parser().parse_args(
+        io + ["--apex", "1", "2", "3", "--septum-method", "normals", "--septum-seed", "0", "0", "1"]
+        + ["--t-sept", "0.01", "--bridges", "rv", "lv", "--z-fronts", "single"]
+    )  # fmt: skip
+    assert _uvc_options(args) == {
+        "apex": [1.0, 2.0, 3.0],
+        "septum_seed": [0.0, 0.0, 1.0],
+        "septum_method": "normals",
+        "t_sept": 0.01,
+        "bridges": ("rv", "lv"),
+        "z_fronts": "single",
+    }
+    assert _uvc_options(build_parser().parse_args(io + ["--no-bridges"]))["bridges"] == ()
+    with pytest.raises(SystemExit):  # one or the other
+        build_parser().parse_args(io + ["--bridges", "lv", "--no-bridges"])
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(io + ["--bridges", "la"])
+
+
+@pytest.mark.mpi
+def test_cli_method_options_bad(biv_flat, shared_tmp, capsys):
+    """An option of the other method ends with exit code 2 and says which method it belongs to,
+    before any solve."""
+    path = _write(shared_tmp, biv_flat)
+    mfile = str(_write_json(shared_tmp / "m.json", _markers_json(biv_flat)))
+    base = [str(path), "-o", str(shared_tmp / "o.vtkhdf"), "--markers", mfile]
+    uvc = base + ["--method", "uvc"]
+    cases = {
+        "--apex applies to --method uvc, not cobiveco": base + ["--apex", "0", "0", "0"],
+        "--no-bridges, --z-fronts apply to --method uvc": base
+        + ["--no-bridges", "--z-fronts", "single"],
+        "--variant applies to --method cobiveco, not uvc": uvc + ["--variant", "cobiveco"],
+        "--fiber-methods applies to --method cobiveco": uvc + ["--fiber-methods", "bayer"],
+        "--regions applies to --method cobiveco": uvc + ["--regions"],
+        "--trajectory-petsc-option applies": uvc + ["--trajectory-petsc-option", "ksp_type=cg"],
+        "--septum-seed needs --septum-method normals": uvc + ["--septum-seed", "0", "0", "0"],
+        "--t-sept needs --septum-method normals": uvc
+        + ["--septum-method", "laplace", "--t-sept", "1"],
+        "the RV bridge needs the TV and PV markers": uvc + ["--bridges", "rv"],
+        "apex must be three finite numbers": uvc + ["--apex", "nan", "0", "0"],
+    }
+    for message, argv in cases.items():
+        code, err = _bad(argv, capsys)
+        assert code == 2, message
+        if MPI.COMM_WORLD.rank == 0:
+            assert "Traceback" not in err, message
+            assert message in err, (message, err)

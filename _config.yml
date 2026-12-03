@@ -48,4 +48,4 @@ sphinx:
   - 'sphinx.ext.viewcode'
   - 'sphinx.ext.intersphinx'
 
-exclude_patterns: [".superpowers/*", ".pytest_cache/*", "tests/.pytest_cache/*", "demos/biv_flat/*", "demos/ukb_mean/*", "demos/cobivecox_data/*"]
+exclude_patterns: [".superpowers/*", ".pytest_cache/*", "tests/.pytest_cache/*", "demos/biv_flat/*", "demos/ukb_mean/*", "demos/cobivecox_data/*", "demos/uvc_ukb/*"]

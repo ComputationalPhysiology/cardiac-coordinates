@@ -99,36 +99,87 @@ PINNED_MESHES_SIZE = 1_655_738
 PINNED_MESHES_SHA256 = "4fd1a9cbcc2a1f6b3c5bf1646cba6f0aabab4a46400c687e21bc6f61564f1a98"
 
 
-def _pinned_meshes_archive():
-    """Path of the pinned-mesh archive in ``~/.cache/cardiac-coordinates``, downloaded once and
-    checked for size and sha256. Skips when it cannot be downloaded, except on CI (``CI`` set),
-    where a missing archive is an error rather than a silently skipped test."""
+def _release_asset(name, url, size, sha256):
+    """Path of a release asset in ``~/.cache/cardiac-coordinates``, downloaded once and checked
+    for size and sha256. Raises when it cannot be had (the caller decides to skip or fail)."""
     import hashlib
     import urllib.request
     from pathlib import Path
 
     def check(p):
         data = p.read_bytes()
-        if (
-            len(data) != PINNED_MESHES_SIZE
-            or hashlib.sha256(data).hexdigest() != PINNED_MESHES_SHA256
-        ):
-            raise ValueError(f"{p}: size or sha256 differs from the pinned biv_fine meshes")
+        if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
+            raise ValueError(f"{p}: size or sha256 differs from the pinned {name}")
 
-    target = Path.home() / ".cache" / "cardiac-coordinates" / "biv_fine_meshes.tar.gz"
+    target = Path.home() / ".cache" / "cardiac-coordinates" / Path(url).name
     if not target.is_file():
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            part = target.with_suffix(".part")
-            urllib.request.urlretrieve(PINNED_MESHES_URL, part)  # noqa: S310 (fixed https URL)
-            check(part)
-            part.replace(target)
-        except Exception as e:
-            if os.environ.get("CI"):
-                raise
-            pytest.skip(f"pinned biv_fine meshes not available: {e}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_suffix(".part")
+        urllib.request.urlretrieve(url, part)  # noqa: S310 (fixed https URL)
+        check(part)
+        part.replace(target)
     check(target)
     return target
+
+
+def _pinned_meshes_archive():
+    """Path of the pinned-mesh archive in ``~/.cache/cardiac-coordinates``, downloaded once and
+    checked for size and sha256. Skips when it cannot be downloaded, except on CI (``CI`` set),
+    where a missing archive is an error rather than a silently skipped test."""
+    try:
+        return _release_asset(
+            "biv_fine meshes", PINNED_MESHES_URL, PINNED_MESHES_SIZE, PINNED_MESHES_SHA256
+        )
+    except Exception as e:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"pinned biv_fine meshes not available: {e}")
+
+
+# The results of Cobiveco's ``@uvc`` (Octave) on geo1, biv_fine and the ten CobivecoX patients (the
+# UKB mean shape is not in it: its 3 mm run is in docs/results only), made by
+# scripts/uvc_reference/compare_all.py --archive: per mesh ``<mesh>.npz`` with the point data tv
+# (uint8), tm, ab, rt (float32) of ``@uvc``'s result.vtu in the vertex order of the mesh
+# (``mesh.geometry.x``), and ``points_sha256``, the sha256 of those vertices (float64 bytes).
+UVC_REFERENCE_URL = (
+    "https://github.com/ComputationalPhysiology/cardiac-coordinates/releases/download/"
+    "test-data-v2/uvc_reference.tar.gz"
+)
+UVC_REFERENCE_SIZE = 16_101_942
+UVC_REFERENCE_SHA256 = "f12171a5a7e75ba74bea4b49c4e0c4b327419d1b4d0c9bb057009487d5a59668"
+
+
+@pytest.fixture(scope="session")
+def uvc_reference(tmp_path_factory):
+    """Folder with the ``@uvc`` reference results ``<mesh>.npz`` (`UVC_REFERENCE_URL`). Rank 0
+    fetches and unpacks it and broadcasts the folder or the error, so that every rank skips (or
+    fails on CI, ``CI`` set) alike."""
+    import tarfile
+
+    comm = MPI.COMM_WORLD
+    folder, error = None, None
+    if comm.rank == 0:
+        try:
+            archive = _release_asset(
+                "@uvc reference results",
+                UVC_REFERENCE_URL,
+                UVC_REFERENCE_SIZE,
+                UVC_REFERENCE_SHA256,
+            )
+            out = tmp_path_factory.mktemp("uvc_reference")
+            with tarfile.open(archive) as t:
+                t.extractall(out, filter="data")
+            folder = str(out)
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+    folder, error = comm.bcast((folder, error), root=0)
+    if error is not None:
+        if os.environ.get("CI"):
+            raise RuntimeError(f"@uvc reference results not available: {error}")
+        pytest.skip(f"@uvc reference results not available: {error}")
+    from pathlib import Path
+
+    return Path(folder)
 
 
 @pytest.fixture(scope="session")
@@ -149,6 +200,53 @@ def biv_fine_pinned_pair(tmp_path_factory):
         geo = utils.gmsh2dolfin(comm=MPI.COMM_SELF, msh_file=outdir / name)
         out.append((geo.mesh, geo.ffun, _facet_markers(geo)))
     return tuple(out)
+
+
+@pytest.fixture(scope="session")
+def _biv_fine_pinned_msh(tmp_path_factory):
+    """Path of the pinned ``biv_fine.msh`` (gmsh 4.15.2). Rank 0 fetches and unpacks it and
+    broadcasts the path or the error, so that every rank skips (or fails on CI, ``CI`` set)
+    alike."""
+    import tarfile
+
+    comm = MPI.COMM_WORLD
+    path, error = None, None
+    if comm.rank == 0:
+        try:
+            out = tmp_path_factory.mktemp("biv_fine_pinned_msh")
+            with tarfile.open(_pinned_meshes_archive()) as t:
+                t.extract("biv_fine.msh", out, filter="data")
+            path = str(out / "biv_fine.msh")
+        except (Exception, pytest.skip.Exception) as e:  # `_pinned_meshes_archive` skips
+            error = f"{type(e).__name__}: {e}"
+    path, error = comm.bcast((path, error), root=0)
+    if error is not None:
+        if os.environ.get("CI"):
+            raise RuntimeError(f"pinned biv_fine mesh not available: {error}")
+        pytest.skip(f"pinned biv_fine mesh not available: {error}")
+    return path
+
+
+def _read_pinned(comm, path):
+    from cardiac_geometries import utils
+
+    geo = utils.gmsh2dolfin(comm=comm, msh_file=path)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def biv_fine_pinned(_biv_fine_pinned_msh):
+    """The `biv_fine` BiV on the pinned mesh (4553 vertices), distributed."""
+    return _read_pinned(MPI.COMM_WORLD, _biv_fine_pinned_msh)
+
+
+@pytest.fixture(scope="session")
+def biv_fine_pinned_serial(_biv_fine_pinned_msh, tmp_path_factory):
+    """The same mesh as `biv_fine_pinned`, whole on every rank (MPI.COMM_SELF). Each rank reads its
+    own copy: ``gmsh2dolfin`` writes files next to the mesh."""
+    out = tmp_path_factory.mktemp(f"biv_fine_pinned_serial_{MPI.COMM_WORLD.rank}_")
+    path = shutil.copy(_biv_fine_pinned_msh, out)
+    return _read_pinned(MPI.COMM_SELF, path)
 
 
 @pytest.fixture(scope="session")
@@ -173,13 +271,11 @@ def reference_zip():
         pytest.skip(f"CobivecoX data not available: {e}")
 
 
-@pytest.fixture(scope="session")
-def ukb_mean_geo(request, tmp_path_factory):
-    """The UKB mean shape (ED) with outflow tracts and valves, generated once with
-    cardiac-geometriesx and ukb-atlas at its default size (``char_length`` 5 mm, mean edge length
-    4.8 mm) and cached in the pytest cache: (geometry, folder); the folder also holds ukb-atlas's
-    ``landmarks_ED.json``. (At 10 mm, h 6.0 mm, the CobivecoX bridge paths find no start vertex
-    connected to the other valve: the wall is about one cell thick; docs/differences.md.)"""
+def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
+    """The UKB mean shape (ED) meshed at ``char_length`` mm with cardiac-geometriesx and ukb-atlas,
+    generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``, or
+    ``ukb_<geometry>_ed_<char_length>`` for another ``geometry`` such as ``"lv"``):
+    (geometry, folder); the folder also holds ukb-atlas's ``landmarks_ED.json``."""
     cg_mesh = pytest.importorskip("cardiac_geometries.mesh")
     try:
         import ukb.cli  # noqa: F401
@@ -194,12 +290,17 @@ def ukb_mean_geo(request, tmp_path_factory):
     outdir = None
     if comm.rank == 0:
         try:
-            outdir = str(request.config.cache.mkdir("ukb_mean_ed_5"))
+            name = "mean" if geometry == "biv" else geometry
+            outdir = str(request.config.cache.mkdir(f"ukb_{name}_ed_{char_length:g}"))
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
     outdir = comm.bcast(outdir, root=0)
     reuse = os.path.isfile(os.path.join(outdir, "info.json"))
-    kwargs = dict(char_length_max=5.0, char_length_min=5.0, create_fibers=False, comm=comm)
+    kwargs = dict(
+        char_length_max=char_length, char_length_min=char_length, create_fibers=False, comm=comm
+    )
+    if geometry != "biv":
+        kwargs["geometry"] = geometry
     try:
         geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
     except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh
@@ -208,8 +309,229 @@ def ukb_mean_geo(request, tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def ukb_mean_geo(request, tmp_path_factory):
+    """The UKB mean shape (ED) with outflow tracts and valves at its default size
+    (``char_length`` 5 mm, mean edge length 4.8 mm): (geometry, folder), see
+    `_ukb_mean_geometry`. (At 10 mm, h 6.0 mm, the CobivecoX bridge paths find no start vertex
+    connected to the other valve: the wall is about one cell thick; docs/differences.md.)"""
+    return _ukb_mean_geometry(request, tmp_path_factory, 5.0)
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_3mm_geo(request, tmp_path_factory):
+    """The UKB mean shape at ``char_length`` 3 mm: (geometry, folder), see `_ukb_mean_geometry`."""
+    return _ukb_mean_geometry(request, tmp_path_factory, 3.0)
+
+
+@pytest.fixture(scope="session")
+def ukb_mean_3mm(ukb_mean_3mm_geo):
+    """The UKB mean shape at ``char_length`` 3 mm (about 10 000 vertices, h 3.3 mm): the size at
+    which the UVC runs (it needs at most 3.5 mm, docs/uvc.md). ``(mesh, ffun, markers)``."""
+    geo, _ = ukb_mean_3mm_geo
+    markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+    return geo.mesh, geo.ffun, markers
+
+
+@pytest.fixture(scope="session")
+def ukb_lv_3mm(request, tmp_path_factory):
+    """The UKB mean shape, LV only (``geometry="lv"``: LV_ENDO, EPI, RV_SEPTUM, SEPTAL_BRIDGE, MV,
+    AV), at ``char_length`` 3 mm (about 5 800 vertices). ``(mesh, ffun, markers)``, markers
+    ``name -> [tag]``."""
+    geo, _ = _ukb_mean_geometry(request, tmp_path_factory, 3.0, geometry="lv")
+    markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+    return geo.mesh, geo.ffun, markers
+
+
+@pytest.fixture(scope="session")
 def ukb_mean(ukb_mean_geo):
     """The UKB mean shape: (mesh, ffun, markers) with markers ``name -> [tag]``."""
     geo, _ = ukb_mean_geo
     markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
     return geo.mesh, geo.ffun, markers
+
+
+# Cobiveco's example geo1 (Apache 2.0, https://github.com/KIT-IBT/Cobiveco), pinned to a commit:
+# heart.vtu (tetrahedra) and heart_for_UVC.vtp (its surface, point data ``class``: 1 base, 2 epi,
+# 3 LV endo, 4 RV endo, 5 apex, 6 RV septum), the input of Cobiveco's own ``@uvc``.
+GEO1_COMMIT = "e66790bb42442d06d2bf43250a422d6a15d3d4fc"
+GEO1_URL = f"https://raw.githubusercontent.com/KIT-IBT/Cobiveco/{GEO1_COMMIT}/examples/geo1/"
+GEO1_SHA256 = {
+    "heart.vtu": "0db7eaa62bd346d67662f8e1d2f0bb1e6c9df1cc22f8bc0a2c6ad77cf3d03d08",
+    "heart_for_UVC.vtp": "04bae9f1a9b2e5b56f893f7e51e91d59128e975c1faa3afde321d99c2af21b25",
+}
+GEO1_TAGS = {"LV_ENDO": 1, "RV_ENDO": 2, "EPI": 3, "BASE": 4}
+
+
+def _geo1_folder():
+    """Folder with Cobiveco's geo1 files: ``CARDIAC_COORDINATES_GEO1`` (a folder) if set, else
+    ``~/.cache/cardiac-coordinates/cobiveco_geo1``, downloaded once and checked for sha256.
+    Raises when the files cannot be had (the caller decides to skip or fail, on every rank)."""
+    import hashlib
+    import urllib.request
+    from pathlib import Path
+
+    def ok(p):
+        return p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == GEO1_SHA256[p.name]
+
+    env = os.environ.get("CARDIAC_COORDINATES_GEO1")
+    if env:
+        bad = [n for n in GEO1_SHA256 if not ok(Path(env) / n)]
+        if bad:
+            raise ValueError(
+                f"CARDIAC_COORDINATES_GEO1={env}: {bad} missing or with a sha256 other than the "
+                "pinned geo1 files"
+            )
+        return Path(env)
+    folder = Path.home() / ".cache" / "cardiac-coordinates" / "cobiveco_geo1"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in GEO1_SHA256:
+        if not ok(folder / name):
+            part = folder / (name + ".part")
+            urllib.request.urlretrieve(GEO1_URL + name, part)  # noqa: S310 (fixed https URL)
+            digest = hashlib.sha256(part.read_bytes()).hexdigest()
+            if digest != GEO1_SHA256[name]:
+                part.unlink()
+                raise ValueError(f"{name}: sha256 {digest} differs from the pinned geo1 file")
+            part.replace(folder / name)
+    return folder
+
+
+def _geo1_folder_collective(comm):
+    """`_geo1_folder` on rank 0, its folder or error broadcast: every rank skips (or fails on CI,
+    ``CI`` set) with the same decision, so no rank waits in a collective alone."""
+    folder, error = None, None
+    if comm.rank == 0:
+        try:
+            folder = str(_geo1_folder())
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+    folder, error = comm.bcast((folder, error), root=0)
+    if error is not None:
+        if os.environ.get("CI"):
+            raise RuntimeError(f"Cobiveco geo1 not available: {error}")
+        pytest.skip(f"Cobiveco geo1 not available: {error}")
+    return folder
+
+
+def _load_geo1(comm, folder):
+    """Cobiveco's geo1 on ``comm`` as (mesh, ffun, markers, septum): facet tags LV_ENDO,
+    RV_ENDO (with the septal part), EPI, BASE from the surface classes, and ``septum`` the owned
+    facets of class 6 (Cobiveco's RV septum, the reference). A facet's class is the class of its
+    three vertices; a facet with mixed classes (on a rim) takes the largest (6 counts as 4 there,
+    5 as 2): the lower class wins at a rim vertex in Cobiveco, so the largest is the facet's own
+    surface."""
+    import basix.ufl
+    import dolfinx
+    import numpy as np
+    import ufl
+    from scipy.spatial import cKDTree
+
+    vtk = pytest.importorskip("vtk")  # the same outcome on every rank
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    r = vtk.vtkXMLUnstructuredGridReader()
+    r.SetFileName(os.path.join(folder, "heart.vtu"))
+    r.Update()
+    grid = r.GetOutput()
+    s = vtk.vtkXMLPolyDataReader()
+    s.SetFileName(os.path.join(folder, "heart_for_UVC.vtp"))
+    s.Update()
+    surf = s.GetOutput()
+    surf_x = vtk_to_numpy(surf.GetPoints().GetData()).astype(np.float64)
+    surf_class = vtk_to_numpy(surf.GetPointData().GetArray("class")).astype(np.int64)
+
+    if comm.rank == 0:
+        x = vtk_to_numpy(grid.GetPoints().GetData()).astype(np.float64)
+        cells = vtk_to_numpy(grid.GetCells().GetConnectivityArray()).astype(np.int64)
+        cells = cells.reshape(-1, 4)
+    else:
+        x, cells = np.empty((0, 3)), np.empty((0, 4), dtype=np.int64)
+    element = basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,))
+    mesh = dolfinx.mesh.create_mesh(comm, cells, ufl.Mesh(element), x)
+
+    fdim = mesh.topology.dim - 1
+    mesh.topology.create_connectivity(fdim, mesh.topology.dim)
+    facets = dolfinx.mesh.exterior_facet_indices(mesh.topology)
+    geom = dolfinx.mesh.entities_to_geometry(mesh, fdim, facets)
+    dist, idx = cKDTree(surf_x).query(mesh.geometry.x[geom.ravel()])
+    # the vtp points are float32 copies of the vtu points
+    worst = comm.allreduce(float(dist.max()) if dist.size else 0.0, op=MPI.MAX)
+    if worst > 1e-3:
+        raise ValueError(f"geo1: a boundary vertex is {worst} from the surface points")
+    vclass = surf_class[idx].reshape(-1, 3)
+    septum = facets[(vclass == 6).all(axis=1)]
+    fclass = np.where(vclass == 6, 4, np.where(vclass == 5, 2, vclass)).max(axis=1)
+    to_tag = {3: GEO1_TAGS["LV_ENDO"], 4: GEO1_TAGS["RV_ENDO"], 2: GEO1_TAGS["EPI"]}
+    to_tag[1] = GEO1_TAGS["BASE"]
+    values = np.array([to_tag[c] for c in fclass], dtype=np.int32)
+    order = np.argsort(facets)
+    ffun = dolfinx.mesh.meshtags(mesh, fdim, facets[order], values[order])
+    n_owned = mesh.topology.index_map(fdim).size_local
+    markers = {k: (v, 2) for k, v in GEO1_TAGS.items()}
+    return mesh, ffun, markers, np.sort(septum[septum < n_owned]).astype(np.int32)
+
+
+@pytest.fixture(scope="session")
+def _geo1_folder_path():
+    return _geo1_folder_collective(MPI.COMM_WORLD)
+
+
+@pytest.fixture(scope="session")
+def geo1(_geo1_folder_path):
+    """Cobiveco's geo1 on COMM_WORLD: (mesh, ffun, markers, septum), see `_load_geo1`."""
+    return _load_geo1(MPI.COMM_WORLD, _geo1_folder_path)
+
+
+@pytest.fixture(scope="session")
+def geo1_serial(_geo1_folder_path):
+    """The same mesh as `geo1`, whole on every rank (MPI.COMM_SELF): the serial reference."""
+    return _load_geo1(MPI.COMM_SELF, _geo1_folder_path)
+
+
+def _geo1_apex_point(folder):
+    """geo1's own apex point (class 5 of heart_for_UVC.vtp, the apex of ``@uvc``'s input), (3,):
+    the vertex of heart.vtu nearest it (the vtp points are float32 copies)."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    vtk = pytest.importorskip("vtk")
+    from vtk.util.numpy_support import vtk_to_numpy
+
+    s = vtk.vtkXMLPolyDataReader()
+    s.SetFileName(os.path.join(folder, "heart_for_UVC.vtp"))
+    s.Update()
+    surf = s.GetOutput()
+    sx = vtk_to_numpy(surf.GetPoints().GetData()).astype(np.float64)
+    cls = vtk_to_numpy(surf.GetPointData().GetArray("class"))
+    r = vtk.vtkXMLUnstructuredGridReader()
+    r.SetFileName(os.path.join(folder, "heart.vtu"))
+    r.Update()
+    x = vtk_to_numpy(r.GetOutput().GetPoints().GetData()).astype(np.float64)
+    (apex,) = sx[cls == 5]
+    return x[cKDTree(x).query(apex)[1]]
+
+
+@pytest.fixture(scope="session")
+def geo1_apex(_geo1_folder_path):
+    """geo1's own apex point (3,), see `_geo1_apex_point`."""
+    return _geo1_apex_point(_geo1_folder_path)
+
+
+def _geo1_uvc_inputs(comm, folder):
+    """geo1 as the inputs of the ``@uvc`` comparison: ``(mesh, ffun, markers, apex)`` with
+    ``@uvc``'s own septum (class 6) tagged RV_SEPTUM (5) and geo1's own apex (`_geo1_apex_point`),
+    so that both codes get the same septum and apex."""
+    import dolfinx
+    import numpy as np
+
+    mesh, ffun, markers, septum = _load_geo1(comm, folder)
+    values = ffun.values.copy()
+    values[np.isin(ffun.indices, septum)] = 5
+    tags = dolfinx.mesh.meshtags(mesh, ffun.dim, ffun.indices, values)
+    return mesh, tags, {**markers, "RV_SEPTUM": (5, 2)}, _geo1_apex_point(folder)
+
+
+@pytest.fixture(scope="session")
+def geo1_uvc(_geo1_folder_path):
+    """geo1 for the ``@uvc`` comparison, see `_geo1_uvc_inputs`."""
+    return _geo1_uvc_inputs(MPI.COMM_WORLD, _geo1_folder_path)

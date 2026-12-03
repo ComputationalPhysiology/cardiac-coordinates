@@ -11,9 +11,12 @@ Everything goes through io4dolfinx. The file holds:
   (CobivecoX's ``ab`` and ``ab_ventricles``) is written once; the keys are restored as the same
   Function;
 - the attributes in the group ``cardiac_coordinates``, each a JSON string: ``format``,
-  ``variant``, ``version``, ``markers``, ``options``, ``axes`` and ``valve_centres`` (arrays as
-  ``{"shape", "data"}``; JSON keeps every float64 bit), and ``functions`` (output name or
-  Laplace key -> array name and Lagrange degree), which is how `load` finds the arrays.
+  ``method``, ``version``, ``markers``, ``options``, what the class adds
+  (`CardiacCoordinates.attributes`; for Cobiveco ``variant``, ``axes`` and ``valve_centres``,
+  arrays as ``{"shape", "data"}``, JSON keeps every float64 bit), ``facet_tags`` (the names of
+  the extra facet tags a class stores, `CardiacCoordinates.facet_tags`; absent for Cobiveco), and
+  ``functions`` (output name or Laplace key -> array name and Lagrange degree), which is how
+  `load` finds the arrays.
 
 Backends:
 
@@ -35,7 +38,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
@@ -45,8 +47,8 @@ import dolfinx
 import io4dolfinx
 import numpy as np
 
-from .axes import HeartAxes
-from .result import Coordinates
+from .result import METHODS, CardiacCoordinates, Coordinates
+from .uvc import result as _uvc_result  # noqa: F401  (registers the UVC result class)
 
 __all__ = ["BACKENDS", "FACET_TAGS", "REGIONS", "save", "load"]
 
@@ -106,20 +108,11 @@ def _decode(value: Any) -> Any:
     return json.loads(value)
 
 
-def _array(a: np.ndarray) -> dict[str, list]:
-    a = np.asarray(a, dtype=np.float64)
-    return {"shape": list(a.shape), "data": a.ravel().tolist()}
-
-
-def _from_array(d: dict[str, list]) -> np.ndarray:
-    return np.asarray(d["data"], dtype=np.float64).reshape(d["shape"])
-
-
 def _degree(f: dolfinx.fem.Function) -> int:
     return int(f.function_space.element.basix_element.degree)
 
 
-def _layout(coords: Coordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.Function]]:
+def _layout(coords: CardiacCoordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.Function]]:
     """The ``functions`` attribute (``{"fields": {name: entry}, "laplace": {key: entry}}``, an
     entry ``{"array": name in the file, "degree": Lagrange degree}``) and the Functions to write
     by array name, each once."""
@@ -144,7 +137,7 @@ def _layout(coords: Coordinates) -> tuple[dict[str, Any], dict[str, dolfinx.fem.
 
 
 def save(
-    coords: Coordinates,
+    coords: CardiacCoordinates,
     filename: Path | str,
     backend: str = "vtkhdf",
     regions: tuple[Any, ...] | None = None,
@@ -177,6 +170,9 @@ def save(
 
     io4dolfinx.write_mesh(filename, mesh, mode=io4dolfinx.FileMode.write, backend=backend)
     io4dolfinx.write_meshtags(filename, mesh, coords.ffun, meshtag_name=FACET_TAGS, backend=backend)
+    extra_tags = coords.facet_tags()
+    for name, tags in extra_tags.items():
+        io4dolfinx.write_meshtags(filename, mesh, tags, meshtag_name=name, backend=backend)
     if regions is None:
         regions = coords.regions
     if regions is not None:
@@ -200,16 +196,15 @@ def save(
 
     attributes = {
         "format": FORMAT,
-        "variant": coords.variant,
+        "method": coords.method,
         "version": coords.version,
         "markers": {k: [int(t) for t in v] for k, v in coords.markers.items()},
         "options": coords.options,
-        "axes": {
-            fl.name: _array(getattr(coords.axes, fl.name)) for fl in dataclass_fields(HeartAxes)
-        },
-        "valve_centres": {k: _array(v) for k, v in coords.valve_centres.items()},
         "functions": layout,
     }
+    if extra_tags:  # Cobiveco's files stay as they were
+        attributes["facet_tags"] = sorted(extra_tags)
+    attributes.update(coords.attributes())
     if regions is not None:
         attributes["region_markers"] = {k: [int(t) for t in v] for k, v in region_markers.items()}
     abackend = _attribute_backend(backend)
@@ -286,9 +281,10 @@ def _reader(
 
 def load(
     filename: Path | str, comm: MPI.Comm = MPI.COMM_WORLD, backend: str = "vtkhdf"
-) -> Coordinates:
-    """Load a `Coordinates` result written by `save`, on any number of ranks. Collective on
-    ``comm``.
+) -> CardiacCoordinates:
+    """Load a result written by `save`: the class registered for the file's ``method`` (a
+    `Coordinates` for ``"cobiveco"``, which a file without the attribute is), on any number of
+    ranks. Collective on ``comm``.
 
     The mesh is distributed over ``comm`` (independently of the number of ranks it was saved
     on). Fields and Laplace solutions come back in Lagrange of the degree they were saved with
@@ -302,7 +298,7 @@ def load(
     ------
     ValueError
         For a backend that cannot read attributes or functions (e.g. ``"pyvista"``), or a file
-        not written by `save`.
+        not written by `save`, or of a method this version does not know.
     """
     backend = _check_backend(backend)
     filename = Path(filename)
@@ -318,6 +314,14 @@ def load(
         raise ValueError(
             f"{filename} was not written by cardiac_coordinates.save (file format {FORMAT})"
         )
+
+    method = attrs.get("method", Coordinates.method)  # files from before UVC have none
+    if not isinstance(method, str) or method not in METHODS:
+        raise ValueError(
+            f"{filename} holds the coordinates of method {method!r}; this version reads "
+            f"{sorted(METHODS)}"
+        )
+    # every rank has the same attributes, so every rank raises above before any collective read
 
     mesh = io4dolfinx.read_mesh(filename, comm, backend=backend)
     ffun = io4dolfinx.read_meshtags(filename, mesh, FACET_TAGS, backend=backend)
@@ -346,22 +350,18 @@ def load(
         region_markers = {k: (int(v[0]), int(v[1])) for k, v in attrs["region_markers"].items()}
         regions = (region_tags, region_markers)
 
-    return Coordinates(
-        mesh=mesh,
-        ffun=ffun,
-        markers={k: tuple(int(t) for t in v) for k, v in attrs["markers"].items()},
-        variant=attrs["variant"],
-        tv=fields["tv"],
-        tm=fields["tm"],
-        ab=fields["ab"],
-        rt=fields["rt"],
-        rt_sin=fields["rtSin"],
-        rt_cos=fields["rtCos"],
-        bridge=fields.get("bridge"),
-        laplace=laplace,
-        axes=HeartAxes(**{k: _from_array(v) for k, v in attrs["axes"].items()}),
-        valve_centres={k: _from_array(v) for k, v in attrs["valve_centres"].items()},
-        options=attrs["options"],
-        version=attrs["version"],
-        regions=regions,
-    )
+    cls = METHODS[method]
+    tags = {}
+    for name in attrs.get("facet_tags", []):
+        tags[name] = io4dolfinx.read_meshtags(filename, mesh, name, backend=backend)
+        tags[name].name = name
+    common = {
+        "mesh": mesh,
+        "ffun": ffun,
+        "markers": {k: tuple(int(t) for t in v) for k, v in attrs["markers"].items()},
+        "laplace": laplace,
+        "options": attrs["options"],
+        "version": attrs["version"],
+        "regions": regions,
+    }
+    return cls.from_file(common, fields, attrs, tags)

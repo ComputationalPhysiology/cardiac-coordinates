@@ -194,6 +194,54 @@ def test_roundtrip_p2(biv_fine_p2, flat, shared_tmp):
     assert np.array_equal(_facet_rows(mesh, ffun), _facet_rows(c2.mesh, c2.ffun))
 
 
+def test_save_writes_method(flat, shared_tmp):
+    import io4dolfinx
+
+    from cardiac_coordinates.io import ATTRIBUTES, _decode
+
+    fn = shared_tmp / "method.vtkhdf"
+    save(flat, fn)
+    raw = io4dolfinx.read_attributes(fn, MPI.COMM_WORLD, ATTRIBUTES, backend="h5py")
+    assert _decode(raw["method"]) == "cobiveco"
+
+
+def _drop_attribute(fn, name):
+    import h5py
+
+    from cardiac_coordinates.io import ATTRIBUTES
+
+    MPI.COMM_WORLD.Barrier()
+    if MPI.COMM_WORLD.rank == 0:
+        with h5py.File(fn, "r+") as h:
+            del h[ATTRIBUTES].attrs[name]
+    MPI.COMM_WORLD.Barrier()
+
+
+def test_load_file_without_method_is_cobiveco(flat, shared_tmp):
+    fn = shared_tmp / "old.vtkhdf"
+    save(flat, fn)
+    _drop_attribute(fn, "method")
+    c = load(fn)
+    assert type(c) is Coordinates
+    _assert_same(flat, c)
+
+
+def test_unknown_method_raises(flat, shared_tmp):
+    import h5py
+
+    from cardiac_coordinates.io import ATTRIBUTES
+
+    fn = shared_tmp / "unknown.vtkhdf"
+    save(flat, fn)
+    MPI.COMM_WORLD.Barrier()
+    if MPI.COMM_WORLD.rank == 0:
+        with h5py.File(fn, "r+") as h:
+            h[ATTRIBUTES].attrs["method"] = '"nonsense"'
+    MPI.COMM_WORLD.Barrier()
+    with pytest.raises(ValueError, match="nonsense"):
+        load(fn)
+
+
 def test_pyvista_backend_error(flat, shared_tmp):
     with pytest.raises(ValueError, match="VTKHDF.*ADIOS2"):
         save(flat, shared_tmp / "coords.vtu", backend="pyvista")

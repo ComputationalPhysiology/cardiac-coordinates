@@ -5,12 +5,15 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mpi4py import MPI
 
 import dolfinx
 import numpy as np
+
+if TYPE_CHECKING:
+    from .uvc import UVC
 
 __all__ = [
     "BANDS",
@@ -19,6 +22,7 @@ __all__ = [
     "error_stats",
     "reference_values",
     "region_stats",
+    "uvc_error_stats",
 ]
 
 # Distance bands in units of the mean edge length h: [lo, hi)
@@ -32,9 +36,13 @@ BANDS: tuple[tuple[float, float], ...] = (
 
 
 def reference_values(
-    mesh_points: np.ndarray, vtu: Path, names: Sequence[str]
+    mesh_points: np.ndarray, vtu: Path, names: Sequence[str], h: float | None = None
 ) -> dict[str, np.ndarray]:
     """The point data ``names`` of ``vtu`` at ``mesh_points``, matched node by node (k-d tree).
+
+    ``h`` is the mean edge length of the mesh; default: that of ``vtu``'s edges (which the file
+    must then have: a file of points and point data only, as the ``@uvc`` reference asset, needs
+    ``h``).
 
     Raises
     ------
@@ -46,9 +54,10 @@ def reference_values(
 
     grid = pyvista.read(vtu)
     ref = np.asarray(grid.points, dtype=float)
-    edges = grid.extract_all_edges()
-    seg = np.asarray(edges.lines).reshape(-1, 3)[:, 1:]
-    h = float(np.linalg.norm(ref[seg[:, 0]] - ref[seg[:, 1]], axis=1).mean())
+    if h is None:
+        edges = grid.extract_all_edges()
+        seg = np.asarray(edges.lines).reshape(-1, 3)[:, 1:]
+        h = float(np.linalg.norm(ref[seg[:, 0]] - ref[seg[:, 1]], axis=1).mean())
     dist, idx = cKDTree(ref).query(np.asarray(mesh_points, dtype=float))
     assert dist.max() < 1e-6 * h, f"node mismatch: max distance {dist.max():.3e}, h = {h:.3e}"
     return {n: np.asarray(grid.point_data[n], dtype=float)[idx] for n in names}
@@ -276,3 +285,121 @@ def compare_case(
                 stats["cobivecox"] = region_stats(ours, case_folder / "result.vtu", h)
         comm.Barrier()
     return stats
+
+
+#: UVC field -> (our field, the field of ``@uvc``'s result.vtu, circular)
+UVC_FIELDS = {
+    "nu": ("nu", "tv", False),
+    "z": ("z", "ab", False),
+    "rho": ("rho", "tm", False),
+    "phi": ("phi", "rt", True),
+}
+
+
+#: error levels counted per field by `uvc_error_stats` (``n_above``)
+UVC_THRESHOLDS = (1e-4, 1e-3, 1e-2, 1e-1)
+
+#: per field, the error above which a vertex is listed in ``outliers`` (at most 50, largest first)
+UVC_OUTLIER_LEVEL = {"nu": 0.5, "z": 1e-3, "rho": 1e-2, "phi": 0.1}
+
+
+def uvc_error_stats(ours: UVC, result_vtu: Path | str, h: float) -> dict:
+    """Error statistics of our `uvc.UVC` against the ``result.vtu`` of Cobiveco's ``@uvc``
+    (collective; the statistics are returned on every rank).
+
+    Per field (``nu``, ``z``, ``rho``, ``phi``; ``@uvc``'s ``tv``, ``ab``, ``tm``, ``rt``) the
+    statistics of ``|ours - theirs|`` as `error_stats`, over all vertices (``all``) and by band of
+    the distance to the septum (``bands``, the vertices of the RV septum facets, in units of h:
+    [0, 1/4), [1/4, 1), [1, 2), [2, 4), [4, inf)) and to the apex (``apex_bands``). ``nu`` is
+    compared as -1 (LV) / +1 (RV), ``@uvc``'s ``tv`` (0, 1) being mapped; ``rho`` with ``@uvc``'s
+    clipped to [0, 1] as ours is; ``phi`` as the angle
+    difference wrapped to [-pi, pi]. ``phi_lv`` and ``phi_rv`` are ``phi`` on the vertices of
+    each side (by our ``nu``). Each field also has ``n_above``: the number of vertices with an
+    error above 1e-4, 1e-3, 1e-2 and 1e-1, ``outliers``: the vertices (at most 50) above 1e-3 (z),
+    1e-2 (rho), 0.1 (phi) with their error and distances to the septum and apex in h, and
+    ``max_at``: the position of its largest error (``x``, ours, theirs, the distances to the septum
+    and the apex in h). Vertices where either code gives NaN are left out of the statistics and
+    counted in ``n_nan`` (per field). Also
+    ``n_nodes``, ``nu_mismatch`` (the vertices with another side), ``h``, and the largest change by
+    the clipping of rho: ``rho_clipped`` (ours), ``rho_clipped_uvc`` and, below 0 only,
+    ``rho_clipped_uvc_below``.
+
+    ``h`` is the mean edge length (`parallel.mean_edge_length`); the vertices of ``result_vtu``
+    must be those of the mesh (`reference_values`); the file needs the points and the point data
+    ``tv``, ``tm``, ``ab``, ``rt`` only.
+    """
+    import dolfinx
+    from scipy.spatial import cKDTree
+
+    from .parallel import gather
+
+    mesh = ours.mesh
+    comm = mesh.comm
+    V = ours.z.function_space
+    n = V.dofmap.index_map.size_local
+    x = gather(comm, V.tabulate_dof_coordinates()[:n]).reshape(-1, 3)
+    mine = {k: gather(comm, getattr(ours, f).x.array[:n]) for k, (f, _, _) in UVC_FIELDS.items()}
+    fdim = mesh.topology.dim - 1
+    facets = np.unique(np.asarray(ours.septum_facets, dtype=np.int32))
+    verts = mesh.geometry.x[dolfinx.mesh.entities_to_geometry(mesh, fdim, facets)]
+    septal = gather(comm, verts.reshape(-1, 3))
+
+    ref = reference_values(x, Path(result_vtu), [t for _, t, _ in UVC_FIELDS.values()], h)
+    theirs = {k: ref[t] for k, (_, t, _) in UVC_FIELDS.items()}
+    theirs["nu"] = np.where(ref["tv"] > 0.5, 1.0, -1.0)
+    # ours is clipped to [0, 1] (``info["rho_clipped"]``), ``@uvc``'s is not
+    raw = np.asarray(theirs["rho"], dtype=float)
+    theirs["rho"] = np.clip(raw, 0.0, 1.0)
+    excursion = np.abs(raw - theirs["rho"])
+
+    d_septum = cKDTree(septal).query(x)[0] if len(septal) else np.full(len(x), np.inf)
+    d_apex = np.linalg.norm(x - np.asarray(ours.apex, dtype=float), axis=1)
+
+    def stats(d: np.ndarray, mask: np.ndarray | None = None, level: float = 1.0) -> dict:
+        """Statistics of the finite errors ``d`` (a NaN of ``@uvc``'s is counted, not compared)."""
+        keep = np.isfinite(d) if mask is None else (mask & np.isfinite(d))
+        d, ds, da, xs = d[keep], d_septum[keep], d_apex[keep], x[keep]
+        out = error_stats(d, np.zeros_like(d), distance=ds, h=h)
+        out["apex_bands"] = error_stats(d, np.zeros_like(d), distance=da, h=h)["bands"]
+        out["n_above"] = {f"{t:g}": int(np.sum(d > t)) for t in UVC_THRESHOLDS}
+        worst = np.argsort(-d)[:50]
+        out["outliers"] = [
+            {
+                "error": float(d[i]),
+                "distance_septum_h": float(ds[i] / h),
+                "distance_apex_h": float(da[i] / h),
+            }
+            for i in worst
+            if d[i] > level
+        ]
+        if d.size:
+            i = int(np.argmax(d))
+            out["max_at"] = {
+                "x": [float(v) for v in xs[i]],
+                "distance_septum_h": float(ds[i] / h),
+                "distance_apex_h": float(da[i] / h),
+            }
+        return out
+
+    out: dict[str, Any] = {
+        "n_nodes": int(len(x)),
+        "h": float(h),
+        "nu_mismatch": int(np.sum(mine["nu"] != theirs["nu"])),
+        "rho_clipped": ours.info.get("rho_clipped"),
+        "rho_clipped_uvc": float(np.nanmax(excursion, initial=0.0)),
+        "rho_clipped_uvc_below": float(np.nanmax(-raw, initial=0.0)),
+    }
+    diffs = {}
+    for k, (_, _, circular) in UVC_FIELDS.items():
+        d = mine[k] - theirs[k]
+        if circular:
+            d = (d + np.pi) % (2 * np.pi) - np.pi
+        diffs[k] = np.abs(d)
+        out[k] = stats(diffs[k], None, UVC_OUTLIER_LEVEL[k])
+        out[k]["n_nan"] = int(np.sum(~np.isfinite(diffs[k])))
+        if k != "nu" and "max_at" in out[k]:
+            i = int(np.nanargmax(diffs[k]))
+            out[k]["max_at"].update(ours=float(mine[k][i]), theirs=float(theirs[k][i]))
+    for name, side in (("phi_lv", mine["nu"] < 0), ("phi_rv", mine["nu"] > 0)):
+        out[name] = stats(diffs["phi"], side, UVC_OUTLIER_LEVEL["phi"])
+    return out

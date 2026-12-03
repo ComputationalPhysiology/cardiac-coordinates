@@ -23,6 +23,8 @@ of our choices is presented as the authors'.
   regions; per cell, with the level ends of the authors' script ([Regions](#regions)).
 - **Files.** One VTKHDF file per result, with the metadata in an HDF5 group next to the VTKHDF data
   ([Files](#files)).
+- **UVC.** The paper (Bayer 2018) over Cobiveco's `@uvc` for z (one front), the junction split (two
+  large pieces) and ρ at the apex vertex; `@uvc` kept for the rest ([UVC](#uvc)).
 
 ## The code vs the papers and comments
 
@@ -314,6 +316,13 @@ cells only.
   rotation invariant).
 - `planes` (mean point and least principal direction of each set of fitted points) is information only.
   MATLAB computes plane normals (`pc1(1,:)`, a row of the coefficient matrix) but does not use them.
+- Per ventricle: `split_bridge` makes one cut (LV: MV and AV only; RV: TV and PV only), with the
+  ventricle indicator, septal volume and epicardial set as inputs, so it also runs on an LV-only mesh
+  (UVC's LV bridge). `split_bridges` makes both cuts on the same gathered data in MATLAB's order and is
+  unchanged by this (cell labels, point labels, valve geometry and planes bit for bit on the ten cases,
+  2026-12-02). A single cut's `interface` is the bridge's cells against all other cells; `split_bridges`'
+  `lv_interface`/`rv_interface` are against the ventricles' cells (they differ only where the two bridges
+  touch).
 
 ### CobivecoX coordinates (`computeRotationalBridges.m`, `computeApicobasalBridges.m`, `computeRotationalVentricles.m`, `computeApicobasalVentricles.m`)
 
@@ -447,3 +456,223 @@ documented in `examples/README_AHA_parcellation.md`), not part of the package. T
 - `levels="short-axis"` (planes perpendicular to the long axis, the same fractions of the
   apex-to-base extent of the ventricles) is this package's option, for comparisons with image-based
   AHA segmentations; the sectors still come from `rt`.
+
+
+## UVC
+
+`cardiac_coordinates.uvc` implements the Universal Ventricular Coordinates of Bayer et al. (2018)
+and is ported from Cobiveco's MATLAB class `@uvc` (folder `@uvc` of the Cobiveco repository, Schuler, KIT).
+The order of authority is the paper, then `@uvc`. Where the two differ the author decided case by
+case (2026-12-01), after a study that ran both versions on 12 meshes (geo1, biv_fine, the ten
+CobivecoX patients) and the UKB mean shape at several sizes; the numbers below are from it
+([Reference comparison](uvc.md#reference-comparison)). "Effect" is the difference between the two
+versions on our code unless it says otherwise. None of these choices is presented as Bayer's. How
+far our fields are from those of the original KCL/CARP pipeline on a published cohort is in
+[UVC](uvc.md#published-uvc-fields-kclcarp-pipeline).
+
+### Where we follow the paper rather than `@uvc`
+
+- **z: one front, not one per base vertex** (paper §2.4, "the shortest geodesic distance from the apex
+  to the base"). `@uvc` runs one fast-marching front per base vertex, a discretisation artefact with no
+  robustness benefit found. Effect: z differs by a median of 4e-5 to 3e-3, at most 0.0086 (0.012 on one
+  vertex of CHD4918401, against `@uvc`); φ and ρ are unchanged. `compute(z_fronts="per_source")` is
+  `@uvc`'s version.
+- **Junction split in two large pieces.** The paper does not say how the junction curve is cut into
+  its anterior and posterior part. `@uvc` cuts a curve in one piece by a threshold loop and any curve
+  in several pieces by a PCA plane through its point of lowest z Laplace. That point is one of 3 to 5
+  ties (the z Laplace is 0 on the apex band) and `@uvc` takes the first in VTK's cell order, which no
+  partition-independent rule reproduces. The apex vertex (class 5) cuts the curve in two, and the two
+  pieces are the anterior and posterior half. So when exactly two pieces are large (each more than a
+  quarter of the curve's points) and the gap between them is at the apex, we take them
+  (`info["junction_split"]`: `pieces`), tie-free. The gap is at the apex when the two nearest points
+  across it lie within 0.4 of the curve's z Laplace range above its lowest value (measured 0.0 on four
+  meshes and 0.25 to 0.28 on biv_fine); otherwise the PCA plane is taken
+  (`info["junction_split_reason"] = "pieces_gap_not_at_apex"`). Any other curve in several pieces takes
+  the PCA plane (`pca`, one warning, `info["junction_fallback"]`), a curve in one piece the threshold
+  loop (`threshold`). Effect: on the meshes where `@uvc` takes the plane for two pieces, φ differs from
+  `@uvc` over the sector between the two cuts (biv_fine 44 % of vertices above 0.1, CHD5287101 0.6 %,
+  UKB mean 3 mm 3 %, up to π; CHD0033401 and CHD4918401 agree to 1e-5). It removes the tie there. The
+  PCA plane keeps it on CHD1055302 and CHD9100701 (5 000 vertices above 0.1).
+- **ρ is clipped to [0, 1].** `@uvc` does not clip. Its Laplace solution, and ours, leaves [0, 1] at a few
+  vertices: by up to 0.26 on eleven UKB meshes at 3 mm (at most 4 vertices below 0 on each) and up to 0.28
+  on the ten CobivecoX patients, by the same amount in both codes (to 2e-7 and 1.3e-9).
+  `info["rho_clipped"]` has the largest change.
+- **ρ = 1 at the apex vertex of the RV.** When the apex is a mesh vertex `@uvc` makes it class 5 and
+  leaves it free in the RV transmural solve (its RV epicardium is class 2 only), so ρ there is 0.84 on
+  geo1 and 1.06 on biv_fine. The vertex is epicardial: ρ = 1 as in the paper. Effect: one vertex (0.16 on
+  geo1, 0.061 on biv_fine); none on the patients, whose apex is not a vertex.
+
+### Where we keep `@uvc` although the paper reads differently or is silent
+
+- **The RV ±π/2 sets are split by the sign of the LV's second Laplace solution** (`@uvc`); the paper
+  puts +π/2 at the anterior and −π/2 at the posterior surface of the junction without saying how they
+  are found (our reading, anterior/posterior of the apex along the heart's anterior-posterior axis,
+  moves 0 to 47 interface vertices and φ on 0 to 33 % of the vertices, up to π). `@uvc`'s version uses
+  the LV's own convention on the same junction and ties the LV and RV together.
+- **The epicardial part of the ±π/2.5 and ±π/2 sets is the RV-septum surface** (`@uvc`, class 6: the
+  epicardial face of the junction); the paper's "epicardial nodes between the junction boundaries" also
+  admits free-wall nodes. The sets differ by 72 to 1783 nodes (5 to 50 % of a set), φ above 0.1 on 1 to
+  12 % of the vertices; z and ρ are unchanged.
+- **The septal/free-wall cut of the first zero surface is a PCA-projected apical line** (`@uvc`). The
+  paper cuts "at the LV-RV apical boundary shown in Fig. 2A", the same band without the projection; the
+  cut sets are 24 to 63 points and φ differs above 0.1 on 0 to 2.2 % of the vertices. The paper's band is
+  simpler but no more robust (both fail on UKB 4 to 5 mm).
+- **ν takes the values ±1 (the paper's) and the LV threshold is 0.51** (Fig. 1 of the paper and
+  `@uvc`, which labels ν 0/1); the paper's text says "≤ 0.5". The two thresholds differ only on vertices with
+  0.5 < u ≤ 0.51 (3 to 438 vertices, 0.07 to 0.2 %), but those move ρ by up to 1 on 0.2 to 1.5 % of the
+  vertices and φ by up to π. Our ν is ±1 everywhere, as in the paper; 0/1 is `@uvc`'s convention
+  (labels only, no effect on the values).
+- **The geodesic starts at the epicardial apex point of the RV, and a vertex at the given apex is
+  skipped** (`@uvc`: that vertex is class 5, not RV epicardium, by an accident of the classing; the paper
+  uses the apex point itself). It matters only when the apex is a mesh vertex (geo1, biv_fine): z then
+  differs by up to 0.12 (geo1, 96 % of the vertices) and 0.14 (biv_fine, 20 %). The case is recorded
+  (`info["apex_vertex_excluded"]`).
+- **Ties are broken by the lowest canonical vertex id**, where `@uvc` takes the first in VTK's cell order
+  (the order of the cells of the exported file, which does not depend on the order of the vertices but
+  no partition-independent rule reproduces it). The input-index rule matches `@uvc` on 3 of 9 tie cases
+  and the canonical id on 2 of 9: no better. Effect: the remaining PCA ties (CHD1055302, CHD9100701:
+  about 5 000 vertices above 0.1) and the equal-distance ties of the nearest-vertex fill (single ρ
+  vertices, up to 0.16; 7 of 7 traced).
+- **z is not made monotone**: `@uvc`'s table is the distinct sampled Laplace values with the distance
+  where each first occurs; it is monotone on all 17 tables measured, so no correction is needed.
+
+### Where our code differs from `@uvc` for its own reasons
+
+- **The RV septum.** Without an `RV_SEPTUM` marker the septum is the RV endocardial facets whose
+  Cobiveco ridge Laplace value is above 0.5 (default, `septum_method="laplace"`). Bayer's region growing
+  (§2.2, `septum_method="normals"`) is opt-in. The paper's threshold of 0.05 for "the dot product of
+  neighbouring normals" is read as 1 − n·n′ and leaks over 99 % of geo1's RV endocardium (Jaccard 0.28
+  with `@uvc`'s septum); with 0.005 from a seed inside the septum it gives Jaccard 0.957, and the Laplace
+  default 0.952 with no seed. The opt-in's default seed (the RV endocardial vertex nearest the LV
+  endocardium) can sit on the basal rim, where the region grows over the base: give a point inside the
+  septum (`septum_seed`) then. A region of less than 10 % or more than 70 % of the RV endocardium warns and
+  falls back to the Laplace septum. The opt-in's default `T_SEPT` is 0.005, measured on geo1, not the
+  paper's 0.05.
+- **Valve meshes: the valve bridges by default.** `compute` cuts off the LV and the RV valve bridge of
+  Bayer 2018 §2.9.2 on a mesh with MV and AV, TV and PV (below); `@uvc` has no bridges and takes all
+  valve facets as the base, which `bridges=()` reproduces (recorded in `info["base_from_valves"]`; the
+  reference comparison runs so).
+- **No remeshing.** `@uvc` takes the LV and the RV from the isoline of the first Laplace solution with
+  its mesh splitting; here the split cuts the input mesh: a cell is LV (RV) only if all its vertices have the
+  first Laplace solution below (at least) 0.51 (`vtkThreshold` on points), each side keeps its largest
+  face-connected component of cells, and a vertex without a cell of its side takes the value of the
+  nearest vertex of that side (`split.fill`). The two submeshes meet one cell layer from the isoline
+  (the class-0 interface triangles). The ±π/2 values on the RV side are taken from the nearest LV vertex of that layer, as `@uvc`
+  does with `vtkMapPointIds`. ν, the split, agrees with `@uvc` on every vertex of the 13 meshes.
+- **Fallbacks.** Where `@uvc` raises we warn once, use a fallback and record it: the PCA plane when the
+  threshold loop never splits a curve; a geodesic that stops above the base is continued along vertices
+  (`info["geodesic_incomplete"]`). z outside `@uvc`'s padded table is clamped to [0, 1] where `interp1`
+  gives NaN (2 to 6 vertices on four patients). The geodesic points lie on surface edges and are not
+  re-located on the surface (`@uvc`'s re-location drops 3 points on geo1): z differs by at most 5e-4 from
+  that.
+- **Single-vertex ρ and φ outliers** of the reference comparison are equal-distance ties (above) and the
+  apex vertex (ρ); 19 RV vertices of φ per mesh at most are not traced (their ±π/2 set differs; the
+  likely cause is a lap2 value within the solver noise of 0).
+
+### Valve bridges (Bayer 2018 §2.9.2): rings from the CobivecoX cut
+
+The paper places a ring by hand around the base of each bridge; z in the bridge is 1.0 on the ring
+touching the free wall and 1.25 on the ring touching the septum, φ is −π on the mitral and +π on the
+aortic side, and the bridge values replace the ventricle's (z > 1 only in the bridges). There is no
+code to compare with (`@uvc` has no bridges), so these rules are ours (`uvc.bridges`). They are the same
+for the LV bridge (MV-AV) and the RV bridge (TV-PV); below, the LV is described and the RV differences
+are listed at the end. On a mesh with valves the bridges whose valves are present are on by default
+(author's decision); `bridges=()` gives `@uvc`'s base (all valve facets), and the reference comparison
+with `@uvc` runs so.
+
+- **The bridge** is the CobivecoX LV cut (`bridges.split_bridge`, the same cut `split_bridges` makes),
+  with Cobiveco's transventricular field, heart axes and septal volume as inputs (the cells with a
+  cut-off vertex; on the ten CobivecoX cases these are `split_bridges`' LV bridge cells), **grown by the
+  AV collar**: every cell with a vertex on the AV facets joins the bridge. This departs from the
+  CobivecoX cut, which keeps only the part of the AV rim between its two paths (24 to 30 of the 44 to 45
+  AV vertices of the UKB mean shape at 3 mm, 128 to 171 of 276 to 400 on the patients). The author
+  decided that the outflow valve belongs to the bridge, as the paper's Fig. 9 shows. The collar is one
+  cell layer around the AV rim: it holds every AV vertex, and it cannot reach into the ventricle (a
+  region grown further, up to the cut band, has no bound where the band does not reach). The sizes
+  before and after are in [UVC](uvc.md#valve-bridges).
+- **The ring** is the bridge's boundary inside the mesh: the vertices of bridge cells that are also on
+  a cell outside the bridge, not a hand-placed ring. It is one cell layer thick, a staircase like the
+  cut. Its vertices are of three kinds: on the two cut faces and on the ring of the collar.
+- **Septal and free-wall ring.** The cut surface (the ring before the collar) falls into two connected
+  parts, one where each path of the cut ran (the bridge is a strip from the MV to the AV between them),
+  as the two rings of the paper's Fig. 9B. The part with the smaller mean distance to the septal surface
+  (BiV: the RV septum and the LV side of the LV/RV interface; LV-only: the facets facing the RV) is the
+  septal ring; islands beyond the two largest parts join the part of their nearest vertex. A rule per
+  vertex (septal when nearer the septal surface than the LV epicardium) was tried first and labels no
+  ring vertex septal on the UKB mean shape (0 of 74): both cut faces run from the endocardium to the
+  epicardium. The rule per part agrees with CobivecoX's choice of its septal cut face (further along
+  `left_right`) on all ten CobivecoX cases.
+- **z and φ in the bridge** are Laplace solutions on the bridge cells. z has 1.0 on the free-wall face
+  and 1.25 on the septal face; the valve rims and the collar's ring are free. The collar's ring borders
+  the aortic root all round, so it touches neither the septum nor the free wall alone. A label of 1 or
+  1.25 there would switch inside the one-cell collar: with the nearest face's label, edges in the bridge
+  jumped by up to 0.25 and z overshot by 0.037. φ has −π on the bridge's MV vertices and +π on every AV
+  vertex; the ring is free, and a vertex on both valves would be in neither set (none on the meshes
+  measured). Both are clipped to their boundary values' range, because on obtuse tetrahedra the
+  discrete maximum principle fails (as for ρ, which is clipped on the whole mesh). The clipping is
+  recorded in `info["bridges"]["lv"]` (`z_clipped`, `phi_clipped`); measured values are in
+  [UVC](uvc.md#valve-bridges).
+- **A thin strip along the mitral annulus** can belong to the LV bridge on the free-wall side (163
+  vertices on CHD3667101, 161 on CHD0017001, z within 0.01 of 1). It is CobivecoX's: the first cutting
+  surface runs almost along the annulus there, inside its 1 mm band, and 157 and 159 of these vertices
+  are bridge (ab > 1) in the authors' result too. We keep it.
+- **The ventricle** keeps its UVC with the base = the whole ring and the valve rims outside the bridge.
+  ρ and φ are computed as without the bridge, on the LV submesh that still holds the bridge cells, and
+  are then replaced on the bridge:
+  - **ρ in the bridge** is its own Laplace solution on the bridge cells: 0 on the LV endocardium; 1 on
+    the bridge's outer surface, EPI and also BASE (controller ruling: the CobivecoX patients tag the
+    bridge's outer wall BASE, where `@uvc`'s rule leaves ρ free, and ρ stayed below 0.14 to 0.62 in the
+    bridge on eight patients); and the ventricle's ρ on the ring, so ρ is continuous there. It is
+    clipped to [0, 1]. A first version set ρ = 1 on the bridge's BASE vertices inside the ventricle's
+    own ρ solve instead. That moved the ventricle's ρ next to the bridge by up to 0.85 (548 vertices
+    above 0.1 on CHD3667101, where the ventricle's BASE is free) and gave ρ up to 1.13 on 15 bridge
+    vertices. With the separate bridge solve the ventricle's ρ is that of `bridges=()` exactly (0.0
+    difference measured on CHD3667101), and ρ in the bridge reaches 1 on all ten patients.
+  - Ventricular φ is replaced on the bridge.
+  - ν = −1 on the bridge.
+  - The z Laplace solution the φ construction uses is the one with the new base (1 in the bridge).
+- **Continuity.** The free-wall face is z = 1 on both sides (the ventricle's base, the bridge's ring).
+  The septal face is a step by design (1.25 against 1). The collar's ring is a step of its bridge value
+  minus 1 (0 to 0.25). φ is not continuous with the ventricle's φ: the bridge's φ (−π to +π along the
+  strip) replaces the ventricle's on the ring vertices, and the P1 field joins the two values across
+  the one cell layer next to the ring.
+- **Fallback.** When the cut fails, `compute` warns once, records the reason in
+  `info["bridge_fallback"]["lv"]` and keeps the valve facets as the base for that bridge. A failed cut
+  (`BridgePathError`) is any of:
+  - no start vertex or no path;
+  - a band that does not cut the mesh (`cut_off`'s ValueError, re-raised as `BridgePathError` by
+    `split_bridge`; `split_bridges` and CobivecoX still raise the ValueError);
+  - a bridge without MV or AV vertices;
+  - a connected part of the bridge without a ring vertex or a valve vertex;
+  - a cut surface in fewer than two parts.
+
+  On fresh gmsh meshes of the UKB mean shape at 3 mm the start search failed on 3 of 20 BiV meshes,
+  and on 4 of 20 LV-only meshes (2026-12-02; on none of 15 LV-only meshes at 3 and 5 mm before).
+- **The RV bridge** follows the same rules with the TV as inflow (φ = −π) and the PV as outflow valve
+  (φ = +π); the author's "the outflow valve belongs to the bridge" holds for the PV as for the AV, so
+  the bridge is grown by the PV collar. Where the RV differs:
+  - ν = +1 and `UVC.bridge` = 2 on it; ρ in the bridge is 0 on the RV endocardium (RV_ENDO and
+    RV_SEPTUM), 1 on EPI and BASE, the ventricle's RV ρ on the ring.
+  - The septal surface is the RV septum and the RV side of the LV/RV interface (the boundary of the
+    RV submesh inside the mesh). Each alone picks the same septal face on all 21 meshes measured; the
+    margins are wide (1.2 to 3.6 mm against 11 to 29 mm, [UVC](uvc.md#rv-bridge)).
+  - The ventricles' base with both bridges is the two rings and the MV and TV vertices outside the
+    bridges. A failed cut falls back for its own bridge only: its valve facets join the base, the other
+    bridge is unaffected.
+  - **The bridges may touch** (not in the paper, whose hand-placed rings keep them apart). They never
+    share a cell on the meshes measured, but the LV bridge's AV collar can reach the RV cut on the
+    epicardium between the aortic and the pulmonary root (0 to 4 vertices on UKB meshes, 1 on one of ten
+    patients). Such a vertex is on both rings and takes the RV bridge's values (z, φ, ρ, ν,
+    `UVC.bridge` = 2), counted in `info["bridges_shared_vertices"]`, except on a valve rim: there it
+    keeps its own bridge's φ, so φ = +π stays on every AV and PV vertex and −π on every MV and TV vertex
+    of a bridge (author's ruling, 2026-12-02; the shared vertices measured are on no rim, a test forces
+    one). The LV bridge's ρ can differ slightly from that of `bridges=("lv",)` at and next to a shared
+    vertex, as its ring value there comes from the RV ventricle's ρ. If the bridges ever shared a cell,
+    the RV bridge would fall back.
+
+### UKB meshes
+
+UKB mean shapes need `char_length` at most 3.5 mm (3 mm is safest): at 4 mm and coarser the septum has no
+interior vertex in the apical half, so the junction curve stops at z = 0.23 to 0.55 and the rotational
+step raises. Both `@uvc` and our code fail the same way; the rules were not changed to rescue 4 to 5 mm
+([UVC](uvc.md#ukb-mean-shape-char_length-at-most-35-mm)).

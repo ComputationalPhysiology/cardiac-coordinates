@@ -358,3 +358,38 @@ def test_bridges_scale_invariance(_reference_root):
         point_s, normal_s = br_s.planes[k]
         assert np.allclose(point_s * 1e3, point, atol=1e-9 * np.linalg.norm(point)), k
         assert np.allclose(abs(normal_s @ normal), 1.0, atol=1e-9), k
+
+
+@pytest.mark.slow
+@pytest.mark.mpi
+def test_split_bridge_per_ventricle(_reference_root):
+    """`split_bridge` cuts one ventricle as `split_bridges` does: the LV parts equal, and the RV
+    bridge cells are the RV cut's cells that the LV cut does not overwrite."""
+    from cardiac_coordinates.bridges import split_bridge
+    from cardiac_coordinates.transmural import ridge_laplace
+
+    comm = MPI.COMM_WORLD
+    case = COBIVECOX_CASES[0]
+    _, (mesh, ffun, markers) = _case(_reference_root, case, comm)
+    V, b, s, ax, br = _pipeline(mesh, ffun, markers)
+    sept = ridge_laplace(V, ffun, b, s, "cobivecox").x.array > 0.5
+    one = {
+        k: split_bridge(V, ffun, b, k, ax.long_axis, tv=s.tv.x.array, septal=sept)
+        for k in ("lv", "rv")
+    }
+    lv, rv = one["lv"], one["rv"]
+    assert np.array_equal(lv.cells, br.cell_label == 1)
+    assert np.array_equal(lv.boundary_dofs["bridge"], br.boundary_dofs["lv_bridge"])
+    assert np.array_equal(lv.boundary_dofs["cells"], br.boundary_dofs["lv_cells"])
+    assert np.array_equal(rv.cells & ~lv.cells, br.cell_label == 2)
+    assert np.array_equal(
+        np.setdiff1d(rv.boundary_dofs["bridge"], lv.boundary_dofs["bridge"]),
+        br.boundary_dofs["rv_bridge"],
+    )
+    for k in ("mv", "av"):
+        assert np.array_equal(lv.valve_centres[k], br.valve_centres[k])
+        assert np.array_equal(lv.valve_normals[k], br.valve_normals[k])
+    for k in ("lv_1", "lv_2"):
+        assert all(np.array_equal(a, c) for a, c in zip(lv.planes[k], br.planes[k], strict=True))
+    with pytest.raises(ValueError, match="ventricle must be"):
+        split_bridge(V, ffun, b, "la", ax.long_axis)

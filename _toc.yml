@@ -9,12 +9,14 @@ parts:
     - file: demos/flat_base.py
     - file: demos/cobivecox_patient.py
     - file: demos/ukb_mean.py
+    - file: demos/uvc_ukb.py
 
   - caption: Documentation
     chapters:
     - file: docs/index.md
     - file: docs/method.md
     - file: docs/differences.md
+    - file: docs/uvc.md
     - file: docs/regions.md
     - file: docs/reference.md
 

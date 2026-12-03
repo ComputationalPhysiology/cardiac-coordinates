@@ -16,3 +16,12 @@ Please cite:
 
 Files ported from fenicsx-ldrb or cardiac-geometriesx (MIT, Computational Physiology at Simula
 Research Laboratory) say so in a header comment.
+
+Files ported from Cobiveco's MATLAB class @uvc ("Universal Ventricular Coordinates (according to
+Bayer 2018)"), Copyright (c) 2021 Steffen Schuler, KIT, licensed under Apache-2.0, say so in a
+header comment and are changed (ported to Python/dolfinx):
+
+- src/cardiac_coordinates/uvc/split.py (computeTransventricular.m, splitMesh.m)
+- src/cardiac_coordinates/uvc/transmural.py (computeTransmural.m)
+- src/cardiac_coordinates/uvc/apicobasal.py (computeApicobasal.m)
+- src/cardiac_coordinates/uvc/rotational.py (computeRotational.m)
