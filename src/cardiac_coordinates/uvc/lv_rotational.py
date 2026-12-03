@@ -12,18 +12,23 @@ no paper or code, docs/differences.md).
    is the side of ``CHIRALITY * cross(a₀, base-to-apex)``. `CHIRALITY` was fixed against BiV UVC's
    φ (> 0 anterior) on the pinned meshes (tests/uvc/test_lv_rotational.py,
    ``test_chirality_on_biv``: this rule with the BiV septum centre as anchor gives the sign of BiV
-   UVC's φ on the LV vertices with |φ| in (0.3, 2.8)): biv_fine 2168/2285 = 0.9488, ukb_mean_3mm
-   (pinned) 3807/3975 = 0.9577 (with the opposite sign 0.05 and 0.04; the rest is where the
+   UVC's φ on the LV vertices with |φ| in (0.3, 2.8)): biv_fine 2158/2285 = 0.9444, ukb_mean_3mm
+   (pinned) 3803/3975 = 0.9567 (with the opposite sign 0.06 and 0.04; the rest is where the
    plain angle and BiV's Laplace angle part, near the apex on biv_fine and the base on UKB).
    ``anterior_point`` overrides the sign. `sign_check`: the AV centre must have φ > 0 when the
    RV-facing surfaces and the AV are both present (one warning if not).
-3. **The centreline** (`centreline`): `N_LEVELS` equal bins of z in [0, 1]; each LV endocardial
-   facet goes to the bin of its mean z (a facet with a vertex at z > 1, on a bridge, to none: a
-   facet that only touches the bridge would put a sliver of the missing sector into a top bin),
-   and a bin's centre is the area-weighted centre of its facets, at the bin's area-weighted mean
-   z (exact sums). Above the last bin whose facets cover every angle around the straight long
-   axis (no gap wider than `MAX_GAP_DEG`; a bridge leaves only part of the ring in the top bins)
-   the centre is held at that bin's. Linear in z between the centres, constant outside.
+3. **The centreline** (`centreline`): N equal bins of z in [0, 1], adaptive (controller ruling,
+   2026-12-03, on spec §5.4 step 1, which fixes N = 20): N = min(`N_LEVELS`, floor(L / (2 h))),
+   at least `MIN_LEVELS`, with L the extent of the LV endocardium along the straight long axis
+   and h the mean edge length, so that a bin is not narrower than the mesh (narrower bins hold a
+   sparse, ragged piece of the ring whose centre is off the axis by a fraction of h, and the
+   tangents tilt with it); each LV endocardial facet goes to the bin of its mean z (a facet with
+   a vertex at z > 1, on a bridge, to none: a facet that only touches the bridge would put a
+   sliver of the missing sector into a top bin), and a bin's centre is the area-weighted centre
+   of its facets, at the bin's area-weighted mean z (exact sums). Above the last bin whose
+   facets cover every angle around the straight long axis (no gap wider than `MAX_GAP_DEG`; a
+   bridge leaves only part of the ring in the top bins) the centre is held at that bin's. Linear
+   in z between the centres, constant outside.
 4. **φ** (`phi_lv`): with the tangent t(z) (apex to base) and the anchor a(z) (a₀ projected onto
    the plane normal to t), d = x − c(z) projected likewise, φ = atan2(sign · (a × d) · t, a · d)
    in (−π, π]. A vertex within `ON_AXIS` mean edge lengths of the centreline takes the circular
@@ -42,6 +47,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 
@@ -54,6 +61,7 @@ __all__ = [
     "CHIRALITY",
     "FIXED_TILT_DEG",
     "MAX_GAP_DEG",
+    "MIN_LEVELS",
     "N_LEVELS",
     "ON_AXIS",
     "Anchor",
@@ -68,8 +76,10 @@ logger = logging.getLogger("cardiac_coordinates")
 
 #: the fixed anchor takes global y when global x is within this angle (degrees) of the long axis
 FIXED_TILT_DEG = 25.0
-#: the number of equal z bins of the centreline
+#: the most equal z bins of the centreline (fewer on a coarse mesh, see `centreline`)
 N_LEVELS = 20
+#: the fewest z bins of the centreline
+MIN_LEVELS = 3
 #: a bin covers every angle around the long axis when no gap between its facets is wider (degrees)
 MAX_GAP_DEG = 60.0
 #: on the axis or the centreline: within this many mean edge lengths
@@ -252,11 +262,12 @@ def phi_anchor(
 @dataclass
 class Centreline:
     """The centreline of the LV cavity: ``z`` (k,) increasing, ``centres`` (k, 3), ``tangents``
-    (k, 3) unit, apex to base."""
+    (k, 3) unit, apex to base; ``n_levels``, the number of z bins used (k of them hold facets)."""
 
     z: np.ndarray
     centres: np.ndarray
     tangents: np.ndarray
+    n_levels: int
 
     def at(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Centres and unit tangents at the given z, (n, 3) each: linear in z between the
@@ -267,10 +278,11 @@ class Centreline:
         return c, t / np.linalg.norm(t, axis=1)[:, None]
 
 
-def _max_gaps(levels: np.ndarray, angles: np.ndarray) -> np.ndarray:
-    """The widest angular gap (radians) between the facets of each level; 2π for an empty one."""
-    out = np.full(N_LEVELS, 2 * np.pi)
-    for k in range(N_LEVELS):
+def _max_gaps(levels: np.ndarray, angles: np.ndarray, n: int) -> np.ndarray:
+    """The widest angular gap (radians) between the facets of each of the ``n`` levels; 2π for
+    an empty one."""
+    out = np.full(n, 2 * np.pi)
+    for k in range(n):
         a = np.sort(angles[levels == k])
         if a.size:
             out[k] = np.diff(np.concatenate([a, [a[0] + 2 * np.pi]])).max()
@@ -285,7 +297,8 @@ def centreline(
     long_axis: np.ndarray,
 ) -> Centreline:
     """The centreline of the LV cavity (module docstring, step 3) from the LV_ENDO facets and z
-    (a P1 function on ``V``, its ghosts up to date). The tangent of a level is the difference of
+    (a P1 function on ``V``, its ghosts up to date), with the adaptive number of bins of the
+    module docstring (``Centreline.n_levels``). The tangent of a level is the difference of
     its neighbouring centres (one-sided at the ends), normalised and oriented apex to base;
     ``-long_axis`` where that difference vanishes (as above the held level). Collective; the
     same centreline on every rank for the same z.
@@ -300,15 +313,21 @@ def centreline(
     axis = _unit(long_axis)
     h = mean_edge_length(mesh)
     dofs, x, area = _facet_geometry(V, _owned_facets(mesh, ffun, [b.lv_endo]))
+    # the extent of the endocardium along the axis (max and min are exact on any partition)
+    s = x.reshape(-1, 3) @ axis
+    length = comm.allreduce(float(s.max(initial=-np.inf)), op=MPI.MAX) - comm.allreduce(
+        float(s.min(initial=np.inf)), op=MPI.MIN
+    )
+    n = max(MIN_LEVELS, min(N_LEVELS, int(math.floor(length / (2.0 * h)))))
     zd = np.asarray(z.x.array)[dofs]
     zf = zd.mean(axis=1)
     keep = np.all(zd <= 1.0, axis=1)  # a vertex with z > 1: on a valve bridge
     dofs, x, area, zf = dofs[keep], x[keep], area[keep], zf[keep]
-    level = np.clip(np.floor(zf * N_LEVELS), 0, N_LEVELS - 1).astype(int)
+    level = np.clip(np.floor(zf * n), 0, n - 1).astype(int)
     mid = x.mean(axis=1)
-    rows = np.zeros((zf.size, N_LEVELS, 5))
+    rows = np.zeros((zf.size, n, 5))
     rows[np.arange(zf.size), level] = np.column_stack([area, area[:, None] * mid, area * zf])
-    sums = exact_sum(comm, rows.reshape(zf.size, N_LEVELS * 5)).reshape(N_LEVELS, 5)
+    sums = exact_sum(comm, rows.reshape(zf.size, n * 5)).reshape(n, 5)
     present = sums[:, 0] > 0
     if not present.any():
         raise ValueError("no LV endocardial facet lies off the valve bridge (z <= 1)")
@@ -318,7 +337,7 @@ def centreline(
     e2 = np.cross(axis, e1)
     r = mid - centre
     angles = gather(comm, np.arctan2(r @ e2, r @ e1))
-    full = present & (_max_gaps(gather(comm, level), angles) <= math.radians(MAX_GAP_DEG))
+    full = present & (_max_gaps(gather(comm, level), angles, n) <= math.radians(MAX_GAP_DEG))
     centres = sums[:, 1:4] / np.where(present, sums[:, 0], 1.0)[:, None]
     zc = sums[:, 4] / np.where(present, sums[:, 0], 1.0)
     if full.any():
@@ -335,7 +354,7 @@ def centreline(
         (norm > ON_AXIS * h)[:, None], diff / np.maximum(norm, 1e-300)[:, None], -axis
     )
     tangents[tangents @ axis > 0] *= -1.0  # apex to base
-    return Centreline(z=zc, centres=centres, tangents=tangents)
+    return Centreline(z=zc, centres=centres, tangents=tangents, n_levels=n)
 
 
 def _plain_angle(

@@ -108,15 +108,16 @@ def test_phi_lv_ellipsoid_fixed(lv_ellipsoid, lv_ellipsoid_serial, caplog):
     err = np.abs(_wrap(p - ref))[away]
     assert MPI.COMM_WORLD.allreduce(int(away.sum())) > 50
     # the tolerance scales with h (spec §6): the band centres are off the axis by a fraction of
-    # h, which tilts the angle by up to about h / r; on this coarse mesh (h = 2.2, endocardial
-    # radius 7) the brief's 0.05 rad holds for the median only (measured max 0.40 rad at r = 4.7,
-    # max err * r / h = 0.85, median 0.023)
+    # h, which tilts the angle by about that over r. Measured with the adaptive bins (4 here,
+    # h = 2.2): max 0.106 rad at r = 2.3 (just above h, next to the apex), median 0.0065, max
+    # err * r / h = 0.125; the brief's 0.05 rad holds from r > 2 h on (max 0.035)
     ratio = MPI.COMM_WORLD.allreduce(float((err * radius[away] / h).max(initial=0.0)), op=MPI.MAX)
     errs = gather(MPI.COMM_WORLD, err)
     print(
         f"\nphi vs analytic: max {errs.max():.4f}, median {np.median(errs):.4f}, ratio {ratio:.3f}"
     )
-    assert ratio < 1.0
+    assert ratio < 0.25
+    assert errs[gather(MPI.COMM_WORLD, radius[away]) > 2 * h].max() < 0.05
     assert np.median(errs) < 0.05
     # both sides of ±π are present and wrap correctly
     near_pi = away & (np.abs(ref) > np.pi - 0.3)
@@ -171,7 +172,8 @@ def test_centreline_gap_rule(lv_ellipsoid):
     # without the change: every centre within h of the axis
     assert line0.z.size == line0.centres.shape[0] == line0.tangents.shape[0]
     assert np.all(np.diff(line0.z) > 0)
-    assert 10 <= line0.z.size <= N_LEVELS
+    assert line0.n_levels == 4  # floor(L / (2 h)) = floor(22 / 4.5) on this mesh
+    assert line0.z.size == line0.n_levels <= N_LEVELS
     off = line0.centres - centre
     off -= np.outer(off @ axis, axis)
     assert np.linalg.norm(off, axis=1).max() < h
@@ -188,11 +190,11 @@ def test_centreline_gap_rule(lv_ellipsoid):
     # from the last full bin on are equal
     held = np.flatnonzero(np.all(line.centres == line.centres[-1], axis=1))
     assert np.array_equal(held, np.arange(held[0], line.z.size))
-    assert held.size >= 3
+    assert held.size >= 2
     top = held[0]  # the last full bin
     assert line.centres[top][0] < -2.0 + h  # it lies at or below x = -2 (within a band)
-    # its centre is the unchanged one: the bins up to it saw no change
-    np.testing.assert_array_equal(line.centres[: top + 1], line0.centres[: top + 1])
+    # the bins below it saw no change
+    np.testing.assert_array_equal(line.centres[:top], line0.centres[:top])
     # the held tangents are the long axis (no difference between equal centres)
     np.testing.assert_array_equal(
         line.tangents[top + 1 :], np.broadcast_to(-axis, line.tangents[top + 1 :].shape)
@@ -235,7 +237,7 @@ def test_phi_anchor_chain(ukb_lv_3mm, caplog):
     _, z = _z(V, ffun, b, axis)
     line = centreline(V, ffun, b, z, axis)
     check = sign_check(a_rv, line, b, V, ffun)
-    print(f"\nUKB LV: phi at the AV centre {check['phi_av']:.3f}")
+    print(f"\nUKB LV: phi at the AV centre {check['phi_av']:.3f}, {line.n_levels} levels")
     assert check["phi_av"] > 0 and check["ok"]
     assert a_rv.info["phi_sign_check"] == check
     phi = phi_lv(V, z, line, a_rv)
@@ -294,11 +296,11 @@ def test_chirality_on_biv(name, request):
         print(f"mean BiV phi within 20 of the AV centre: {s_near / n_near:.3f} ({n_near})")
         assert n_near > 20 and s_near > 0
     assert total > 100
-    # CHIRALITY = +1: measured 2168/2285 = 0.9488 (biv_fine) and 3807/3975 = 0.9577 (ukb_mean_3mm);
-    # -1 would give 0.05 and 0.04. The rest differ by definition, not by side: BiV φ is a Laplace
+    # CHIRALITY = +1: measured 2158/2285 = 0.9444 (biv_fine) and 3803/3975 = 0.9567 (ukb_mean_3mm);
+    # -1 would give 0.06 and 0.04. The rest differ by definition, not by side: BiV φ is a Laplace
     # angle, this a plain one; they part near the apex on biv_fine (z < 0.4, |φ| near π) and near
     # the base on UKB (z > 0.9, φ near 0). The brief's 0.95 was an estimate (biv_fine misses it
-    # by 0.001), so the bound is 0.9, which still tells the two sides apart by far.
+    # by 0.006), so the bound is 0.9, which still tells the two sides apart by far.
     assert fraction > 0.9
 
 
@@ -316,7 +318,9 @@ def test_on_axis_vertex_takes_the_neighbours_mean(lv_ellipsoid, lv_ellipsoid_ser
         v0 = int(np.argmin(np.linalg.norm(x - [-8.0, 3.0, 3.0], axis=1)))
         # a straight line along global z through the vertex v0
         tz = np.array([[0.0, 0.0, 1.0]] * 2)
-        line = Centreline(z=np.array([0.0, 1.0]), centres=np.array([x[v0], x[v0]]), tangents=tz)
+        line = Centreline(
+            z=np.array([0.0, 1.0]), centres=np.array([x[v0], x[v0]]), tangents=tz, n_levels=1
+        )
         phi = _by_canon(V, phi_lv(V, z, line, anchor).x.array)
         out.append((v0, x, phi, _by_canon(V, z.x.array), V))
     v0, x, phi, zc, Vs = out[1]
