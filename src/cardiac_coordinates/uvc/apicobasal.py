@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import dolfinx
 import numpy as np
@@ -76,7 +76,16 @@ from . import geodesic
 from .inputs import LVBoundaries, UVCBoundaries, cobiveco_tags
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
-__all__ = ["APEX_BAND", "APEX_FAR", "APEX_VERTEX_TOL", "PAD", "apex_point", "lv_apex_point", "z"]
+__all__ = [
+    "APEX_BAND",
+    "APEX_FAR",
+    "APEX_VERTEX_TOL",
+    "PAD",
+    "apex_point",
+    "lv_apex_point",
+    "z",
+    "z_lv",
+]
 
 logger = logging.getLogger("cardiac_coordinates")
 
@@ -292,42 +301,38 @@ class _Apicobasal:
     base_dofs: np.ndarray
     epi_apex: np.ndarray
     lv_apex: np.ndarray
-    rv_apex: np.ndarray
+    rv_apex: np.ndarray | None
     path_points: np.ndarray
     path_laplace: np.ndarray
     path_distance: np.ndarray
     table: tuple[np.ndarray, np.ndarray]
 
 
-def _apicobasal(
+def _apicobasal_with(
     V: dolfinx.fem.FunctionSpace,
     ffun: dolfinx.mesh.MeshTags,
-    b: UVCBoundaries,
-    split: Split,
+    b: UVCBoundaries | LVBoundaries,
     apex: np.ndarray,
-    septum_facets: np.ndarray | None,
+    vertices: Callable[..., tuple[np.ndarray, list[np.ndarray], bool | None]],
     petsc_options: dict | None,
     info: dict[str, Any] | None,
     fronts: str = "single",
     base_mask: np.ndarray | None = None,
 ) -> _Apicobasal:
+    """The steps of the module docstring. ``vertices(canon, epi, h)`` (collective, the same on
+    every rank) gives step 1: the epicardial apex point, the endocardial vertices whose lines
+    from it make the apex nodes, and whether a vertex at the apex was skipped (``None``: no
+    such notion); ``epi``: bool per local dof, the EPI vertices off the base."""
     mesh = V.mesh
     comm = mesh.comm
     canon = canonical_ids(V)
     x = dof_coordinates(V)
-    nd = num_dofs(V)
-    sept = np.empty(0, np.int32) if septum_facets is None else septum_facets
     if base_mask is None:
         base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
         base = _facet_mask(V, _owned_facets(mesh, ffun, base_tags))
     else:
         base = np.asarray(base_mask, dtype=bool)
     epi = _facet_mask(V, _owned_facets(mesh, ffun, [b.epi])) & ~base
-    lv_d, _, fw_d = _dirichlet_dofs(V, ffun, b, sept)
-    lv_endo = np.zeros(nd, bool)
-    lv_endo[lv_d] = True
-    fw = np.zeros(nd, bool)
-    fw[fw_d] = True
     if comm.allreduce(int(np.sum(base[: V.dofmap.index_map.size_local]))) == 0:
         raise ValueError("UVC apicobasal: no vertex on the base")
 
@@ -344,12 +349,12 @@ def _apicobasal(
             )
         if info is not None:
             info["apex_far_from_surface"] = to_surface
-    epi_apex, lv_apex, rv_apex, excluded = _apex_vertices(
-        V, canon, epi, lv_endo, fw, split, apex, h
-    )
+    epi_apex, endo, excluded = vertices(canon, epi, h)
 
     # 2. apex nodes, 3. Laplace 0 on them, 1 on the base
-    band = _apex_nodes(x, epi_apex, lv_apex, h) | _apex_nodes(x, epi_apex, rv_apex, h)
+    band = np.zeros(x.shape[0], bool)
+    for e in endo:
+        band |= _apex_nodes(x, epi_apex, e, h)
     overlap = comm.allreduce(int(np.sum((band & base)[: V.dofmap.index_map.size_local])))
     if overlap:
         msg = f"{overlap} base vertices lie in the apex band; they stay on the base (z = 1)"
@@ -417,7 +422,8 @@ def _apicobasal(
     out.x.array[:] = np.interp(lap.x.array, *table)
     if info is not None:
         info["apex_epi"] = [float(v) for v in epi_apex]
-        info["apex_vertex_excluded"] = excluded
+        if excluded is not None:
+            info["apex_vertex_excluded"] = excluded
         info["apex_nodes"] = int(comm.allreduce(int(np.sum(band[: V.dofmap.index_map.size_local]))))
         info["geodesic_length"] = length
         info["geodesic_points"] = int(pts.shape[0])
@@ -427,13 +433,43 @@ def _apicobasal(
         apex_dofs=apex_dofs,
         base_dofs=base_dofs,
         epi_apex=epi_apex,
-        lv_apex=lv_apex,
-        rv_apex=rv_apex,
+        lv_apex=endo[0],
+        rv_apex=endo[1] if len(endo) > 1 else None,
         path_points=pts,
         path_laplace=lap_path,
         path_distance=dist,
         table=table,
     )
+
+
+def _apicobasal(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: UVCBoundaries,
+    split: Split,
+    apex: np.ndarray,
+    septum_facets: np.ndarray | None,
+    petsc_options: dict | None,
+    info: dict[str, Any] | None,
+    fronts: str = "single",
+    base_mask: np.ndarray | None = None,
+) -> _Apicobasal:
+    """`_apicobasal_with` for the BiV mesh: the apex vertices of `_apex_vertices`."""
+    sept = np.empty(0, np.int32) if septum_facets is None else septum_facets
+    nd = num_dofs(V)
+
+    def vertices(canon, epi, h):
+        lv_d, _, fw_d = _dirichlet_dofs(V, ffun, b, sept)
+        lv_endo = np.zeros(nd, bool)
+        lv_endo[lv_d] = True
+        fw = np.zeros(nd, bool)
+        fw[fw_d] = True
+        epi_apex, lv_apex, rv_apex, excluded = _apex_vertices(
+            V, canon, epi, lv_endo, fw, split, np.asarray(apex, dtype=float).reshape(3), h
+        )
+        return epi_apex, [lv_apex, rv_apex], excluded
+
+    return _apicobasal_with(V, ffun, b, apex, vertices, petsc_options, info, fronts, base_mask)
 
 
 def z(
@@ -477,4 +513,45 @@ def z(
         rank).
     """
     r = _apicobasal(V, ffun, b, split, apex, septum_facets, petsc_options, info, fronts, base)
+    return r.z, r.laplace
+
+
+def z_lv(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: LVBoundaries,
+    apex: np.ndarray,
+    petsc_options: dict | None = None,
+    info: dict[str, Any] | None = None,
+    *,
+    fronts: str = "single",
+    base: np.ndarray | None = None,
+) -> tuple[dolfinx.fem.Function, dolfinx.fem.Function]:
+    """z of an LV-only mesh and its Laplace solution, as `z` (module docstring) with one
+    endocardium: the epicardial apex point is the EPI vertex nearest ``apex`` (`lv_apex_point`
+    gives a vertex, so itself; no exclusion, no RV), the apex nodes are the band around the one
+    line from it to the nearest LV_ENDO vertex. The geodesic and the reparametrisation are those
+    of `z`. ``V``: the P1 space of the whole mesh. ``base``: as in `z`, default the BASE and
+    valve facets. Collective.
+
+    ``info`` (if given) gets the keys of `z` except ``"apex_vertex_excluded"``: ``"apex_epi"``,
+    ``"apex_nodes"``, ``"geodesic_length"``, ``"geodesic_points"`` and the fallbacks.
+
+    Raises
+    ------
+    ValueError
+        When the base, the epicardium or the LV endocardium has no vertex, or the apex point
+        cannot be reached from the base on the surface (on every rank).
+    """
+    nd = num_dofs(V)
+
+    def vertices(canon, epi, h):
+        lv_endo = _facet_mask(V, _owned_facets(V.mesh, ffun, [b.lv_endo]))
+        assert lv_endo.shape[0] == nd
+        epi_apex = _nearest_of(
+            V, canon, epi, np.asarray(apex, dtype=float).reshape(3), "epicardium"
+        )
+        return epi_apex, [_nearest_of(V, canon, lv_endo, epi_apex, "LV endocardium")], None
+
+    r = _apicobasal_with(V, ffun, b, apex, vertices, petsc_options, info, fronts, base)
     return r.z, r.laplace

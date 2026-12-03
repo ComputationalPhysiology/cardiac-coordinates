@@ -1,4 +1,4 @@
-"""LV-only long axis and apex (`bridges.lv_long_axis` flat base, `apicobasal.lv_apex_point`)."""
+"""LV-only long axis, apex and z (`bridges.lv_long_axis`, `apicobasal.lv_apex_point`, `z_lv`)."""
 
 from mpi4py import MPI
 
@@ -6,16 +6,16 @@ import dolfinx
 import numpy as np
 import pytest
 
-from cardiac_coordinates.parallel import gather
-from cardiac_coordinates.uvc.apicobasal import lv_apex_point
+from cardiac_coordinates.parallel import canonical_ids, dof_coordinates, gather, mean_edge_length
+from cardiac_coordinates.uvc.apicobasal import lv_apex_point, z_lv
 from cardiac_coordinates.uvc.bridges import lv_long_axis
 from cardiac_coordinates.uvc.inputs import lv_boundaries
 
 
-def _setup(fixture):
+def _setup(fixture, names={"lv_endo": "ENDO"}):
     mesh, ffun, markers = fixture
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
-    b = lv_boundaries(markers, {"lv_endo": "ENDO"})
+    b = lv_boundaries(markers, names)
     return V, ffun, b
 
 
@@ -88,3 +88,71 @@ def test_lv_apex_point_ukb(ukb_lv_3mm):
     centre = np.vstack([_facet_points(V, ffun, t) for t in (b.mv, b.av)]).mean(axis=0)
     endo = _facet_points(V, ffun, b.lv_endo)
     assert (p - centre) @ axis > ((endo - centre) @ axis).max()
+
+
+# 1 vs 2 and 3 ranks by canonical id: as tests/uvc/test_apicobasal.py (geodesic bit-identical,
+# only the Laplace solve differs by the Krylov tolerance)
+Z_TOL = 1e-7
+
+
+def _z_lv(fixture, names={"lv_endo": "ENDO"}):
+    V, ffun, b = _setup(fixture, names)
+    apex = lv_apex_point(V, ffun, b, lv_long_axis(V, ffun, b.cobiveco()))
+    info: dict = {}
+    z, lap = z_lv(V, ffun, b, apex, info=info)
+    return V, ffun, b, apex, z, lap, info
+
+
+def _by_canon(V, values):
+    n = V.dofmap.index_map.size_local
+    canon = gather(V.mesh.comm, canonical_ids(V)[:n])
+    vals = gather(V.mesh.comm, np.asarray(values)[:n])
+    return vals[np.argsort(canon)]
+
+
+@pytest.mark.mpi
+def test_z_lv_ellipsoid(lv_ellipsoid, lv_ellipsoid_serial):
+    from scipy.stats import spearmanr
+
+    V, ffun, b, apex, z, lap, info = _z_lv(lv_ellipsoid)
+    comm = V.mesh.comm
+    n = V.dofmap.index_map.size_local
+    x = dof_coordinates(V)[:n]
+    zv = z.x.array[:n]
+    assert comm.allreduce(float(zv.min()), op=MPI.MIN) >= 0.0
+    assert comm.allreduce(float(zv.max()), op=MPI.MAX) <= 1.0
+    # 1 on BASE (x = 5 plane), 0 at the apex nodes (the Laplace solution is 0 there)
+    base = x[:, 0] > 5.0 - 1e-9
+    assert comm.allreduce(int(base.sum())) > 0
+    assert np.all(zv[base] == 1.0)
+    assert comm.allreduce(int(np.sum(zv == 0.0))) >= info["apex_nodes"] > 0
+    # along the epicardium (|y| < h) z increases with x
+    h = mean_edge_length(V.mesh)
+    epi_pts = _facet_points(V, ffun, b.epi)
+    ids = np.flatnonzero(np.abs(x[:, 1]) < h)
+    xe = gather(comm, x[ids])
+    ze = gather(comm, zv[ids])
+    on_epi = np.any(np.all(np.isclose(xe[:, None], epi_pts[None], atol=1e-9), axis=2), axis=1)
+    assert on_epi.sum() > 10
+    assert spearmanr(xe[on_epi, 0], ze[on_epi])[0] > 0.99
+    # distributed vs serial
+    Vs, _, _, apex_s, zs, _, _ = _z_lv(lv_ellipsoid_serial)
+    assert np.array_equal(apex, apex_s)
+    d = np.abs(_by_canon(V, z.x.array) - _by_canon(Vs, zs.x.array))
+    assert d.max() < Z_TOL, d.max()
+
+
+@pytest.mark.mpi
+def test_z_lv_info(lv_ellipsoid):
+    V, ffun, b, apex, z, lap, info = _z_lv(lv_ellipsoid)
+    assert info["apex_epi"] == [float(v) for v in apex]
+    assert info["apex_nodes"] > 0
+    assert info["geodesic_length"] > 0.0
+
+
+@pytest.mark.slow
+def test_z_lv_ukb(ukb_lv_3mm):
+    V, ffun, b, apex, z, lap, info = _z_lv(ukb_lv_3mm, {"lv_endo": "LV_ENDO"})
+    v = z.x.array[: V.dofmap.index_map.size_local]
+    assert np.all(np.isfinite(v))
+    assert v.min() >= 0.0 and v.max() <= 1.0
