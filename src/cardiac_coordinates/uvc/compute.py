@@ -335,7 +335,8 @@ def compute(
 
         On an LV-only mesh ``laplace`` holds ``z`` only, ``nu`` is -1, ``septum_facets`` is
         empty, and ``info`` has, besides ``geometry``, the bridge entries, ``base_from_valves``,
-        ``apex_method``, ``apex`` and the entries of `apicobasal.z_lv`:
+        ``apex_method``, ``apex``, ``rho_clipped`` (as BiV, `transmural.rho_lv`) and the entries
+        of `apicobasal.z_lv`:
         ``untagged_boundary_facets`` (the boundary facets without any of the markers),
         ``phi_anchor`` (`lv_rotational.Anchor.info`: ``clue``, ``direction``, ``sign``,
         ``sign_rule``, ..., and ``phi_sign_check`` when the markers' RV septum anchors φ and
@@ -575,7 +576,7 @@ def _compute_lv(
     base = _bridge_base(V, ffun, b, list(brs.values())) if brs else None
     apex_used = lv_apex_point(V, ffun, b, long_axis, apex_p, info)
     z_f, z_laplace = z_lv(V, ffun, b, apex_used, petsc_options, info, fronts=z_fronts, base=base)
-    rho_f = rho_lv(V, ffun, b, petsc_options)
+    rho_f = rho_lv(V, ffun, b, petsc_options, info)
     # the bridge's z and ρ (its ρ with the ventricle's on the ring, as BiV); the centreline then
     # sees the ventricle only (it leaves out the facets with z > 1)
     rho_vent = rho_f.x.array.copy()

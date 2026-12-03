@@ -22,6 +22,10 @@ submesh for a vertex outside it).
 
 from __future__ import annotations
 
+from typing import Any
+
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 
@@ -95,6 +99,7 @@ def rho_lv(
     ffun: dolfinx.mesh.MeshTags,
     b: LVBoundaries,
     petsc_options: dict | None = None,
+    info: dict[str, Any] | None = None,
 ) -> dolfinx.fem.Function:
     """ρ of an LV-only mesh as a P1 function (owned and ghost values): a Laplace solution on the
     whole mesh, 0 on the LV endocardium, 1 on the epicardium and on the surfaces that faced the
@@ -104,7 +109,9 @@ def rho_lv(
     At a rim vertex the lowest class wins as in `split._dirichlet_dofs` (base and valves 1 <
     epicardium 2 < LV endocardium 3 < RV-facing surfaces 6): a vertex on the base is free, on the
     epicardium and the endocardium it is 1, on the endocardium and an RV-facing surface it is 0.
-    Collective.
+
+    ``info`` (if given) gets ``"rho_clipped"``: the largest change the clip made (the maximum over
+    all ranks; 0 when the solution is in [0, 1]), as `compute` records it for BiV ρ. Collective.
     """
     mesh = V.mesh
     base_tags = ([b.base] if b.base is not None else []) + list(b.valves.values())
@@ -121,4 +128,7 @@ def rho_lv(
     )
     out = dolfinx.fem.Function(V, name="rho")
     out.x.array[:] = np.clip(u.x.array, 0.0, 1.0)
+    if info is not None:
+        change = float(np.max(np.abs(u.x.array - out.x.array), initial=0.0))
+        info["rho_clipped"] = float(mesh.comm.allreduce(change, op=MPI.MAX))
     return out
