@@ -30,28 +30,25 @@ outdir = Path("uvc_ukb")
 # [UVC](/docs/uvc.md#ukb-mean-shape-char_length-at-most-35-mm)).
 #
 # ```{note}
-# The loop meshes the atlas again when a valve bridge could not be cut. `uvc.compute` does not
-# raise then: it warns, records the reason in `info["bridge_fallback"]` and keeps that bridge's
-# valves in the base. The cut's start search fails on about one 3 mm mesh in seven, as gmsh does
-# not mesh the atlas identically on every run; the demo wants both bridges to show them.
+# gmsh does not mesh the atlas identically on every run. On some meshes the start search of the
+# valve bridge cut, ported from the CobivecoX authors' code with its tolerances, finds no vertex
+# close enough to a start point at the mitral valve. The cut then uses a documented fallback for
+# that path, logs a warning and records it in `info["bridges"]["lv"]["start_fallbacks"]`. Should
+# a cut still fail, `uvc.compute` does not raise: it warns, records the reason in
+# `info["bridge_fallback"]` and keeps that bridge's valves in the base.
 # ```
 
-ATTEMPTS = 3
-
-for attempt in range(1, ATTEMPTS + 1):
-    geo = cardiac_geometries.mesh.ukb(
-        outdir,
-        mode=-1,
-        case="ED",
-        char_length_max=3.0,
-        char_length_min=3.0,
-        create_fibers=False,
-        comm=comm,
-    )
-    coords = uvc.compute(geo.mesh, geo.ffun, geo.markers)
-    if "bridge_fallback" not in coords.info or attempt == ATTEMPTS:
-        break
-    print(f"attempt {attempt}: {coords.info['bridge_fallback']}; meshing again")
+geo = cardiac_geometries.mesh.ukb(
+    outdir,
+    mode=-1,
+    case="ED",
+    char_length_max=3.0,
+    char_length_min=3.0,
+    create_fibers=False,
+    comm=comm,
+)
+coords = uvc.compute(geo.mesh, geo.ffun, geo.markers)
+print("bridges built:", sorted(coords.info.get("bridges", {})))
 
 # The markers are those of the Cobiveco demos (`LV_ENDO`, `RV_ENDO`, `EPI` and the four valves; no
 # `BASE`). The RV septum has no marker here, so it is found from the Cobiveco ridge Laplace

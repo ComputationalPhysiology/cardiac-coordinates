@@ -127,7 +127,7 @@ base).
 | `rv_interface_points`, `rv_interface_plus`, `rv_interface_minus`, `rv_interface_lap2_distance` | the RV's ±π/2 sets; the largest distance, in mean edge lengths, from an RV interface vertex to the LV vertex whose second Laplace value gives its sign |
 | `rho_clipped` | the largest change made by clipping ρ to [0, 1] |
 | `base_from_valves` | True when every valve facet is the base (no bridge) |
-| `bridges`, `bridges_shared_vertices`, `bridge_fallback` | per bridge: its counts and clipping; the vertices on both bridges; per bridge whose cut failed: why (its valves are then the base) |
+| `bridges`, `bridges_shared_vertices`, `bridge_fallback` | per bridge: its counts and clipping, and `start_fallbacks`, the paths of its cut that took the fallback start search; the vertices on both bridges; per bridge whose cut failed: why (its valves are then the base) |
 
 ## Sources
 
@@ -392,9 +392,10 @@ states, continuity at the free-wall ring, robustness and rank independence (`tes
 
 ### LV bridge
 
-**The cut succeeded on all ten CobivecoX patients, on 17 of 20 fresh UKB mean shapes at 3 mm (BiV) and
-on 31 of 35 UKB LV-only meshes tried (15 at 3 and 5 mm, then 16 of 20 fresh ones at 3 mm). On every
-mesh it cut:**
+**The cut succeeded on all ten CobivecoX patients and on all 59 fresh UKB meshes at 3 mm tried with the
+start-search fallback (39 BiV, 20 LV-only; 2026-12-03).** The authors' start search alone failed on one
+of each (an MV start point, its new end 1.41 and 1.34 h away), and on 3 of 20 BiV and 4 of 20 LV-only
+meshes in an earlier sample (2026-12-02). **On every mesh it cut:**
 
 - **z** spans exactly [1, 1.25] in the bridge, with the ring values exact, and stays at most 1 (+1e-10)
   off the bridge.
@@ -403,8 +404,11 @@ mesh it cut:**
 - **The two cut faces** are told apart by a clear margin of distance to the septum on all but one
   patient.
 
-Where the cut fails (the start search finds no vertex near an MV start point, as on coarse UKB meshes),
-`compute` warns, records the reason in `info["bridge_fallback"]` and keeps the valve facets as the base.
+Where the authors' start search finds no vertex near a start point, the fallback start search of the
+CobivecoX cut chooses that path's ends (one warning per path, recorded in
+`info["bridges"]["lv"]["start_fallbacks"]`; [Differences](differences.md#cobivecox-without-base-ukb-meshes)).
+Where the cut still fails, `compute` warns, records the reason in `info["bridge_fallback"]` and keeps
+the valve facets as the base.
 
 | mesh | bridge vertices: cut, with collar | ring: septal / free wall / collar | mean distance to the septum, septal / free-wall face (mm) | AV vertices in the bridge: cut, with collar | free-wall ring: max z jump on an edge |
 |---|---|---|---|---|---|
