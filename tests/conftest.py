@@ -62,6 +62,34 @@ def biv_flat_serial(_biv_flat_geo):
 
 
 @pytest.fixture(scope="session")
+def _lv_ellipsoid_geo(tmp_path_factory):
+    from cardiac_geometries.mesh import lv_ellipsoid
+
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(tmp_path_factory.mktemp("lv_ellipsoid") if comm.rank == 0 else None, root=0)
+    geo = lv_ellipsoid(outdir, psize_ref=3, comm=comm)
+    return geo, outdir
+
+
+@pytest.fixture(scope="session")
+def lv_ellipsoid(_lv_ellipsoid_geo):
+    """LV ellipsoid (psize_ref 3; long axis x, apex at x = -20, base at x = 5): (mesh, ffun,
+    markers) with the facet markers ENDO, EPI, BASE."""
+    geo, _ = _lv_ellipsoid_geo
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def lv_ellipsoid_serial(_lv_ellipsoid_geo):
+    """The same mesh as `lv_ellipsoid`, whole on every rank (MPI.COMM_SELF)."""
+    from cardiac_geometries.geometry import Geometry
+
+    _, outdir = _lv_ellipsoid_geo
+    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
 def _biv_fine_geo(tmp_path_factory):
     from cardiac_geometries.mesh import biv_ellipsoid
 
