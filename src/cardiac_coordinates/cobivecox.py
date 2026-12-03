@@ -19,7 +19,11 @@ Call order of ``computeAllCobivecoX`` after the bridges are split off (`bridges.
    ``T_ab = grad tm x grad rtLaplace`` (normalised), trajectory distances give
    ``rt = 1 + (1 - d1/(d1 + d2))/2`` (``d1`` from class 1 along ``T_rt``, ``d2`` from class 2
    along ``-T_rt``) and ``ab = 1 + d3/(d3 + d4)/2`` (from classes 3 and 4 along ``+-T_ab``).
-   Neither is clipped (the reference reaches ``ab`` 1.62).
+   The ratios are clipped to [0, 1], so ``rt`` and ``ab`` stay in [1, 1.5] (not in the authors'
+   code; author's decision, 2026-12-03): next to the class where a distance is 0, its
+   discretisation error can flip its sign, and the ratio then leaves [0, 1] at a few vertices
+   (``ab`` up to 1.67 and ``rt`` down to 0.35 measured on fresh UKB meshes). The largest change is
+   recorded (``bridge_clipped``), and one above `BRIDGE_CLIPPED_WARN` is logged as a warning.
 2. Ventricles (``computeRotationalVentricles.m``, ``computeApicobasalVentricles.m``), on the
    cells that are no bridge cell: the transventricular Laplace solution and the septum again on
    these cells (``prepareSeptalSurface.m`` remeshes it), the ridge Laplace solution (0 on EPI,
@@ -40,6 +44,7 @@ partition-independent order.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from mpi4py import MPI
@@ -97,6 +102,12 @@ _BRIDGES = {
     "lv": (LV_BRIDGE, "av", "mv", 1.0),
     "rv": (RV_BRIDGE, "pv", "tv", -1.0),
 }
+
+#: a clipping of bridge ``rt`` or ``ab`` larger than this (10 % of [1, 1.5]) is logged as a warning:
+#: the discretisation error next to the classes stays below it (0.027 on the reference cases)
+BRIDGE_CLIPPED_WARN = 0.05
+
+logger = logging.getLogger("cardiac_coordinates")
 
 
 # --- helpers ----------------------------------------------------------------------------------
@@ -321,6 +332,7 @@ class _Bridge:
     ab: np.ndarray
     ab_laplace: np.ndarray
     rt_laplace: np.ndarray
+    clipped: dict[str, float]  # largest change of rt and ab by the clipping (all ranks)
 
 
 def _bridge(
@@ -353,10 +365,23 @@ def _bridge(
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(total != 0.0, a / total, 0.0)
 
-    rt = 1.0 + 0.5 * (1.0 - ratio(abl, d["ot"], d["it"], "rt"))
-    ab = 1.0 + 0.5 * ratio(rtl, d["fw"], d["sept"], "ab")
+    raw = {"rt": ratio(abl, d["ot"], d["it"], "rt"), "ab": ratio(rtl, d["fw"], d["sept"], "ab")}
+    clipped = {}
+    for k, r in raw.items():
+        c = np.clip(r, 0.0, 1.0)
+        # the change of rt or ab is half the change of the ratio
+        change = 0.5 * float(np.max(np.abs(r - c)[:ns], initial=0.0))
+        clipped[k] = float(comm.allreduce(change, op=MPI.MAX))
+        raw[k] = c
+    rt = 1.0 + 0.5 * (1.0 - raw["rt"])
+    ab = 1.0 + 0.5 * raw["ab"]
     return _Bridge(
-        sm=sm, rt=rt, ab=ab, ab_laplace=abl.x.array.copy(), rt_laplace=rtl.x.array.copy()
+        sm=sm,
+        rt=rt,
+        ab=ab,
+        ab_laplace=abl.x.array.copy(),
+        rt_laplace=rtl.x.array.copy(),
+        clipped=clipped,
     )
 
 
@@ -394,7 +419,8 @@ def cobivecox_coordinates(
     ``ab_lv_bridge``, ``rt_lv_bridge``, ``ab_rv_bridge``, ``rt_rv_bridge``; 0 outside their part).
     Conventions as the code: ventricles ``rt`` in [0, 1] (free wall [0, 2/3], septum [2/3, 1]) and
     ``ab`` in [0, 1]; bridges ``rt = 1 + (1 - ratio)/2`` (1.5 at the outflow valve, 1 at the inflow
-    valve) and ``ab = 1 + ratio/2`` (1 at the cut face away from the septum), not clipped.
+    valve) and ``ab = 1 + ratio/2`` (1 at the cut face away from the septum), the ratios clipped to
+    [0, 1] (see the module docstring).
     ``trajectory_petsc_options`` governs the trajectory-distance solves (default
     `solvers.default_trajectory_petsc_options`, a direct solve), ``petsc_options`` all others.
 
@@ -402,7 +428,9 @@ def cobivecox_coordinates(
     internal boundaries as local dof arrays: ``septal_dofs`` (the ventricles' septum),
     ``ridge_dofs`` (the ventricles' ridge) and ``cut_dofs`` (the cut faces, classes 3/4 of the
     bridges = 9/10 of the ventricles) and ``extrapolated_dofs`` (ventricle vertices without a
-    ventricle cell, see above).
+    ventricle cell, see above), and ``bridge_clipped``: per bridge (``lv``, ``rv``) the largest
+    change of ``rt`` and ``ab`` by the clipping to [1, 1.5], over all ranks (0 where nothing was
+    clipped).
     """
     missing = [k for k in ("mv", "av", "tv", "pv") if getattr(b, k) is None]
     if missing:
@@ -455,6 +483,15 @@ def cobivecox_coordinates(
         results[name] = _bridge(
             V, sm, transmural.tm, classes, petsc_options, trajectory_petsc_options, name
         )
+        large = {k: c for k, c in results[name].clipped.items() if c > BRIDGE_CLIPPED_WARN}
+        if large and comm.rank == 0:  # the same values on every rank: log once
+            logger.warning(
+                "%s bridge: clipping the trajectory-distance ratio to [0, 1] changed %s; the "
+                "distances are unreliable near this bridge's valves (often a coarse mesh); "
+                "see docs/differences.md",
+                name.upper(),
+                ", ".join(f"{k} by up to {c:.3g}" for k, c in large.items()),
+            )
 
     # --- ventricles: classes of the cut-face vertices (nearest input-surface vertex)
     # vertices of the ventricles' cut faces (all parts) that are not on the input surface
@@ -574,6 +611,7 @@ def cobivecox_coordinates(
             return _dofs(or_reduce(V, m))
 
         info.update(
+            bridge_clipped={name: dict(r.clipped) for name, r in results.items()},
             ab_extrapolation=ab_info,
             septal_dofs=up(sept_v),
             ridge_dofs=up(ridge_v),

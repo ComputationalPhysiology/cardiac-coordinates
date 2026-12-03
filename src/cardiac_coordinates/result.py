@@ -118,7 +118,7 @@ class Coordinates(CardiacCoordinates):
       mesh vertices (also on a higher-order mesh), with the names and conventions of the authors'
       ``result.vtu`` (``tv`` 0 LV, 1 RV; ``tm`` 0 epicardium and septum, 1 endocardium; ``ab`` 0
       apex, 1 base; ``rt`` in [0, 1] on the ventricles; for CobivecoX ``rt`` and ``ab`` from 1
-      to about 1.5 on the bridges, not clipped, see `cobivecox.cobivecox_coordinates`).
+      to 1.5 on the bridges, clipped to that range, see `cobivecox.cobivecox_coordinates`).
     - ``bridge``: CobivecoX only (else None): 0 ventricles, 1 LV bridge, 2 RV bridge.
     - ``laplace``: the raw Laplace solutions (P1): ``tv`` (0 LV_ENDO, 1 RV_ENDO), ``tm``
       (0 epicardium and septum, 1 endocardium), ``ridge`` (0 epicardium, 1 septum) on the whole
@@ -140,7 +140,9 @@ class Coordinates(CardiacCoordinates):
       floats, else None. ``bridge_fallbacks``: CobivecoX only (else None), the bridge paths whose
       ends came from the fallback start search because the authors' rule failed on this mesh
       (`bridges.Bridges.fallbacks`, a list of plain dicts; empty when the authors' rule worked
-      everywhere; see docs/differences.md).
+      everywhere; see docs/differences.md). ``bridge_clipped``: CobivecoX only (else None), per
+      bridge (``lv``, ``rv``) the largest change of ``rt`` and ``ab`` by their clipping to [1, 1.5]
+      (`cobivecox.cobivecox_coordinates`; 0 where nothing was clipped).
     - ``regions``: loaded tags cover the ghost cells as well (io4dolfinx's ``read_meshtags``),
       whereas `regions.regions` returns the owned cells only.
     """
@@ -330,6 +332,7 @@ def _compute(
     laplace = {"tv": septum.laplace, "tm": tr.laplace, "ridge": tr.ridge_laplace}
     bridge: dolfinx.fem.Function | None = None
     bridge_fallbacks: list[dict] | None = None
+    bridge_clipped: dict | None = None
     valve_centres: dict[str, np.ndarray] = {}
     if variant == "cobiveco":
         rot = rotational(V, ffun, b, septum, tr, axes, petsc_options, trajectory_petsc_options)
@@ -348,6 +351,7 @@ def _compute(
         laplace.update(extra)
         valve_centres = {k: np.asarray(v, dtype=float).copy() for k, v in br.valve_centres.items()}
         bridge_fallbacks = [dict(r) for r in br.fallbacks]
+        bridge_clipped = cinfo["bridge_clipped"]
         if info is not None:
             info["cobivecox"] = cinfo
     if info is not None:
@@ -389,6 +393,7 @@ def _compute(
             "fiber_methods": fiber_methods,
             "doste_apex": doste_apex,
             "bridge_fallbacks": bridge_fallbacks,
+            "bridge_clipped": bridge_clipped,
         },
         version=__version__,
     )

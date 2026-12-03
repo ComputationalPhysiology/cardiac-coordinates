@@ -19,6 +19,9 @@ of our choices is presented as the authors'.
 - **Partition independence.** Ties are broken by exact coordinates or global indices, so results do
   not depend on the number of MPI ranks; serial results change only at exact ties
   ([Ties](#ties-and-partition-independence)).
+- **Bridge ratios clipped.** CobivecoX bridge `rt` and `ab` stay in [1, 1.5]; the largest change is
+  recorded in `options["bridge_clipped"]`
+  ([CobivecoX coordinates](#cobivecox-coordinates-computerotationalbridgesm-computeapicobasalbridgesm-computerotationalventriclesm-computeapicobasalventriclesm)).
 - **Regions.** Zhong's RV regions with the cardiac-geometriesx tags, not the authors' AHA-like RV
   regions; per cell, with the level ends of the authors' script ([Regions](#regions)).
 - **Files.** One VTKHDF file per result, with the metadata in an HDF5 group next to the VTKHDF data
@@ -378,13 +381,27 @@ cells only.
   CHD0017001) takes `baryInterpMat`'s extrapolation from the ventricular cell with the nearest
   centroid (ties to the lexicographically smallest centroid over all ranks), `rt` from the clipped
   extrapolated sine and cosine, as MATLAB.
+- Bridge ratios clipped to [0, 1] (decision of 2026-12-03). The code computes
+  `rt = 1 + (1 - d1/(d1 + d2))/2` and `ab = 1 + d3/(d3 + d4)/2` from two trajectory distances and does
+  not clip the ratio. Next to a class where one distance is 0, the discretisation error can give that
+  distance the opposite sign of the other, and the ratio leaves [0, 1]. On 32 fresh UKB meshes (3 to
+  10 mm, 8 each) this put 1 to 6 vertices per bridge outside [1, 1.5]: `ab` up to 1.67, `rt` down to
+  0.95, and once 0.35 where the least-squares solve was near singular. The port clips the ratio, so
+  bridge `rt` and `ab` stay in [1, 1.5], as UVC clips ρ. The largest change of `rt` and `ab` per
+  bridge is recorded in `Coordinates.options["bridge_clipped"]` (`{"lv": {"rt": ..., "ab": ...},
+  "rv": ...}`, 0 when nothing was clipped), which `save` and `load` carry. A change above
+  `cobivecox.BRIDGE_CLIPPED_WARN` (0.05, a tenth of [1, 1.5]; the discretisation error reached 0.027
+  on the reference cases) is also logged on rank 0 (logger `cardiac_coordinates`, WARNING): the
+  distances failed near that bridge's valves, usually on a coarse mesh (the 10 mm meshes and the
+  near-singular case above). The coordinates elsewhere are unaffected.
 - Reference values outside [1, 1.5] on the bridges: on CHD0017001, 8 of the 3711 reference bridge vertices
   have `ab` outside [1, 1.5] (0.06 and 1.62 on the aortic ring, 1.50 to 1.52 elsewhere), all on the surface.
-  The code's scaling is `1 + ratio/2` with the ratio unclipped, so values slightly above 1.5 are possible,
-  but 0.06 and 1.62 are not; the likely cause is `baryInterpMat`, which extrapolates from the cell with the
-  nearest centroid when `pointLocation` finds no cell (its own comment: "this may also be points on the
-  boundary"). The port takes the bridge value at the vertex itself, so its bridge `ab` and `rt` stay
-  within [1, 1.5] up to the trajectory-distance error.
+  The unclipped ratio could explain 1.50 to 1.52, but hardly 0.06 next to 1.62 on the same ring; the
+  likely cause of those is `baryInterpMat`, which extrapolates from the cell with the nearest centroid
+  when `pointLocation` finds no cell (its own comment: "this may also be points on the boundary"). The
+  port takes the bridge value at the vertex itself. The comparison with the reference
+  (`compare.region_stats`) clips the reference's bridge `rt` and `ab` to [1, 1.5] as ours, and records
+  the largest change (`ref_bridge_clipped`). Eight vertices of 3711 hardly move the medians compared.
 - Trajectory distances on the bridges use the same small regularisation as `rotational`
   (`TRAJECTORY_REGULARIZATION`, scale-free).
 - Parallel: ghost coordinates from `tabulate_dof_coordinates` can differ from the owner's in the last bits,

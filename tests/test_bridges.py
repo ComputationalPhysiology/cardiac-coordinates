@@ -505,10 +505,6 @@ def test_split_bridge_per_ventricle(_reference_root):
 # --- fallback start search on the UKB mean shape -----------------------------------------------
 
 
-#: bridges: rt, ab in [1, 1.5] up to this margin (test_cobivecox.BRIDGE_MARGIN)
-_BRIDGE_MARGIN = 0.03
-
-
 def _force_fallback(monkeypatch):
     """An empty box: ``findPointInGraph`` never matches, so every path takes the fallback."""
     from cardiac_coordinates import bridges
@@ -567,7 +563,7 @@ def test_bridge_fallback_ukb(ukb_mean, monkeypatch, caplog, tmp_path_factory):
     on = bridge > 0
     for k in ("rt", "ab"):
         a = getattr(c, k).x.array[:n][on]
-        assert np.all((a >= 1 - _BRIDGE_MARGIN) & (a <= 1.5 + _BRIDGE_MARGIN)), k
+        assert np.all((a >= 1.0) & (a <= 1.5)), k  # clipped (cobivecox)
     frac, frac0 = _bridge_fractions(c), _bridge_fractions(plain)
     assert np.all(frac > 0) and np.allclose(frac, frac0, rtol=0.5), (frac, frac0)
 
