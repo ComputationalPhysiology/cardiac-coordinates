@@ -42,10 +42,11 @@ import dolfinx
 import numpy as np
 
 from ..bridges import VENTRICLE_VALVES, BridgePathError
-from ..parallel import canonical_ids, gather, owned_to_ghosts
+from ..parallel import canonical_ids, dof_coordinates, gather, owned_to_ghosts
 from .apicobasal import apex_point, z
-from .bridges import ValveBridge, biv_bridge, biv_cut_inputs, bridge_rho
-from .inputs import boundaries
+from .bridges import ValveBridge, biv_bridge, biv_cut_inputs, bridge_rho, lv_bridge
+from .inputs import LVBoundaries, boundaries
+from .lv_rotational import Anchor
 from .result import UVC
 from .rotational import _rotational_lv, phi_rv
 from .septum import T_SEPT, SeptumMethod, rv_septum
@@ -131,6 +132,44 @@ def _bridges(V, ffun, b, s, septum, which, petsc_options, info) -> dict[str, Val
     for v, br in out.items():
         info.setdefault("bridges", {})[v] = br.info
     return out
+
+
+def _lv_bridges(
+    V, ffun, b: LVBoundaries, long_axis, anchor: Anchor, petsc_options, info
+) -> dict[str, ValveBridge]:
+    """The LV bridge of an LV-only mesh: `bridges.lv_bridge` with the epicardium and the surfaces
+    that faced the RV as the bridge's outer surface. The ring's septal side is the RV-facing
+    surfaces' vertices, or, on a mesh without them, the LV endocardial vertices on the negative
+    side of the plane through the endocardium's centre of area (``anchor.info["centre"]``, the
+    one `lv_rotational.phi_anchor` projects from) spanned by the long axis and the anchor
+    direction: ``anchor.sign * ((x - c) . cross(anchor.direction, long_axis)) < 0`` (spec §5.4
+    step 4); the side test uses the straight ``long_axis``. A failed cut gives ``{}`` (one
+    warning, ``info["bridge_fallback"]["lv"]``, the valves are the base), else ``{"lv": bridge}``
+    and ``info["bridges"]["lv"]``. Collective."""
+    mesh = V.mesh
+    if b.rv_facing:
+        septal = _facet_mask(V, _owned_facets(mesh, ffun, b.rv_facing))
+    else:
+        side = anchor.sign * (
+            (dof_coordinates(V) - np.asarray(anchor.info["centre"]))
+            @ np.cross(anchor.direction, long_axis)
+        )
+        septal = _facet_mask(V, _owned_facets(mesh, ffun, [b.lv_endo])) & (side < 0)
+    try:
+        br = lv_bridge(
+            V,
+            ffun,
+            b.cobiveco(),
+            long_axis,
+            septal,
+            outer=[b.epi, *b.rv_facing],
+            petsc_options=petsc_options,
+        )
+    except BridgePathError as e:  # raised on every rank together
+        _fallback(V, "lv", str(e), info)
+        return {}
+    info.setdefault("bridges", {})["lv"] = br.info
+    return {"lv": br}
 
 
 def _fallback(V, ventricle: str, reason: str, info: dict) -> None:
