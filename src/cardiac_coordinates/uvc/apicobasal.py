@@ -73,10 +73,10 @@ from ..parallel import (
 from ..solvers import laplace as _laplace
 from ..surfaces import vertex_to_dof
 from . import geodesic
-from .inputs import UVCBoundaries, cobiveco_tags
+from .inputs import LVBoundaries, UVCBoundaries, cobiveco_tags
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
-__all__ = ["APEX_BAND", "APEX_FAR", "APEX_VERTEX_TOL", "PAD", "apex_point", "z"]
+__all__ = ["APEX_BAND", "APEX_FAR", "APEX_VERTEX_TOL", "PAD", "apex_point", "lv_apex_point", "z"]
 
 logger = logging.getLogger("cardiac_coordinates")
 
@@ -127,6 +127,54 @@ def apex_point(
         septum = transventricular(V, tags, b, petsc_options)
         p = np.asarray(heart_axes(V, tags, b, septum, detect_variant(b)).apex, dtype=float)
         method = "cobiveco"
+    if info is not None:
+        info["apex_method"] = method
+        info["apex"] = [float(v) for v in p]
+    return p
+
+
+def lv_apex_point(
+    V: dolfinx.fem.FunctionSpace,
+    ffun: dolfinx.mesh.MeshTags,
+    b: LVBoundaries,
+    long_axis: np.ndarray,
+    point: np.ndarray | None = None,
+    info: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """The apex of an LV-only mesh, a point (3,) on the epicardium: ``point`` snapped to the
+    nearest EPI vertex (exact coordinates; ties to the lowest canonical id), else the EPI vertex
+    farthest along ``long_axis`` (base to apex, `bridges.lv_long_axis`) from the base centre, the
+    mean of the MV and AV vertices (of the BASE vertices on a flat base; the set the long axis
+    is oriented from); ties to the lowest canonical id. The vertices are gathered in canonical
+    order, so the result is the vertex's exact coordinates and the same on every rank.
+
+    ``info`` (if given) gets ``"apex_method"`` (``"user"`` or ``"lv_axis"``) and ``"apex"``
+    (``[x, y, z]``). Collective.
+
+    Raises
+    ------
+    ValueError
+        For a ``point`` that is not three finite numbers (on every rank).
+    """
+    from .bridges import canonical_surface_getter
+
+    if point is not None:
+        p = np.asarray(point, dtype=float).ravel()
+        if p.shape != (3,) or not np.all(np.isfinite(p)):
+            raise ValueError(f"apex point must be three finite numbers, got {point!r}")
+    surface = canonical_surface_getter(V, ffun)
+    epi, _ = surface([b.epi])
+    if point is not None:
+        # argmin returns the first minimum: the lowest canonical id
+        p = epi[np.argmin(np.linalg.norm(epi - p, axis=1))]
+        method = "user"
+    else:
+        valve_tags = [t for t in (b.mv, b.av) if t is not None] or [b.base]
+        centre = surface(valve_tags)[0].mean(axis=0)
+        axis = np.asarray(long_axis, dtype=float).ravel()
+        p = epi[np.argmax((epi - centre) @ axis)]
+        method = "lv_axis"
+    p = np.array(p, dtype=float)
     if info is not None:
         info["apex_method"] = method
         info["apex"] = [float(v) for v in p]

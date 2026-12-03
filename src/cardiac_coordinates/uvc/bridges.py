@@ -572,15 +572,12 @@ def biv_rv_bridge(
     return biv_bridge(V, ffun, b, split, septum_facets, "rv", petsc_options)
 
 
-def lv_long_axis(
-    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: Boundaries
-) -> np.ndarray:
-    """A long axis for the cut on a mesh without the Cobiveco heart axes (an LV-only mesh): the
-    direction most orthogonal to the LV endocardial normals (`axes.compute_long_axis`, as
-    Cobiveco's ``longAx``), oriented from the centre of the MV and AV vertices towards the LV
-    endocardium's centre of area (base to apex). The surfaces are gathered in canonical order, so
-    the axis is the same on every partition. Collective."""
-    from ..axes import center_of_area, compute_long_axis
+def canonical_surface_getter(V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags):
+    """A function ``surface(tags) -> (points, triangles)`` of the facets with any of ``tags``,
+    gathered in canonical order (`parallel.canonical_ids`): ``points`` (n, 3) the exact
+    coordinates of the surface vertices sorted by canonical id, ``triangles`` (m, 3) indexing
+    them (rows sorted, then sorted by row), the same on every rank. Collective (here and at every
+    call)."""
     from ..surfaces import boundary_surface
 
     canon = canonical_ids(V)
@@ -601,8 +598,25 @@ def lv_long_axis(
         tri = np.sort(rank[surf.triangles], axis=1)
         return x[c[order]], tri[np.lexsort(tri.T[::-1])]
 
+    return surface
+
+
+def lv_long_axis(
+    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: Boundaries
+) -> np.ndarray:
+    """A long axis for the cut on a mesh without the Cobiveco heart axes (an LV-only mesh): the
+    direction most orthogonal to the LV endocardial normals (`axes.compute_long_axis`, as
+    Cobiveco's ``longAx``), oriented from the centre of the MV and AV vertices (of the BASE
+    vertices on a flat base, without MV and AV) towards the LV
+    endocardium's centre of area (base to apex). The surfaces are gathered in canonical order, so
+    the axis is the same on every partition. Collective."""
+    from ..axes import center_of_area, compute_long_axis
+
+    surface = canonical_surface_getter(V, ffun)
     endo_pts, endo_tri = surface([b.lv_endo])
-    valve_pts, _ = surface([t for t in (b.mv, b.av) if t is not None])
+    # a flat base (no MV/AV; an LV-only mesh) orients from the BASE facets' vertices
+    valve_tags = [t for t in (b.mv, b.av) if t is not None] or [b.base]
+    valve_pts, _ = surface(valve_tags)
     direction = center_of_area(endo_pts, endo_tri) - valve_pts.mean(axis=0)
     return compute_long_axis(endo_pts, endo_tri, direction)
 
