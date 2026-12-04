@@ -925,7 +925,10 @@ def ldrb_aha(
     total = apex_max + apex_min
     basal = (apex > mid_base * total) & (apex < base_max * total)
     mid = (apex > apex_mid * total) & (apex < mid_base * total)
-    logger.info("Basal region: %d dofs, mid region: %d dofs", basal.sum(), mid.sum())
+    n_basal = comm.allreduce(int(basal[: len(owned)].sum()), op=MPI.SUM)
+    n_mid = comm.allreduce(int(mid[: len(owned)].sum()), op=MPI.SUM)
+    if comm.rank == 0:
+        logger.info("Basal region: %d dofs, mid region: %d dofs", n_basal, n_mid)
     values = np.zeros_like(aha.x.array)
     values[basal] = region[basal]
     values[mid] = region[mid] + 3
