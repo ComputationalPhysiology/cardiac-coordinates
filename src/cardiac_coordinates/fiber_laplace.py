@@ -1,9 +1,12 @@
 # Ported from fenicsx-ldrb 0.5.0 (https://github.com/finsberg/fenicsx-ldrb), src/ldrb/ldrb.py
 # (scalar_laplacians, apex_to_base), src/ldrb/doste.py (scalar_laplacians, find_apex) and
-# src/ldrb/utils.py (laplace_space, closest_dofs).
-# fenicsx-ldrb is the author's own code (Henrik Finsberg, MIT licence).
+# src/ldrb/utils.py (laplace_space, closest_dofs, space_from_string, parse_element); and from
+# cardiac-geometriesx 0.23.1 (https://github.com/ComputationalPhysiology/cardiac-geometriesx),
+# src/cardiac_geometries/fibers/utils.py (laplace, as `endo_epi_laplace`).
+# fenicsx-ldrb and cardiac-geometriesx are the author's own code (Henrik Finsberg, MIT licence).
 # Modified: solves through `solvers` (one direct retry of a failed default solve), clear errors for
-# missing or unknown markers, and partition-independent choices of the apex and closest dofs.
+# missing or unknown markers, and partition-independent choices of the apex and closest dofs;
+# `apex_to_base` takes the mesh first and lists, `endo_epi_laplace` does not return an apex.
 """The Laplace solutions of the rule-based fiber methods of Bayer et al. (2012, LDRB) and Doste
 et al. (2019), with fenicsx-ldrb 0.5.0's keys and marker conventions, so that fenicsx-ldrb (and
 other fiber codes) can build fibers from a `result.Coordinates` object.
@@ -36,6 +39,7 @@ from typing import TYPE_CHECKING
 
 from mpi4py import MPI
 
+import basix.ufl
 import dolfinx
 import numpy as np
 import ufl
@@ -51,11 +55,13 @@ logger = logging.getLogger("cardiac_coordinates")
 __all__ = [
     "BAYER_MARKERS",
     "DOSTE_MARKERS",
+    "apex_to_base",
     "bayer_laplacians",
     "bayer_markers",
     "closest_dofs",
     "doste_laplacians",
     "doste_markers",
+    "endo_epi_laplace",
     "find_apex",
     "laplace_space",
 ]
@@ -152,6 +158,34 @@ def closest_dofs(V: dolfinx.fem.FunctionSpace, point: Sequence[float] | np.ndarr
     return _pick(V, x, tied, largest=False)
 
 
+def _space_from_string(space: str, mesh: dolfinx.mesh.Mesh, dim: int) -> dolfinx.fem.FunctionSpace:
+    """The function space named ``{family}_{degree}`` (fenicsx-ldrb 0.5.0's ``space_from_string``):
+    family ``Lagrange``, ``P`` or ``CG``; ``DG``, ``dP`` or ``Discontinuous Lagrange``;
+    ``Quadrature``, ``Q`` or ``Quad`` (default scheme); ``dim`` is 1 for a scalar space and 3
+    for a vector space (the value shape of a quadrature space).
+
+    Raises
+    ------
+    ValueError
+        For an unknown family.
+    """
+    family, degree = space.split("_")
+    kwargs: dict = {"degree": int(degree), "cell": mesh.basix_cell()}
+    quadrature = family in ("Quadrature", "Q", "Quad")
+    if dim > 1:
+        kwargs["value_shape" if quadrature else "shape"] = (dim,)
+    if family in ("Lagrange", "P", "CG"):
+        el = basix.ufl.element(family=basix.ElementFamily.P, discontinuous=False, **kwargs)
+    elif family in ("Discontinuous Lagrange", "DG", "dP"):
+        el = basix.ufl.element(family=basix.ElementFamily.P, discontinuous=True, **kwargs)
+    elif quadrature:
+        el = basix.ufl.quadrature_element(scheme="default", **kwargs)
+    else:
+        families = list(basix.ElementFamily.__members__.keys())
+        raise ValueError(f"Unknown element family: {family}, available families: {families}")
+    return dolfinx.fem.functionspace(mesh, el)
+
+
 def _facets(ffun: dolfinx.mesh.MeshTags, markers: Sequence[int]) -> np.ndarray:
     return np.hstack([ffun.find(int(m)) for m in markers]).astype(np.int32)
 
@@ -223,6 +257,69 @@ def _apex_point_dofs(
     return _pick(V, _dof_coordinates(V), tied, largest=True)
 
 
+def apex_to_base(
+    mesh: dolfinx.mesh.Mesh,
+    ffun: dolfinx.mesh.MeshTags,
+    base_markers: Sequence[int],
+    apex_markers: Sequence[int] | None = None,
+    petsc_options: dict | None = None,
+) -> dolfinx.fem.Function:
+    """The apex-to-base solution of the method of Bayer et al. (fenicsx-ldrb's
+    ``ldrb.apex_to_base``): the Laplace equation with 0 at the apex and 1 on the base, in Lagrange
+    of the geometry's degree (`laplace_space`). Collective.
+
+    The apex is the facets marked ``apex_markers`` if given (Bayer et al. define it as a
+    surface; use this for a slab or a cylinder), else the point farthest from the base: the
+    maximum of ``-div grad u = 1``, ``u = 1`` on the base, ties to the lexicographically largest
+    coordinates (`parallel.TIE_RTOL`), the same on any number of ranks.
+
+    ``petsc_options`` default to `solvers.default_petsc_options`, with one direct retry of a failed
+    solve.
+    """
+    V = laplace_space(mesh)
+    base = [int(m) for m in base_markers]
+    if apex_markers is None:
+        apex_dofs = _apex_point_dofs(V, ffun, base, petsc_options)
+    else:
+        apex_dofs = _locate(V, ffun, [int(m) for m in apex_markers])
+    return laplace(
+        V, [(apex_dofs, 0.0), (_locate(V, ffun, base), 1.0)], petsc_options, "bayer_apex"
+    )
+
+
+def endo_epi_laplace(
+    mesh: dolfinx.mesh.Mesh,
+    ffun: dolfinx.mesh.MeshTags,
+    endo_marker: int,
+    epi_marker: int,
+    function_space: str = "P_1",
+    petsc_options: dict | None = None,
+) -> dolfinx.fem.Function:
+    """The transmural Laplace solution: 0 on the facets marked ``endo_marker``, 1 on those marked
+    ``epi_marker`` (cardiac-geometriesx's ``fibers.utils.laplace``). Collective.
+
+    Solved in P1, with the Dirichlet values set exactly after the solve (the solver reaches them
+    only to its tolerance), then interpolated into ``function_space`` (``"P_1"``, ``"DG_0"``,
+    ``"Quadrature_4"``, ...; see `_space_from_string`) when that is not ``"P_1"``.
+    ``petsc_options`` default to CG with GAMG, relative tolerance 1e-10 and an error when not
+    converged (cardiac-geometriesx's ``LAPLACE_PETSC_OPTIONS``, `solvers.default_petsc_options`),
+    with one direct retry of a failed solve.
+    """
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    u = laplace(
+        V,
+        [(_locate(V, ffun, [endo_marker]), 0.0), (_locate(V, ffun, [epi_marker]), 1.0)],
+        petsc_options,
+        "endo_epi",
+    )
+    if function_space == "P_1":
+        return u
+    W = _space_from_string(function_space, mesh, dim=1)
+    t = dolfinx.fem.Function(W)
+    t.interpolate(dolfinx.fem.Expression(u, W.element.interpolation_points))
+    return t
+
+
 def bayer_laplacians(
     mesh: dolfinx.mesh.Mesh,
     ffun: dolfinx.mesh.MeshTags,
@@ -257,12 +354,8 @@ def bayer_laplacians(
     def dofs(names: Sequence[str]) -> np.ndarray:
         return _locate(V, ffun, [m for k in names for m in markers[k]])
 
-    if "apex" in markers:
-        apex_dofs = dofs(["apex"])
-    else:
-        apex_dofs = _apex_point_dofs(V, ffun, markers["base"], petsc_options)
     solutions: dict[str, dolfinx.fem.Function] = {}
-    apex = laplace(V, [(apex_dofs, 0.0), (dofs(["base"]), 1.0)], petsc_options, "bayer_apex")
+    apex = apex_to_base(mesh, ffun, markers["base"], markers.get("apex"), petsc_options)
     for case in cases:
         others = [k for k in cases if k != case]
         solutions[case] = laplace(

@@ -108,6 +108,18 @@ The Laplace solutions for the fiber methods (`fiber_methods=["bayer", "doste"]`)
 elements of the geometry's degree, as fenicsx-ldrb does, so that fenicsx-ldrb can build fibers from
 them directly.
 
+Two of these solves are public, so that other packages do not need their own copies
+(`cardiac_coordinates.fiber_laplace`):
+
+- `apex_to_base(mesh, ffun, base_markers, apex_markers=None, petsc_options=None)`: 0 at the apex
+  and 1 on the base, in Lagrange of the geometry's degree. The apex is the `apex_markers` facets if
+  given, else the point farthest from the base (ties broken independently of the partition).
+  `bayer_laplacians` uses it for its `apex` solution.
+- `endo_epi_laplace(mesh, ffun, endo_marker, epi_marker, function_space="P_1", petsc_options=None)`:
+  0 on the endocardium and 1 on the epicardium, solved in P1 with exact Dirichlet values and
+  interpolated into `function_space` (`"DG_0"`, `"Quadrature_4"`, ...) if that is not `"P_1"`.
+  The default solver is the one above, which is also cardiac-geometriesx's.
+
 ## Solvers
 
 - **Laplace problems and the apicobasal extrapolation:** CG with algebraic multigrid (GAMG),

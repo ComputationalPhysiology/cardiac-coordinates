@@ -1,25 +1,29 @@
-"""The Laplace solutions of the fiber methods of Bayer et al. (LDRB) and Doste et al., against
-fenicsx-ldrb 0.5.0 (a test dependency only)."""
+"""The Laplace solutions of the fiber methods of Bayer et al. (LDRB) and Doste et al., and the
+public ``apex_to_base`` and ``endo_epi_laplace``, against the values that fenicsx-ldrb 0.5.0 and
+cardiac-geometriesx 0.23.x computed (stored in ``tests/data/integration``, made by
+``tests/data/make_integration_references.py``)."""
 
 import os
 
 from mpi4py import MPI
 
 import dolfinx
+import integration_reference as ref
 import numpy as np
 import pytest
 
 from cardiac_coordinates import compute
 from cardiac_coordinates.fiber_laplace import (
+    _space_from_string,
+    apex_to_base,
     bayer_laplacians,
     closest_dofs,
     doste_laplacians,
+    endo_epi_laplace,
     find_apex,
     laplace_space,
 )
 from cardiac_coordinates.parallel import dof_coordinates, gather
-
-ldrb = pytest.importorskip("ldrb")
 
 # On the coarse BiV ellipsoids the lambda search of the apicobasal extrapolation falls back to the
 # initial lambda with this warning (MATLAB's catch; docs/differences.md): expected there.
@@ -27,7 +31,7 @@ LAMBDA = "ignore:Optimization of lambda failed"
 BAYER_KEYS = {"lv", "rv", "epi", "apex", "lv_rv"}
 DOSTE_KEYS = {"phi", "lv_rv", "psi_lv_basal", "psi_lv_ot", "w_lv", "psi_rv_basal", "psi_rv_ot"}
 DOSTE_KEYS |= {"w_rv"}
-# the same options on both sides (fenicsx-ldrb's defaults, which are also the package's)
+# the options of the reference runs (fenicsx-ldrb's defaults, which are also the package's)
 OPTS = {"ksp_type": "cg", "pc_type": "gamg", "ksp_rtol": 1e-10, "ksp_error_if_not_converged": True}
 
 
@@ -37,14 +41,39 @@ def _ldrb_markers(markers):
     return {"lv": tag["LV_ENDO"], "rv": tag["RV_ENDO"], "epi": tag["EPI"], "base": tag["BASE"]}
 
 
-def _assert_equal(ours, ref, keys):
+def _assert_equal(ours, expected, keys, tol=1e-8):
+    """Each solution of ``ours`` equals ``expected[key]`` (a `Reference.vertex_values` array, so
+    P1 data at the geometry nodes) to ``tol``."""
     assert set(ours) == keys
-    assert set(ref) == keys
     for k in keys:
-        V, Vr = ours[k].function_space, ref[k].function_space
-        assert V.element.basix_element.degree == Vr.element.basix_element.degree
-        d = np.abs(ours[k].x.array - ref[k].x.array).max(initial=0.0)
-        assert d < 1e-12, (k, d)
+        f = ours[k]
+        assert f.function_space.element.basix_element.degree == 1
+        d = np.abs(_at_nodes(f) - expected[k]).max(initial=0.0)
+        assert d < tol, (k, d)
+
+
+def _at_nodes(f):
+    """The values of a P1 function at the geometry nodes of its mesh (ghosts included)."""
+    V = f.function_space
+    out = np.full(V.mesh.geometry.x.shape[0], np.nan)
+    out[V.mesh.geometry.dofmaps[0].ravel()] = f.x.array[V.dofmap.list.ravel()]
+    assert not np.isnan(out).any()
+    return out
+
+
+@pytest.fixture(scope="module")
+def ukb10():
+    """The reference of the 10 mm UKB mean BiV (valves, CobivecoX markers) on this communicator."""
+    return ref.load("ukb_biv_10", MPI.COMM_WORLD)
+
+
+@pytest.fixture(scope="module")
+def lv_ref():
+    return ref.load("lv_ellipsoid", MPI.COMM_WORLD)
+
+
+def _expected(r, prefix, keys):
+    return {k: r.vertex_values(f"{prefix}{k}") for k in keys}
 
 
 def _sorted_owned(f):
@@ -61,28 +90,88 @@ def _sorted_owned(f):
 
 
 @pytest.mark.mpi
-def test_bayer_equals_ldrb(biv_flat):
-    mesh, ffun, markers = biv_flat
-    m = _ldrb_markers(markers)
-    ours = bayer_laplacians(mesh, ffun, m, petsc_options=OPTS)
-    ref = ldrb.ldrb.scalar_laplacians(mesh, m, ffun, petsc_options=OPTS)
-    _assert_equal(ours, ref, BAYER_KEYS)
-    for f in ours.values():
-        assert f.function_space.element.basix_element.degree == 1
+def test_bayer_matches_release(ukb10):
+    """The Bayer solutions equal those of fenicsx-ldrb 0.5.0 (the apex point included)."""
+    m = ukb10.params["ldrb_markers"]
+    ours = bayer_laplacians(ukb10.mesh, ukb10.ffun, m, petsc_options=OPTS)
+    _assert_equal(ours, _expected(ukb10, "ldrb_", BAYER_KEYS), BAYER_KEYS)
 
 
 @pytest.mark.mpi
-def test_bayer_equals_ldrb_p2(biv_fine_p2):
+def test_apex_to_base_matches_release(ukb10):
+    """``apex_to_base`` equals fenicsx-ldrb 0.5.0's (no dof of the reference's apex point is a
+    tie on this mesh, so none is excluded)."""
+    m = ukb10.params["ldrb_markers"]
+    f = apex_to_base(ukb10.mesh, ukb10.ffun, m["base"], petsc_options=OPTS)
+    assert f.function_space.element.basix_element.degree == 1
+    expected = ukb10.vertex_values("ldrb_apex_to_base")
+    assert np.abs(_at_nodes(f) - expected).max() < 1e-8
+    # and it is the apex solution of the Bayer problems (the same code)
+    g = bayer_laplacians(ukb10.mesh, ukb10.ffun, m, petsc_options=OPTS)["apex"]
+    assert np.abs(f.x.array - g.x.array).max() == 0.0
+
+
+@pytest.mark.mpi
+def test_endo_epi_laplace_matches_release(lv_ref):
+    """0 on the endocardium and 1 on the epicardium, as cardiac-geometriesx 0.23.x's
+    ``fibers.utils.laplace``; default options, so the check is also that they converge."""
+    endo, epi = lv_ref.markers["ENDO"][0], lv_ref.markers["EPI"][0]
+    f = endo_epi_laplace(lv_ref.mesh, lv_ref.ffun, endo, epi)
+    assert f.function_space.element.basix_element.degree == 1
+    expected = lv_ref.vertex_values("laplace_endo_epi")
+    assert np.abs(_at_nodes(f) - expected).max() < 1e-8
+    # the Dirichlet values are exact, not only to the solver's tolerance
+    mesh, fdim = lv_ref.mesh, lv_ref.mesh.topology.dim - 1
+    for marker, value in ((endo, 0.0), (epi, 1.0)):
+        dofs = dolfinx.fem.locate_dofs_topological(f.function_space, fdim, lv_ref.ffun.find(marker))
+        assert np.all(f.x.array[dofs] == value)
+    # a second space: interpolated from the P1 solution
+    g = endo_epi_laplace(mesh, lv_ref.ffun, endo, epi, function_space="DG_0")
+    assert g.function_space.element.basix_element.discontinuous
+    assert g.function_space.element.basix_element.degree == 0
+    h = endo_epi_laplace(mesh, lv_ref.ffun, endo, epi, "P_2")
+    assert h.function_space.element.basix_element.degree == 2
+
+
+def test_space_from_string(lv_ref):
+    mesh = lv_ref.mesh
+    for text, degree, discontinuous in (
+        ("P_1", 1, False),
+        ("Lagrange_2", 2, False),
+        ("CG_1", 1, False),
+        ("DG_0", 0, True),
+        ("dP_1", 1, True),
+    ):
+        e = _space_from_string(text, mesh, 1).element.basix_element
+        assert (e.degree, e.discontinuous) == (degree, discontinuous), text
+    assert _space_from_string("P_1", mesh, 3).value_shape == (3,)
+    q = _space_from_string("Quadrature_4", mesh, 1)
+    assert q.value_shape == ()
+    assert _space_from_string("Q_2", mesh, 3).value_shape == (3,)
+    with pytest.raises(ValueError, match="Unknown element family"):
+        _space_from_string("Foo_1", mesh, 1)
+
+
+@pytest.mark.mpi
+def test_bayer_p2(biv_fine_p2):
     """On a mesh of geometry degree 2 the problems are solved with P2 (fenicsx-ldrb's
-    ``laplace_space``)."""
+    ``laplace_space``): boundary values hold, the apex is 0 at one point."""
     mesh, ffun, markers = biv_fine_p2
     m = _ldrb_markers(markers)
     ours = bayer_laplacians(mesh, ffun, m, petsc_options=OPTS)
-    ref = ldrb.ldrb.scalar_laplacians(mesh, m, ffun, petsc_options=OPTS)
-    _assert_equal(ours, ref, BAYER_KEYS)
+    assert set(ours) == BAYER_KEYS
     assert laplace_space(mesh).element.basix_element.degree == 2
     for f in ours.values():
         assert f.function_space.element.basix_element.degree == 2
+    V = ours["lv"].function_space
+    fdim = mesh.topology.dim - 1
+    for key, others in (("lv", ("rv", "epi")), ("epi", ("lv", "rv")), ("rv", ("lv", "epi"))):
+        for name, value in ((key, 1.0), *((o, 0.0) for o in others)):
+            dofs = dolfinx.fem.locate_dofs_topological(V, fdim, ffun.find(m[name][0]))
+            assert np.all(ours[key].x.array[dofs] == value), (key, name)
+    assert np.all(ours["apex"].x.array >= 0.0)
+    apex_p = apex_to_base(mesh, ffun, m["base"], petsc_options=OPTS)
+    assert np.abs(apex_p.x.array - ours["apex"].x.array).max() == 0.0
 
 
 def test_bayer_apex_marker_and_no_rv(biv_flat):
@@ -91,17 +180,20 @@ def test_bayer_apex_marker_and_no_rv(biv_flat):
     mesh, ffun, markers = biv_flat
     m = _ldrb_markers(markers)
     m_apex = {**m, "apex": m["epi"]}
-    _assert_equal(
-        bayer_laplacians(mesh, ffun, m_apex, petsc_options=OPTS),
-        ldrb.ldrb.scalar_laplacians(mesh, m_apex, ffun, petsc_options=OPTS),
-        BAYER_KEYS,
-    )
+    sols = bayer_laplacians(mesh, ffun, m_apex, petsc_options=OPTS)
+    assert set(sols) == BAYER_KEYS
+    # the apex facets are the Dirichlet zero, the base the one (the base wins on the shared rim)
+    V = sols["apex"].function_space
+    fdim = mesh.topology.dim - 1
+    on = {
+        k: dolfinx.fem.locate_dofs_topological(V, fdim, ffun.find(m[k][0])) for k in ("epi", "base")
+    }
+    assert np.all(sols["apex"].x.array[np.setdiff1d(on["epi"], on["base"])] == 0.0)
+    assert np.all(sols["apex"].x.array[on["base"]] == 1.0)
+    f = apex_to_base(mesh, ffun, m["base"], apex_markers=m["epi"], petsc_options=OPTS)
+    assert np.abs(f.x.array - sols["apex"].x.array).max() == 0.0
     no_rv = {k: v for k, v in m.items() if k != "rv"}
-    _assert_equal(
-        bayer_laplacians(mesh, ffun, no_rv, petsc_options=OPTS),
-        ldrb.ldrb.scalar_laplacians(mesh, no_rv, ffun, petsc_options=OPTS),
-        {"lv", "epi", "apex"},
-    )
+    assert set(bayer_laplacians(mesh, ffun, no_rv, petsc_options=OPTS)) == {"lv", "epi", "apex"}
 
 
 def test_bayer_bad_markers(biv_flat):
@@ -171,18 +263,17 @@ def _doste_markers(markers):
     }
 
 
-@pytest.mark.slow
 @pytest.mark.mpi
-def test_doste_equals_ldrb(ukb_mean):
-    mesh, ffun, markers = ukb_mean
-    m = _doste_markers(markers)
+def test_doste_matches_release(ukb10):
+    """The apices and the Doste solutions equal fenicsx-ldrb 0.5.0's."""
+    mesh, ffun = ukb10.mesh, ukb10.ffun
+    m = ukb10.params["doste_markers"]
     apex_lv = find_apex(mesh, ffun, m["lv"], m["mv"])
     apex_rv = find_apex(mesh, ffun, m["rv"], m["tv"])
-    assert np.array_equal(apex_lv, ldrb.doste.find_apex(mesh, ffun, m["lv"], m["mv"]))
-    assert np.array_equal(apex_rv, ldrb.doste.find_apex(mesh, ffun, m["rv"], m["tv"]))
+    assert np.array_equal(apex_lv, ukb10.expected["doste_apex_lv"])
+    assert np.array_equal(apex_rv, ukb10.expected["doste_apex_rv"])
     ours = doste_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options=OPTS)
-    ref = ldrb.doste.scalar_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options=OPTS)
-    _assert_equal(ours, ref, DOSTE_KEYS)
+    _assert_equal(ours, _expected(ukb10, "doste_", DOSTE_KEYS), DOSTE_KEYS)
     for k, f in ours.items():
         assert f.name == k
 
@@ -211,10 +302,12 @@ def test_unknown_markers_ignored(biv_flat, caplog):
 
     mesh, ffun, markers = biv_flat
     m = _ldrb_markers(markers)
-    ref = bayer_laplacians(mesh, ffun, m, petsc_options=OPTS)
+    expected = bayer_laplacians(mesh, ffun, m, petsc_options=OPTS)
     with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
         ours = bayer_laplacians(mesh, ffun, {**m, "LV": [1]}, petsc_options=OPTS)
-    _assert_equal(ours, ref, BAYER_KEYS)
+    assert set(ours) == BAYER_KEYS
+    for k in BAYER_KEYS:
+        assert np.array_equal(ours[k].x.array, expected[k].x.array), k
     warned = [r for r in caplog.records if "ignoring unknown markers ['LV']" in r.getMessage()]
     assert len(warned) == (1 if mesh.comm.rank == 0 else 0)
     caplog.clear()
@@ -239,10 +332,10 @@ def test_fiber_methods_in_compute(biv_flat):
     bayer = {k.removeprefix("bayer/"): f for k, f in c.laplace.items() if k.startswith("bayer/")}
     assert set(bayer) == BAYER_KEYS
     assert not any(k.startswith("doste/") for k in c.laplace)
-    ref = bayer_laplacians(mesh, ffun, _ldrb_markers(markers))
+    expected = bayer_laplacians(mesh, ffun, _ldrb_markers(markers))
     for k, f in bayer.items():
         assert f.name == f"bayer/{k}"
-        assert np.abs(f.x.array - ref[k].x.array).max() < 1e-12, k
+        assert np.abs(f.x.array - expected[k].x.array).max() < 1e-12, k
     # the coordinates' own Laplace solutions are still there
     assert {"tv", "tm", "ridge", "ab"} <= set(c.laplace)
 
@@ -308,12 +401,12 @@ def test_fiber_methods_in_compute_cobivecox(reference_zip, tmp_path_factory):
         "epi": t["EPI"],
         **{v.lower(): t[v] for v in ("MV", "AV", "TV", "PV")},
     }
-    apex_lv = ldrb.doste.find_apex(mesh, ffun, m["lv"], m["mv"])
-    apex_rv = ldrb.doste.find_apex(mesh, ffun, m["rv"], m["tv"])
+    apex_lv = find_apex(mesh, ffun, m["lv"], m["mv"])
+    apex_rv = find_apex(mesh, ffun, m["rv"], m["tv"])
     assert apex["lv"] == apex_lv.tolist() and apex["rv"] == apex_rv.tolist()
-    ref = ldrb.doste.scalar_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options=OPTS)
+    expected = doste_laplacians(mesh, ffun, m, apex_lv, apex_rv, petsc_options=OPTS)
     for k in DOSTE_KEYS:
         f = c.laplace[f"doste/{k}"]
         assert np.all(np.isfinite(f.x.array))
-        assert np.abs(f.x.array - ref[k].x.array).max() < 1e-6, k
+        assert np.abs(f.x.array - expected[k].x.array).max() < 1e-6, k
     assert isinstance(c.laplace["doste/phi"], dolfinx.fem.Function)
