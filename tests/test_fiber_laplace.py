@@ -52,6 +52,13 @@ def _assert_equal(ours, expected, keys, tol=1e-8):
         assert d < tol, (k, d)
 
 
+def _same_solve(a, b):
+    """Two solves of the same problem: identical in serial; independent parallel solves agree
+    only to round-off (not reproducible bit for bit)."""
+    tol = 0.0 if MPI.COMM_WORLD.size == 1 else 1e-12
+    return np.abs(a - b).max(initial=0.0) <= tol
+
+
 def _at_nodes(f):
     """The values of a P1 function at the geometry nodes of its mesh (ghosts included)."""
     V = f.function_space
@@ -108,7 +115,7 @@ def test_apex_to_base_matches_release(ukb10):
     assert np.abs(_at_nodes(f) - expected).max() < 1e-8
     # and it is the apex solution of the Bayer problems (the same code)
     g = bayer_laplacians(ukb10.mesh, ukb10.ffun, m, petsc_options=OPTS)["apex"]
-    assert np.abs(f.x.array - g.x.array).max() == 0.0
+    assert _same_solve(f.x.array, g.x.array)
 
 
 @pytest.mark.mpi
@@ -171,7 +178,7 @@ def test_bayer_p2(biv_fine_p2):
             assert np.all(ours[key].x.array[dofs] == value), (key, name)
     assert np.all(ours["apex"].x.array >= 0.0)
     apex_p = apex_to_base(mesh, ffun, m["base"], petsc_options=OPTS)
-    assert np.abs(apex_p.x.array - ours["apex"].x.array).max() == 0.0
+    assert _same_solve(apex_p.x.array, ours["apex"].x.array)
 
 
 def test_bayer_apex_marker_and_no_rv(biv_flat):
@@ -307,7 +314,7 @@ def test_unknown_markers_ignored(biv_flat, caplog):
         ours = bayer_laplacians(mesh, ffun, {**m, "LV": [1]}, petsc_options=OPTS)
     assert set(ours) == BAYER_KEYS
     for k in BAYER_KEYS:
-        assert np.array_equal(ours[k].x.array, expected[k].x.array), k
+        assert _same_solve(ours[k].x.array, expected[k].x.array), k
     warned = [r for r in caplog.records if "ignoring unknown markers ['LV']" in r.getMessage()]
     assert len(warned) == (1 if mesh.comm.rank == 0 else 0)
     caplog.clear()
