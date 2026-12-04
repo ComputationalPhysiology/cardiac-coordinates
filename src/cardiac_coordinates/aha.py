@@ -2,20 +2,29 @@
 # src/cardiac_geometries/aha.py (all of it: the prolate-ellipsoid AHA of `lv_aha`, the template
 # regions `biv_aha` and `biv_regions` of UKB geometries from their landmarks, and the
 # transventricular Laplace solution).
-# cardiac-geometriesx is the author's own code (Henrik Finsberg, MIT licence).
-# Modified: the PETSc options prefix of `transventricular` (cardiac_coordinates_aha_...); the
-# algorithm and the results are unchanged.
+# and from fenicsx-ldrb 0.5.0 (https://github.com/finsberg/fenicsx-ldrb), src/ldrb/aha.py
+# (`gernerate_aha_biv`, as `ldrb_aha`: the levels only, from the Laplace solutions of
+# `fiber_laplace`, no fibers).
+# cardiac-geometriesx and fenicsx-ldrb are the author's own code (Henrik Finsberg, MIT licence).
+# Modified: `ldrb_aha` takes the extremes of the apex-to-base values over all ranks (the released
+# function takes them per rank); the PETSc options prefix of `transventricular`
+# (cardiac_coordinates_aha_...); otherwise the algorithm and the results are unchanged.
 """Regions of the myocardium from templates: the AHA segments of a prolate-ellipsoid LV (`lv_aha`),
 and the AHA segments and RV regions of a UK Biobank biventricular geometry from its landmarks
 (`biv_aha`, `biv_regions`), with cardiac-geometriesx's names, tags and results. The transventricular
 Laplace solution of Cobiveco (`transventricular`) is a function here, separate from the
 `transventricular` module of this package."""
 
+import logging
 from typing import Any
+
+from mpi4py import MPI
 
 import dolfinx
 import numpy as np
 import ufl
+
+logger = logging.getLogger("cardiac_coordinates")
 
 
 def focal(r_long_endo: float | np.ndarray, r_short_endo: float | np.ndarray) -> float | np.ndarray:
@@ -856,3 +865,70 @@ def biv_regions(
     values[~rv] = np.where(lv_values == LVOT_TAG, LVOT_TAG_RV_REGIONS, lv_values)
     tags = dolfinx.mesh.meshtags(mesh, mesh.topology.dim, c["cells"], values)
     return tags, biv_region_markers()
+
+
+def _ldrb_markers(markers: dict) -> dict[str, list[int]]:
+    return {k: [v] if isinstance(v, int) else list(v) for k, v in markers.items()}
+
+
+def ldrb_aha(
+    mesh: dolfinx.mesh.Mesh,
+    ffun: dolfinx.mesh.MeshTags,
+    markers: dict[str, int] | dict[str, list[int]] | dict[str, tuple[int, ...]],
+    base_max: float = 0.75,
+    mid_base: float = 0.7,
+    apex_mid: float = 0.65,
+    function_space: str = "DG_0",
+    petsc_options: dict[str, Any] | None = None,
+) -> dolfinx.fem.Function:
+    """The basal and mid levels of a biventricular mesh in fenicsx-ldrb's AHA function
+    (``ldrb.aha.gernerate_aha_biv``), from the Laplace solutions of the method of Bayer et al.
+    Collective.
+
+    ``markers`` are fenicsx-ldrb's (``base``, ``lv``, ``epi``, ``rv``, optionally ``apex``; the
+    output of ``ldrb.ldrb.transform_markers``). In each dof of ``function_space`` the region
+    (1 LV, 2 RV, 3 septum) is taken from the epi and lv_rv solutions as the fibers'
+    ``marker_scalar`` is, and the level from the apex-to-base solution normalised by its extremes:
+    values with apex-to-base in (``mid_base``, ``base_max``) (times the sum of the extremes) keep
+    the region (LV 1, RV 2, septum 3), those in (``apex_mid``, ``mid_base``) get region + 3
+    (LV 4, RV 5, septum 6); the other dofs are 0. The extremes are taken over all ranks, so that
+    the result does not depend on the number of ranks.
+    """
+    from .fiber_laplace import _space_from_string, bayer_laplacians
+
+    solutions = bayer_laplacians(mesh, ffun, _ldrb_markers(markers), petsc_options)
+    V = _space_from_string(function_space, mesh, dim=1)
+    points = V.element.interpolation_points
+    points = points() if callable(points) else points
+
+    def interpolated(u):
+        f = dolfinx.fem.Function(V)
+        f.interpolate(dolfinx.fem.Expression(u, points))
+        return f.x.array
+
+    epi, lv_rv = interpolated(solutions["epi"]), interpolated(solutions["lv_rv"])
+    region = np.where(
+        epi > 0.5,
+        np.where(lv_rv >= 0.5, 1, 2),
+        np.where(lv_rv >= 0.9, 1, np.where(lv_rv <= 0.1, 2, 3)),
+    ).astype(float)
+
+    apex_fun = dolfinx.fem.Function(V, name="apex_to_base")
+    apex_fun.interpolate(solutions["apex"])
+    apex = apex_fun.x.array
+    owned = apex[: V.dofmap.index_map.size_local * V.dofmap.index_map_bs]
+    comm = mesh.comm
+    apex_max = comm.allreduce(owned.max(initial=-np.inf), op=MPI.MAX)
+    apex_min = comm.allreduce(owned.min(initial=np.inf), op=MPI.MIN)
+
+    aha = dolfinx.fem.Function(V, name="aha")
+    total = apex_max + apex_min
+    basal = (apex > mid_base * total) & (apex < base_max * total)
+    mid = (apex > apex_mid * total) & (apex < mid_base * total)
+    logger.info("Basal region: %d dofs, mid region: %d dofs", basal.sum(), mid.sum())
+    values = np.zeros_like(aha.x.array)
+    values[basal] = region[basal]
+    values[mid] = region[mid] + 3
+    aha.x.array[:] = values
+    aha.x.scatter_forward()
+    return aha

@@ -88,6 +88,18 @@ def test_regions_rank_independent():
     assert np.array_equal(_lv_aha(lv), lv.cell_values("lv_aha"))
 
 
+@pytest.mark.mpi
+@pytest.mark.parametrize("case", ["test_aha_args", "defaults"])
+def test_ldrb_aha_matches_release(case):
+    """The levels equal fenicsx-ldrb 0.5.0's `gernerate_aha_biv` (DG_0), by original cell index;
+    also on 2 ranks (`mpirun -n 2 python -m pytest -m mpi`)."""
+    r = ref.load("ukb_biv_clipped_10", MPI.COMM_WORLD)
+    kwargs = r.params[f"ldrb_aha_{case}_kwargs"]
+    f = aha.ldrb_aha(r.mesh, r.ffun, r.params["ldrb_markers"], **kwargs)
+    n = r.mesh.topology.index_map(r.mesh.topology.dim).size_local
+    assert np.array_equal(f.x.array[:n], r.cell_values(f"ldrb_aha_{case}"))
+
+
 def test_no_runtime_dependency():
     code = textwrap.dedent(
         """
