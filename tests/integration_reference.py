@@ -9,8 +9,10 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import basix.ufl
 import dolfinx
 import numpy as np
+import ufl
 
 DATA = Path(__file__).parent / "data" / "integration"
 NAMES = ("ukb_biv_10", "ukb_biv_clipped_10", "lv_ellipsoid")
@@ -50,8 +52,9 @@ def load(name: str, comm) -> Reference:
     n = len(points)
     if comm.rank != 0:  # the cells and points are given on rank 0 only: dolfinx distributes them
         points, cells = points[:0], cells[:0]
-    element = dolfinx.fem.coordinate_element(dolfinx.mesh.CellType.tetrahedron, 1)
-    mesh = dolfinx.mesh.create_mesh(comm, cells, element, points)
+    # a UFL domain, so that function spaces can be made on the mesh
+    element = basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,))
+    mesh = dolfinx.mesh.create_mesh(comm, cells, ufl.Mesh(element), points)
 
     fdim = mesh.topology.dim - 1
     mesh.topology.create_entities(fdim)

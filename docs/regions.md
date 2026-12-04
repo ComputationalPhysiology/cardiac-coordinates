@@ -45,6 +45,18 @@ extended scheme (`example_extended_aha_parcellation.m`: levels squeezed into `ab
 basal band and bridge regions) is not used. On a flat-base (Cobiveco) mesh there are no valves, so
 `RV-OUTLET`, `RV-INLET` and `LVOT` stay empty; `regions` returns the names of empty regions.
 
+## Template regions: `cardiac_coordinates.aha`
+
+`regions` works on any mesh that has coordinates. `cardiac_coordinates.aha` holds the other method,
+moved here from cardiac-geometriesx with the same names, tags and results: `biv_aha` and
+`biv_regions(mesh, ffun, markers, landmarks, rv_septum_fraction=0.5)` tag a UK Biobank
+biventricular mesh (the 17 AHA segments and, for `biv_regions`, the 15 RV regions and the LVOT, in
+the tags above) from the atlas's landmarks (`landmarks_<case>.json` of ukb-atlas >= 2.2:
+`insertion`, `rv_freewall`, `rv_septum`, `valves`), and `lv_aha` tags a prolate-ellipsoid LV.
+Use it when the mesh has those landmarks and you want the regions of the template; use `regions`
+for everything else (Cobiveco meshes, other atlases, any mesh with coordinates). The two differ in
+how they place the regions (see the comparison in the [reference page](reference.md)).
+
 ## Our tags and the authors' tags
 
 ```{warning}

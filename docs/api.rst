@@ -17,6 +17,9 @@ API reference
 .. automodule:: cardiac_coordinates.regions
     :members:
 
+.. automodule:: cardiac_coordinates.aha
+    :members:
+
 .. automodule:: cardiac_coordinates.cli
     :members:
 

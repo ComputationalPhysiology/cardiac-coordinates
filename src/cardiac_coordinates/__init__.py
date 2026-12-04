@@ -2,7 +2,7 @@
 
 __version__ = "0.1.0.dev0"
 
-from . import uvc  # noqa: E402, F401  (registers the UVC result class for `load`)
+from . import aha, uvc  # noqa: E402, F401  (`aha`: template regions; `uvc` registers the UVC result class)
 from .bridges import BridgePathError  # noqa: E402
 from .inputs import from_cobiveco_folder, read  # noqa: E402
 from .io import load, save  # noqa: E402
