@@ -450,7 +450,7 @@ by the chirality of the heart: anterior is the side of the cross product of the 
 the base-to-apex direction (`CHIRALITY` = +1). We measured it against the BiV UVC on two BiV meshes,
 with the BiV septum centre as the anchor; the rule gives the sign of the BiV φ on 0.95 of the LV
 vertices with |φ| between 0.3 and 2.8 (0.94 on a BiV ellipsoid, 0.96 on the UK Biobank mean shape;
-the opposite sign 0.06 and 0.04). The rest is where the plain angle and the BiV φ differ ([below](#plain-angle-and-biv-φ)).
+the opposite sign 0.06 and 0.04). The rest is where the plain angle and the BiV φ differ (see *Plain angle and BiV φ* below).
 `anterior_point` overrides the rule: its side is φ > 0 (`info["phi_anchor"]["sign_rule"]` is then
 `"anterior_point"`, else `"chirality"`). A point in the plane of the long axis and the anchor direction
 gives no side and raises a `ValueError`.

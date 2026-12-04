@@ -197,9 +197,13 @@ def test_centreline_gap_rule(lv_ellipsoid, caplog):
     assert line.centres[top][0] < -2.0 + h  # it lies at or below x = -2 (within a band)
     # the bins below it saw no change
     np.testing.assert_array_equal(line.centres[:top], line0.centres[:top])
-    # the held tangents are the long axis (no difference between equal centres)
-    np.testing.assert_array_equal(
-        line.tangents[top + 1 :], np.broadcast_to(-axis, line.tangents[top + 1 :].shape)
+    # the held tangents are the long axis (no difference between equal centres); to rounding, which
+    # differs between platforms (1 ulp on x86 CI)
+    np.testing.assert_allclose(
+        line.tangents[top + 1 :],
+        np.broadcast_to(-axis, line.tangents[top + 1 :].shape),
+        rtol=0,
+        atol=1e-12,
     )
     # evaluated: constant above the held level and below the lowest one
     c, _ = line.at(np.array([line.z[top], 0.99, 1.0, 1.5]))
