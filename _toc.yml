@@ -10,6 +10,7 @@ parts:
     - file: demos/cobivecox_patient.py
     - file: demos/ukb_mean.py
     - file: demos/uvc_ukb.py
+    - file: demos/uvc_lv_only.py
 
   - caption: Documentation
     chapters:

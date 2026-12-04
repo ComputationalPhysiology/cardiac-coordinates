@@ -62,6 +62,47 @@ def biv_flat_serial(_biv_flat_geo):
 
 
 @pytest.fixture(scope="session")
+def _lv_ellipsoid_geo(tmp_path_factory):
+    from cardiac_geometries.mesh import lv_ellipsoid
+
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(tmp_path_factory.mktemp("lv_ellipsoid") if comm.rank == 0 else None, root=0)
+    geo = lv_ellipsoid(outdir, psize_ref=3, comm=comm)
+    return geo, outdir
+
+
+@pytest.fixture(scope="session")
+def lv_ellipsoid(_lv_ellipsoid_geo):
+    """LV ellipsoid (psize_ref 3; long axis x, apex at x = -20, base at x = 5): (mesh, ffun,
+    markers) with the facet markers ENDO, EPI, BASE."""
+    geo, _ = _lv_ellipsoid_geo
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def lv_ellipsoid_serial(_lv_ellipsoid_geo):
+    """The same mesh as `lv_ellipsoid`, whole on every rank (MPI.COMM_SELF)."""
+    from cardiac_geometries.geometry import Geometry
+
+    _, outdir = _lv_ellipsoid_geo
+    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def lv_ellipsoid_p2(_lv_ellipsoid_geo, tmp_path_factory):
+    """The `lv_ellipsoid` with geometry degree 2 (the same vertices plus mid-edge nodes)."""
+    from cardiac_geometries.mesh import lv_ellipsoid
+
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(
+        tmp_path_factory.mktemp("lv_ellipsoid_p2") if comm.rank == 0 else None, root=0
+    )
+    geo = lv_ellipsoid(outdir, psize_ref=3, order=2, comm=comm)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
 def _biv_fine_geo(tmp_path_factory):
     from cardiac_geometries.mesh import biv_ellipsoid
 
@@ -383,13 +424,29 @@ def ukb_mean_3mm(ukb_mean_3mm_geo):
 
 
 @pytest.fixture(scope="session")
-def ukb_lv_3mm(request, tmp_path_factory):
+def _ukb_lv_3mm_geo(request, tmp_path_factory):
+    return _ukb_mean_geometry(request, tmp_path_factory, 3.0, geometry="lv")
+
+
+@pytest.fixture(scope="session")
+def ukb_lv_3mm(_ukb_lv_3mm_geo):
     """The UKB mean shape, LV only (``geometry="lv"``: LV_ENDO, EPI, RV_SEPTUM, SEPTAL_BRIDGE, MV,
     AV), at ``char_length`` 3 mm (about 5 800 vertices). ``(mesh, ffun, markers)``, markers
     ``name -> [tag]``."""
-    geo, _ = _ukb_mean_geometry(request, tmp_path_factory, 3.0, geometry="lv")
+    geo, _ = _ukb_lv_3mm_geo
     markers = {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
     return geo.mesh, geo.ffun, markers
+
+
+@pytest.fixture(scope="session")
+def ukb_lv_3mm_serial(_ukb_lv_3mm_geo):
+    """The same mesh as `ukb_lv_3mm` (the same folder, not meshed again), whole on every rank
+    (MPI.COMM_SELF): the serial reference."""
+    from cardiac_geometries.geometry import Geometry
+
+    _, outdir = _ukb_lv_3mm_geo
+    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    return geo.mesh, geo.ffun, _facet_markers(geo)
 
 
 @pytest.fixture(scope="session")

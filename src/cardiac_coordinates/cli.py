@@ -9,10 +9,13 @@
             [--trajectory-petsc-option KEY=VALUE]
         --method uvc [--apex X Y Z] [--septum-method laplace|normals [--septum-seed X Y Z]
             [--t-sept T]] [--bridges lv [rv] | --no-bridges] [--z-fronts single|per_source]
+            [--septum-point X Y Z] [--anterior-point X Y Z]
 
 ``--method cobiveco`` (the default) computes Cobiveco or CobivecoX (`result.compute`), ``--method
 uvc`` the Universal Ventricular Coordinates of Bayer et al. 2018 (`uvc.compute`, defaults as
-there: bridges on a mesh with the four valves). An option of the other method is an error.
+there: bridges on a mesh with the four valves; a mesh without an RV endocardium marker is
+LV-only, which takes ``--septum-point`` and ``--anterior-point`` but not the septum options). An
+option of the other method is an error.
 
 ``--names``, ``--fiber-methods``, ``--petsc-option`` and ``--trajectory-petsc-option`` take one
 item each and can be repeated, before or after INPUT. PETSc options are ``KEY=VALUE`` without the
@@ -68,6 +71,8 @@ _METHOD_OPTIONS = {
         "bridges": "--bridges",
         "no_bridges": "--no-bridges",
         "z_fronts": "--z-fronts",
+        "septum_point": "--septum-point",
+        "anterior_point": "--anterior-point",
     },
 }
 
@@ -180,7 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="KEY=NAME",
         help="remap a marker name, e.g. --names lv_endo=LV --names rv_endo=RV (repeatable; keys: "
-        "lv_endo, rv_endo, epi, base, mv, av, tv, pv, and rv_septum with --method uvc)",
+        "lv_endo, rv_endo, epi, base, mv, av, tv, pv, and rv_septum, septal_bridge with "
+        "--method uvc)",
     )
 
     p.add_argument(
@@ -267,6 +273,23 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("single", "per_source"),
         help="single (default): z from the true distance to the base; per_source: @uvc's one "
         "front per base vertex",
+    )
+    uvc.add_argument(
+        "--septum-point",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="LV-only meshes: a point whose direction from the straight LV long axis through the "
+        "endocardial centre is phi = 0 (default: the centre of the first of RV_SEPTUM, "
+        "SEPTAL_BRIDGE, AV that is present, else the fixed global x or y axis; docs/uvc.md)",
+    )
+    uvc.add_argument(
+        "--anterior-point",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="LV-only meshes: a point on the side of phi > 0 (default: the anterior side by the "
+        "hearts' chirality)",
     )
 
     solver = p.add_argument_group("solvers")
@@ -363,6 +386,10 @@ def _uvc_options(args: argparse.Namespace) -> dict[str, Any]:
         out["bridges"] = tuple(args.bridges)
     if args.z_fronts is not None:
         out["z_fronts"] = args.z_fronts
+    if args.septum_point is not None:
+        out["septum_point"] = args.septum_point
+    if args.anterior_point is not None:
+        out["anterior_point"] = args.anterior_point
     return out
 
 

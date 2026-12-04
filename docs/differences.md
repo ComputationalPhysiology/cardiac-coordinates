@@ -27,7 +27,9 @@ of our choices is presented as the authors'.
 - **Files.** One VTKHDF file per result, with the metadata in an HDF5 group next to the VTKHDF data
   ([Files](#files)).
 - **UVC.** The paper (Bayer 2018) over Cobiveco's `@uvc` for z (one front), the junction split (two
-  large pieces) and ρ at the apex vertex; `@uvc` kept for the rest ([UVC](#uvc)).
+  large pieces) and ρ at the apex vertex; `@uvc` kept for the rest ([UVC](#uvc)). A mesh of the left
+  ventricle alone has an LV-only UVC that is this package's own definition, with no paper or code
+  ([LV-only UVC](#lv-only-uvc)).
 
 ## The code vs the papers and comments
 
@@ -728,6 +730,33 @@ with `@uvc` runs so.
     one). The LV bridge's ρ can differ slightly from that of `bridges=("lv",)` at and next to a shared
     vertex, as its ring value there comes from the RV ventricle's ρ. If the bridges ever shared a cell,
     the RV bridge would fall back.
+
+### LV-only UVC
+
+There is no paper or code for UVC on a mesh with the left ventricle alone (Bayer et al. 2018 and `@uvc`
+need both ventricles), so this is the package's own definition, designed 2026-12-03 and approved by the
+author (`uvc.lv_rotational`, `uvc.convert`). Where it uses the BiV UVC it is the same code: z, ρ, the
+LV bridge. What is new, and why:
+
+- **φ is a plain angle** around a curved centreline of the LV cavity, not a Laplace solution: without the
+  RV there is no interface to pin ±π/2 to. φ = 0 is the direction of an anchor (the user's
+  `septum_point`, else the RV septum or septal bridge, else the aortic valve, else a fixed axis), taken
+  from the straight long axis through the endocardial centre of area. It is not comparable with the BiV φ
+  near the septum ([UVC](uvc.md#lv-only-meshes)).
+- **The sign is chirality, measured:** anterior is the side of cross(anchor direction, base-to-apex),
+  which agrees with the BiV φ on 0.95 of the LV vertices on two meshes (not exact: the plain angle is
+  not the Laplace angle). `anterior_point` overrides it.
+- **The centreline has an adaptive number of bins,** N = max(3, min(20, floor(L / 2h))). The design
+  fixed N = 20; on an LV ellipsoid at 3 mm bins narrower than the mesh gave φ errors up to 0.40 rad, so the
+  count follows the mesh size (0.11 rad next to the apex with 4 bins).
+- **A facet with any vertex at z > 1** (on the bridge) is dropped from the centreline, not by its
+  mean z: a facet that only touches the bridge would put a sliver of the missing sector into a top bin.
+- **ρ at a rim** as in the BiV UVC: a vertex on `LV_ENDO` and `EPI` is 1, on `LV_ENDO` and an RV-facing
+  surface 0, which keeps the endocardium at 0.
+- **The conversion to Cobiveco's `rt`** is `(5/6 − φ/2π) mod 1`: the direction was measured on a
+  CobivecoX case (98.5 % of 338 604 edges rise in `rt` where φ falls), not assumed. On the bridge
+  `rt = 1.25 + φ/4π`, `ab = 1 + 2(z − 1)`, `tm = 1 − ρ`, `tv = 0`, and `rtSin`, `rtCos` are the sine and
+  cosine of 2π `rt` everywhere, the bridge included, as CobivecoX stores them.
 
 ### UKB meshes
 

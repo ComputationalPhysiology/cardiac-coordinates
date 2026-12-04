@@ -4,7 +4,9 @@
 (2018) on a biventricular dolfinx mesh, as Cobiveco's MATLAB class `@uvc` implements them, in
 parallel and independent of the number of MPI ranks. The result is a `UVC`; `save`, `load` and the
 command line (`cardiac-coordinates INPUT -o OUTPUT --method uvc`) handle it as they handle Cobiveco's
-`Coordinates`. The demo [UVC on the UK Biobank mean shape](/demos/uvc_ukb.py) runs it.
+`Coordinates`. The demo [UVC on the UK Biobank mean shape](/demos/uvc_ukb.py) runs it. A mesh of the
+left ventricle alone gets an LV-only UVC ([LV-only meshes](#lv-only-meshes); demo
+[LV-only UVC](/demos/uvc_lv_only.py)), which is this package's definition, not Bayer's.
 
 | coordinate | range | meaning |
 |---|---|---|
@@ -96,13 +98,17 @@ not reach it and the rotational step raises a `ValueError`. On the UK Biobank me
 | `t_sept` | 0.005 | the threshold of `"normals"` on 1 − n·n′ (measured on geo1; the paper's 0.05 leaks over the whole RV) |
 | `bridges` | the bridges whose valves the mesh has | `("lv", "rv")`, one of them, or `()`: no bridge, every valve facet is the base (`@uvc`) |
 | `z_fronts` | `"single"` | the true shortest distance to the base (paper); `"per_source"`: `@uvc`'s one fast-marching front per base vertex (z differs by at most 0.0086) |
+| `septum_point` | none | LV-only meshes: a point whose direction from the long axis is φ = 0 ([LV-only meshes](#lv-only-meshes)) |
+| `anterior_point` | none | LV-only meshes: a point on the side of φ > 0 (the default is the anterior side by chirality) |
 | `petsc_options` | `solvers.default_petsc_options` | PETSc options of every Laplace solve |
 
 `septum_seed` and `t_sept` need `septum_method="normals"` (`compute` raises a `ValueError` otherwise, and the command line's `--septum-seed` and `--t-sept` an error).
 
 The command line has the same options: `--apex X Y Z`, `--septum-method`, `--septum-seed X Y Z`,
-`--t-sept`, `--bridges lv rv` / `--no-bridges` and `--z-fronts`. An option of the other method is an
-error.
+`--t-sept`, `--bridges lv rv` / `--no-bridges` and `--z-fronts`, and for LV-only meshes
+`--septum-point X Y Z` and `--anterior-point X Y Z`. An option of the other method is an error, and so
+is an option of the other geometry (the septum options on an LV-only mesh, the two points on a
+biventricular one).
 
 ## Result and info
 
@@ -368,12 +374,140 @@ What differs, and why:
   Laplace split. Their RV φ is not bounded by ±π/2 (its range runs from −1.6 to −1.2 at the
   lowest up to 1.5 to 1.8 at the highest), so their RV φ may not have the ±π/2 interface values of Bayer 2018 and `@uvc`.
 
-**The KCL patient mesh** (P079, `data/large/patients/4-mesh-uvc.vtk` of the paper repository; point
-data `COORDS_PHI`, `COORDS_RHO`, `COORDS_Z`, element tags 1, 3, 4) is not compared. It is an LV-only
-mesh: one endocardial and one epicardial surface (found from its ρ = 0 and ρ = 1 facets, without
-the base), 67 cm³. Its tags 1, 3 and 4 are tissue classes inside the LV wall, not ventricles: each
-spans the whole range of ρ. BiV UVC does not apply, and there is no LV-only UVC yet. The script
-reports these surface counts (`--kcl`).
+**A KCL patient mesh with CARP UVC** (point data `COORDS_PHI`, `COORDS_RHO`, `COORDS_Z`, element tags
+1, 3, 4) is an LV-only mesh: one endocardial and one epicardial surface, 67 cm³, 120 681 vertices and
+615 323 tetrahedra. Its tags 1, 3 and 4 are tissue classes inside the LV wall, not ventricles: each
+spans the whole range of ρ. BiV UVC does not apply; it is compared with the
+[LV-only UVC](#lv-only-meshes) below. The script reports the surface counts (`--kcl`).
+
+**On this mesh the LV-only UVC agrees with CARP's ρ to a median of 0.015, z to 0.049 and φ, after the
+best constant rotation, to 0.19 rad (11°).** It has no surface tags, so we recovered them from CARP's
+own fields: a facet of the boundary is `EPI` where all three vertices have ρ = 1, `LV_ENDO` where
+they have ρ = 0 and `BASE` where they have z = 1 (all within 1e-6; the base first). This gave 38 866
+`EPI`, 30 417 `LV_ENDO` and 6 348 `BASE` facets and no facet in two classes, and 7 facets, at the rims,
+in none: the surfaces are recovered cleanly. There is no septum or valve marker, so the clue is
+`"fixed"` and φ = 0 is the global x axis; `info["phi_anchor"]` has the chirality rule and the
+centreline has 20 bins. The computation takes 5 s serially.
+
+| field | |ours − CARP|: median / p95 | note |
+|---|---|---|
+| z | 0.049 / 0.116 | correlation 0.990 |
+| ρ | 0.015 / 0.055 | |
+| φ | 0.188 / 0.536 rad | after a constant rotation of −2.89 rad (−165°) of ours against CARP's, the sign as CARP's |
+
+CARP's φ has our sign convention: with the opposite sign the median is 1.41 rad (the best rotation for
+each sign). The rotation is the offset between our fixed φ = 0 and CARP's, which the markers cannot
+give; a `septum_point` in CARP's φ = 0 direction removes it. The z difference is of the size of the
+published-cohort comparison above, whose differences come from the apex and the normalisation of z.
+The check is a scratch script and is not part of the package.
+
+## LV-only meshes
+
+**A mesh with the left ventricle alone gets a UVC in which z and ρ are those of the BiV UVC and φ is a
+plain angle around the centreline of the LV cavity.** Bayer et al. (2018) and `@uvc` need both
+ventricles; this definition of φ has no paper or code ([Differences](differences.md#lv-only-uvc)).
+Use it for LV-only models, such as the KCL patient mesh [above](#published-uvc-fields-kclcarp-pipeline). The demo [LV-only UVC](/demos/uvc_lv_only.py)
+runs it on the UK Biobank LV and on an LV ellipsoid.
+
+**Inputs and detection.** A mesh without an `RV_ENDO` marker is LV-only (`info["geometry"]` is `"lv"`,
+else `"biv"`; there is no flag). It has `LV_ENDO` and `EPI`, and `BASE` or both `MV` and `AV`. The two
+surfaces that faced the cut-away RV, `RV_SEPTUM` and `SEPTAL_BRIDGE`, are optional and are the anchor of
+φ. `TV`, `PV` and `RV_ENDO` are an error: that is a BiV mesh with a marker missing or renamed. If
+boundary facets carry none of the markers (a BiV mesh whose `RV_ENDO` was forgotten), one warning gives
+their number (`info["untagged_boundary_facets"]`); the mesh is still computed as LV-only. `names` also
+maps `septal_bridge`.
+
+**What is computed.**
+
+- **z** as in the BiV UVC: the Laplace solution from the apex to the base and the geodesic that
+  normalises it. The apex is the epicardial vertex farthest from the base along the long axis, or
+  `apex` snapped to the nearest epicardial vertex.
+- **ρ** as in the BiV UVC: 0 on `LV_ENDO`, 1 on the other surfaces but the base. At a rim, a vertex on
+  `LV_ENDO` and `EPI` is 1 and a vertex on `LV_ENDO` and an RV-facing surface is 0 (as in the BiV UVC).
+- **ν** is −1 everywhere, and `septum_facets` is empty.
+- **The LV bridge** (MV to AV) is cut off by default as in the BiV UVC, with its own z (1 to 1.25), ρ
+  and φ (−π at the MV, +π at the AV). `bridges=()` keeps the valves in the base.
+- **φ** is the angle around the long axis, measured at each z from the centreline.
+
+**The anchor: what φ = 0 means.** φ = 0 is the direction from the long axis to the first clue that is
+available. `info["phi_anchor"]["clue"]` says which:
+
+| clue | φ = 0 points to | when |
+|---|---|---|
+| `"user"` | the point `septum_point` | the option is given |
+| `"rv_septum"` | the area centre of the `RV_SEPTUM` facets, else of `SEPTAL_BRIDGE`: the mid-septum | one of the markers is present |
+| `"aortic_valve"` | the area centre of the `AV` facets | there is no such septum marker |
+| `"fixed"` | the global x axis, the global y axis when x is within 25° of the long axis | nothing else; one warning, since φ = 0 then has no anatomical meaning |
+
+A surface without area or whose centre lies on the long axis is skipped (one warning,
+`info["phi_anchor"]["skipped"]`). The direction is the offset of the point from the straight long axis
+through the centre of area of the LV endocardium, with its axial part removed; a `septum_point` on the
+axis raises a `ValueError`. φ then follows the clue's side of the heart, so the same mesh gives a
+different φ with a different clue: compare φ of two LV-only results only with the same clue.
+
+**The sign.** Anterior is φ > 0, as in the BiV UVC. Hearts are not mirror images, so the side is fixed
+by the chirality of the heart: anterior is the side of the cross product of the anchor direction and
+the base-to-apex direction (`CHIRALITY` = +1). We measured it against the BiV UVC on two BiV meshes,
+with the BiV septum centre as the anchor; the rule gives the sign of the BiV φ on 0.95 of the LV
+vertices with |φ| between 0.3 and 2.8 (0.94 on a BiV ellipsoid, 0.96 on the UK Biobank mean shape;
+the opposite sign 0.06 and 0.04). The rest is where the plain angle and the BiV φ differ (see *Plain angle and BiV φ* below).
+`anterior_point` overrides the rule: its side is φ > 0 (`info["phi_anchor"]["sign_rule"]` is then
+`"anterior_point"`, else `"chirality"`). A point in the plane of the long axis and the anchor direction
+gives no side and raises a `ValueError`.
+
+**The sign check.** With the `"rv_septum"` clue and no `anterior_point`, and an `AV` marker, the centre
+of the aortic valve lies anterior of the septum, so its φ must be positive. If it is not, the mesh may be
+mirrored and one warning says so (pass `anterior_point` to override); the sign is kept and the result is in
+`info["phi_anchor"]["phi_sign_check"]`. The other clues and a given `anterior_point` need no check.
+
+**The centreline.** At each z the centre of the cavity is the area-weighted centre of the LV
+endocardial facets in a bin of z; φ is then the angle around the line through these centres (linear in z
+between them, constant outside), so that it follows a curved ventricle. The bins:
+
+- N = max(3, min(20, floor(L / (2h)))) equal bins of z in [0, 1], with L the extent of the LV
+  endocardium along the long axis and h the mean edge length. The bin count adapts because a bin
+  narrower than the mesh holds a ragged piece of the ring whose centre is off the axis by a fraction
+  of h: with 20 bins on an LV ellipsoid at 3 mm the largest error of φ was 0.40 rad, with 4 it is 0.11
+  rad next to the apex and 0.04 rad elsewhere. The count used is `info["centreline_levels"]` (4 on the
+  ellipsoid, 13 on the UK Biobank LV, 20 on the KCL mesh above).
+- A facet goes to the bin of its mean z. A facet with any vertex at z > 1 (on the bridge) goes to none.
+- Above the last bin whose facets leave no angular gap wider than 60° around the long axis (the
+  bridge leaves only part of the ring in the top bins), the centre is held at that bin's.
+- A vertex within 1e-6 mean edge lengths of the centreline (`ON_AXIS`) has no angle: it takes the circular mean of
+  its neighbours' angles.
+
+**Plain angle and BiV φ.** The BiV φ is the solution of Laplace problems between the LV's interface
+to the RV and its free wall; the LV-only φ is a geometric angle. They agree in sign over most of the
+LV (0.95 above) but are not the same function, and **not comparable near the septum**, where the BiV
+φ is pinned at ±π/2 on the RV insertions and the plain angle is not. Do not mix the two in one analysis.
+**φ jumps at the bridge:** on the ventricle φ runs from −π to π around the free wall, and on the LV
+bridge from −π at the MV to +π at the AV, so φ is discontinuous where the bridge meets the ventricle,
+as in the BiV UVC.
+
+**Conversion to Cobiveco.** `uvc.to_cobiveco(result)` returns the fields `ab`, `tm`, `tv`, `rt`,
+`rtSin`, `rtCos` and, with a bridge, `bridge`, as P1 functions on the mesh, without any new
+computation. It raises a `ValueError` for a BiV result.
+
+| Cobiveco | from the LV-only UVC |
+|---|---|
+| `ab` | `z` on the ventricle; `1 + 2 (z − 1)` on the bridge (z in [1, 1.25] becomes [1, 1.5]) |
+| `tm` | `1 − ρ` (Cobiveco's `tm` is 1 on the endocardium) |
+| `tv` | 0 |
+| `rt` | `(5/6 − φ / 2π) mod 1` on the ventricle (the septal anchor, φ = 0, is Cobiveco's mid-septum, 5/6); `1.25 + φ / 4π` on the bridge (1.0 at the MV, 1.5 at the AV) |
+| `rtSin`, `rtCos` | `sin(2π rt)`, `cos(2π rt)` everywhere, the bridge included (as CobivecoX stores them) |
+| `bridge` | the UVC `bridge` |
+
+**rt runs against φ.** We measured the direction on the LV of a CobivecoX case (φ anchored at the BiV
+septum centre): of the 338 604 mesh edges between ventricle vertices with |φ| > 0.5 that change in both
+`rt` and φ, `rt` and φ rise together on 1.5 % and in opposite directions on 98.5 %. So `rt` falls as φ
+rises, hence the minus sign.
+
+The `info` keys of an LV-only result are `geometry`, `phi_anchor` (`clue`, `direction`, `centre`,
+`sign`, `sign_rule`, `chirality`, and `skipped`, `surface` and `phi_sign_check` where they apply),
+`centreline_levels`, `centreline_held_from` (the z from which the centre is held; null if nowhere),
+`apex_method` and `apex`, the z entries `apex_epi`, `apex_nodes`, `geodesic_length` and
+`geodesic_points`, `rho_clipped`, `untagged_boundary_facets`, and the bridge entries and
+`base_from_valves` as for the BiV UVC. On an LV-only mesh `laplace` holds `z` only.
 
 ## Valve bridges
 

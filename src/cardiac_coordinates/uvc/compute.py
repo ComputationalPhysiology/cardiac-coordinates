@@ -27,6 +27,21 @@ records why, and that bridge's valve facets stay in the base; the other bridge i
 With ``bridges=()`` and no ``BASE`` marker all valve facets are the base of the ventricles, as
 ``@uvc`` does for an input surface without a separate base (``info["base_from_valves"]`` is True,
 ``UVC.bridge`` is None); the reference comparison with ``@uvc`` runs so.
+
+**LV-only meshes.** A mesh without an RV endocardium marker (`inputs.is_lv_only`) is LV-only
+(``info["geometry"]`` is ``"lv"``, else ``"biv"``; detected from the markers, no flag): LV_ENDO,
+EPI, BASE or MV and AV, optionally RV_SEPTUM and SEPTAL_BRIDGE (`inputs.lv_boundaries`). If the
+mesh has boundary facets that carry none of these markers (a BiV mesh whose RV_ENDO was
+forgotten?), one warning gives their number (``info["untagged_boundary_facets"]``). The steps
+(`_compute_lv`): the long axis (`bridges.lv_long_axis`), the anchor of φ
+(`lv_rotational.phi_anchor`, from ``septum_point``, else RV_SEPTUM or SEPTAL_BRIDGE, else AV,
+else a fixed axis; ``anterior_point`` sets the sign), the LV bridge (`_lv_bridges`, by default on
+a mesh with MV and AV), the apex (`apicobasal.lv_apex_point`), z (`apicobasal.z_lv`, the base
+with the bridge cut off as above), ρ (`transmural.rho_lv`; in the bridge `bridges.bridge_rho`
+with EPI, BASE and the RV-facing surfaces as its outer surface), the centreline from z on the
+ventricle (`lv_rotational.centreline`), φ around it (`lv_rotational.phi_lv`); on the bridge z,
+ρ and φ are the bridge's, as above. ν = -1 everywhere; ``septum_facets`` is empty and
+``laplace`` holds ``z`` only.
 """
 
 from __future__ import annotations
@@ -42,15 +57,29 @@ import dolfinx
 import numpy as np
 
 from ..bridges import VENTRICLE_VALVES, BridgePathError
-from ..parallel import canonical_ids, gather, owned_to_ghosts
-from .apicobasal import apex_point, z
-from .bridges import ValveBridge, biv_bridge, biv_cut_inputs, bridge_rho
-from .inputs import boundaries
+from ..parallel import canonical_ids, dof_coordinates, gather, owned_to_ghosts
+from .apicobasal import apex_point, lv_apex_point, z, z_lv
+from .bridges import (
+    ValveBridge,
+    biv_bridge,
+    biv_cut_inputs,
+    bridge_rho,
+    lv_bridge,
+    lv_long_axis,
+)
+from .inputs import (
+    LVBoundaries,
+    boundaries,
+    is_lv_only,
+    lv_boundaries,
+    untagged_boundary_facets,
+)
+from .lv_rotational import Anchor, centreline, phi_anchor, phi_lv, sign_check
 from .result import UVC
 from .rotational import _rotational_lv, phi_rv
 from .septum import T_SEPT, SeptumMethod, rv_septum
 from .split import _facet_mask, _owned_facets, fill, split
-from .transmural import rho
+from .transmural import rho, rho_lv
 
 __all__ = ["BRIDGES", "compute"]
 
@@ -133,6 +162,44 @@ def _bridges(V, ffun, b, s, septum, which, petsc_options, info) -> dict[str, Val
     return out
 
 
+def _lv_bridges(
+    V, ffun, b: LVBoundaries, long_axis, anchor: Anchor, petsc_options, info
+) -> dict[str, ValveBridge]:
+    """The LV bridge of an LV-only mesh: `bridges.lv_bridge` with the epicardium and the surfaces
+    that faced the RV as the bridge's outer surface. The ring's septal side is the RV-facing
+    surfaces' vertices, or, on a mesh without them, the LV endocardial vertices on the negative
+    side of the plane through the endocardium's centre of area (``anchor.info["centre"]``, the
+    one `lv_rotational.phi_anchor` projects from) spanned by the long axis and the anchor
+    direction: ``anchor.sign * ((x - c) . cross(anchor.direction, long_axis)) < 0`` (spec §5.4
+    step 4); the side test uses the straight ``long_axis``. A failed cut gives ``{}`` (one
+    warning, ``info["bridge_fallback"]["lv"]``, the valves are the base), else ``{"lv": bridge}``
+    and ``info["bridges"]["lv"]``. Collective."""
+    mesh = V.mesh
+    if b.rv_facing:
+        septal = _facet_mask(V, _owned_facets(mesh, ffun, b.rv_facing))
+    else:
+        side = anchor.sign * (
+            (dof_coordinates(V) - np.asarray(anchor.info["centre"]))
+            @ np.cross(anchor.direction, long_axis)
+        )
+        septal = _facet_mask(V, _owned_facets(mesh, ffun, [b.lv_endo])) & (side < 0)
+    try:
+        br = lv_bridge(
+            V,
+            ffun,
+            b.cobiveco(),
+            long_axis,
+            septal,
+            outer=[b.epi, *b.rv_facing],
+            petsc_options=petsc_options,
+        )
+    except BridgePathError as e:  # raised on every rank together
+        _fallback(V, "lv", str(e), info)
+        return {}
+    info.setdefault("bridges", {})["lv"] = br.info
+    return {"lv": br}
+
+
 def _fallback(V, ventricle: str, reason: str, info: dict) -> None:
     """One warning (rank 0) and ``info["bridge_fallback"][ventricle]`` for a failed cut."""
     valves = " and ".join(k.upper() for k in VENTRICLE_VALVES[ventricle])
@@ -158,6 +225,28 @@ def _bridge_base(V, ffun, b, brs: Sequence[ValveBridge]) -> np.ndarray:
     return base
 
 
+def _which_bridges(
+    bridges: Sequence[str] | None, has: Mapping[str, bool], lv_only: bool = False
+) -> tuple[str, ...]:
+    """The ``bridges`` argument of `compute` checked, in canonical order without duplicates;
+    None gives the bridges whose valves the mesh has (``has``). A ValueError for an unknown
+    bridge, a bridge without its valves, or ``"rv"`` on an LV-only mesh (``lv_only``)."""
+    if bridges is None:  # author's decision: bridges by default on valve meshes
+        bridges = tuple(v for v in BRIDGES if has[v])
+    bridges = tuple(bridges) if not isinstance(bridges, str) else (bridges,)
+    unknown = sorted(set(bridges) - set(BRIDGES))
+    if unknown:
+        raise ValueError(f"unknown bridges {unknown}; choose from {list(BRIDGES)}")
+    if lv_only and "rv" in bridges:
+        raise ValueError("the RV bridge needs a biventricular mesh; this mesh is LV-only")
+    bridges = tuple(v for v in BRIDGES if v in bridges)  # canonical order, no duplicates
+    for v in bridges:
+        if not has[v]:
+            valves = " and ".join(k.upper() for k in VENTRICLE_VALVES[v])
+            raise ValueError(f"the {v.upper()} bridge needs the {valves} markers")
+    return bridges
+
+
 def compute(
     mesh: dolfinx.mesh.Mesh,
     ffun: dolfinx.mesh.MeshTags,
@@ -166,13 +255,16 @@ def compute(
     names: Mapping[str, str] | None = None,
     apex: Sequence[float] | np.ndarray | None = None,
     septum_seed: Sequence[float] | np.ndarray | None = None,
-    septum_method: SeptumMethod = "laplace",
+    septum_method: SeptumMethod | None = None,
     t_sept: float | None = None,
     z_fronts: str = "single",
     bridges: Sequence[str] | None = None,
+    septum_point: Sequence[float] | np.ndarray | None = None,
+    anterior_point: Sequence[float] | np.ndarray | None = None,
     petsc_options: dict | None = None,
 ) -> UVC:
-    """Compute the Universal Ventricular Coordinates of a biventricular mesh. Collective.
+    """Compute the Universal Ventricular Coordinates of a biventricular or LV-only mesh.
+    Collective.
 
     Parameters
     ----------
@@ -184,16 +276,23 @@ def compute(
     markers
         ``name -> (tag, dim)`` or ``name -> [tag]``, with LV_ENDO, RV_ENDO, EPI and BASE (or the
         four valves MV, AV, TV, PV; without BASE all valve facets are the base, as ``@uvc``) and
-        optionally RV_SEPTUM (`uvc.inputs.boundaries`).
+        optionally RV_SEPTUM (`uvc.inputs.boundaries`). Without RV_ENDO the mesh is LV-only:
+        LV_ENDO, EPI and BASE or MV and AV, optionally RV_SEPTUM and SEPTAL_BRIDGE
+        (`uvc.inputs.lv_boundaries`, module docstring).
     names
-        Remaps marker names per key, e.g. ``{"lv_endo": "LV", "rv_septum": "SEPTUM"}``.
+        Remaps marker names per key, e.g. ``{"lv_endo": "LV", "rv_septum": "SEPTUM"}`` (LV-only
+        also ``"septal_bridge"``).
     apex
         The apex point (3,) z starts from (`apicobasal.apex_point`); default Cobiveco's apex.
+        LV-only: snapped to the nearest epicardial vertex (`apicobasal.lv_apex_point`); default
+        the epicardial vertex farthest from the base along the long axis.
     septum_seed
         A point (3,) near the septum, the seed of ``septum_method="normals"`` (`septum.rv_septum`).
+        Biventricular meshes only.
     septum_method, t_sept
-        How the RV septum is found when there is no RV_SEPTUM marker (`septum.rv_septum`);
-        ``t_sept`` (default `septum.T_SEPT`) and ``septum_seed`` need ``septum_method="normals"``.
+        How the RV septum is found when there is no RV_SEPTUM marker (`septum.rv_septum`):
+        ``"laplace"`` (the default, None) or ``"normals"``; ``t_sept`` (default `septum.T_SEPT`)
+        and ``septum_seed`` need ``septum_method="normals"``. Biventricular meshes only.
     z_fronts
         ``"single"`` (default): z measures the true shortest distance to the base (Bayer 2018 §2.4);
         ``"per_source"``: ``@uvc``'s one fast-marching front per base vertex, which differs from it
@@ -202,7 +301,15 @@ def compute(
         The valve bridges to cut off (Bayer 2018 §2.9.2, `bridges`): ``"lv"``, the LV bridge
         (needs MV and AV), ``"rv"``, the RV bridge (needs TV and PV), both, or ``()``, none (all
         valve facets are the base, as ``@uvc``). Default (None): the bridges whose valves the mesh
-        has (``("lv", "rv")`` on a mesh with the four valves, ``()`` on a flat base).
+        has (``("lv", "rv")`` on a mesh with the four valves, ``()`` on a flat base). LV-only:
+        ``("lv",)`` or ``()``, default ``("lv",)`` with MV and AV.
+    septum_point
+        LV-only meshes: a point (3,) whose direction from the long axis is φ = 0
+        (`lv_rotational.phi_anchor`); default the RV septum's centre, else the septal bridge's,
+        else the aortic valve's, else a fixed axis.
+    anterior_point
+        LV-only meshes: a point (3,) on the side of φ > 0; default the anterior side by the
+        hearts' chirality (`lv_rotational.CHIRALITY`).
     petsc_options
         PETSc options of every Laplace solve (default `solvers.default_petsc_options`).
 
@@ -213,9 +320,10 @@ def compute(
         Laplace solution) and ``lap1`` to ``lap4`` (the intermediate solutions of φ in the LV),
         the last four as functions on the whole mesh, 0 outside the LV submesh. ``options``
         records the inputs (``names``, ``apex_given`` and ``apex``, ``septum_method``,
-        ``t_sept``, ``septum_seed``, ``z_fronts``, ``petsc_options``); ``info`` the choices made and
-        the
-        fallbacks taken (JSON-able): ``bridges`` (per bridge cut: the counts of
+        ``t_sept``, ``septum_seed``, ``z_fronts``, ``bridges``, ``septum_point``,
+        ``anterior_point``, ``petsc_options``; the options a geometry does not take are None);
+        ``info`` the choices made and the fallbacks taken (JSON-able): ``geometry`` (``"biv"``
+        or ``"lv"``), ``bridges`` (per bridge cut: the counts of
         `bridges.ValveBridge`), ``bridges_shared_vertices`` (with both bridges: the vertices on
         both), ``bridge_fallback`` (per bridge that could not be cut: why),
         ``septum_method`` (and ``septum_fallback``), ``septum_empty``,
@@ -225,24 +333,69 @@ def compute(
         all valve facets are the base: a recorded choice, no warning). Every fallback also logs
         one warning (rank 0, logger ``cardiac_coordinates``).
 
+        On an LV-only mesh ``laplace`` holds ``z`` only, ``nu`` is -1, ``septum_facets`` is
+        empty, and ``info`` has, besides ``geometry``, the bridge entries, ``base_from_valves``,
+        ``apex_method``, ``apex``, ``rho_clipped`` (as BiV, `transmural.rho_lv`) and the entries
+        of `apicobasal.z_lv`:
+        ``untagged_boundary_facets`` (the boundary facets without any of the markers),
+        ``phi_anchor`` (`lv_rotational.Anchor.info`: ``clue``, ``direction``, ``sign``,
+        ``sign_rule``, ..., and ``phi_sign_check`` when the markers' RV septum anchors φ and
+        `lv_rotational.sign_check` applies), ``centreline_levels`` (the z bins of the
+        centreline) and ``centreline_held_from`` (the z from which its centre is held, None
+        if nowhere).
+
     Raises
     ------
     ValueError
         For missing, misnamed or partial markers, an unknown ``septum_method``, a ``t_sept`` that
         is not positive, a ``septum_seed`` or ``t_sept`` without ``septum_method="normals"``, a
         ``z_fronts`` other than the two, or an ``apex`` or ``septum_seed`` that is not a finite
-        point, or ``bridges`` with an unknown bridge or without its valves:
-        checked before any solve, on every rank. Also, from the steps, for a
+        point, or ``bridges`` with an unknown bridge or without its valves, ``septum_point`` or
+        ``anterior_point`` on a biventricular mesh, ``septum_method``, ``t_sept``,
+        ``septum_seed`` or the RV bridge on an LV-only mesh, a ``septum_point`` or
+        ``anterior_point`` that is not a finite point:
+        checked before any solve, on every rank (a ``septum_point`` on the long axis, or an
+        ``anterior_point`` in the plane of the axis and the anchor, before any solve too, from
+        `lv_rotational.phi_anchor`). Also, from the steps, for a
         mesh whose septum is so thin
         that the LV has no interface inside the mesh (no junction curves, such as a one-cell-thick
         septum), and the other cases named in `rotational` and `apicobasal` (on every rank).
     """
     from .. import __version__
 
+    if is_lv_only(markers, names):
+        return _compute_lv(
+            mesh,
+            ffun,
+            markers,
+            names=names,
+            apex=apex,
+            septum_seed=septum_seed,
+            septum_method=septum_method,
+            t_sept=t_sept,
+            z_fronts=z_fronts,
+            bridges=bridges,
+            septum_point=septum_point,
+            anterior_point=anterior_point,
+            petsc_options=petsc_options,
+        )
     # everything that depends on the arguments only is checked before any solve
     b = boundaries(markers, names)
+    lv_args = [
+        k
+        for k, v in (("septum_point", septum_point), ("anterior_point", anterior_point))
+        if v is not None
+    ]
+    if lv_args:
+        verb = "applies" if len(lv_args) == 1 else "apply"
+        raise ValueError(
+            f"{' and '.join(lv_args)} {verb} to LV-only meshes (without an RV endocardium "
+            "marker), not to a biventricular mesh"
+        )
     apex_p = _point("apex", apex)
     seed_p = _point("septum_seed", septum_seed)
+    if septum_method is None:
+        septum_method = "laplace"
     if septum_method not in ("laplace", "normals"):
         raise ValueError(f"septum_method must be 'laplace' or 'normals', got {septum_method!r}")
     if septum_method != "normals":  # as the CLI's --septum-seed / --t-sept
@@ -257,17 +410,7 @@ def compute(
     if z_fronts not in ("single", "per_source"):
         raise ValueError(f"z_fronts must be 'single' or 'per_source', got {z_fronts!r}")
     has = {v: all(getattr(b, k) is not None for k in VENTRICLE_VALVES[v]) for v in BRIDGES}
-    if bridges is None:  # author's decision: bridges by default on valve meshes
-        bridges = tuple(v for v in BRIDGES if has[v])
-    bridges = tuple(bridges) if not isinstance(bridges, str) else (bridges,)
-    unknown = sorted(set(bridges) - set(BRIDGES))
-    if unknown:
-        raise ValueError(f"unknown bridges {unknown}; choose from {list(BRIDGES)}")
-    bridges = tuple(v for v in BRIDGES if v in bridges)  # canonical order, no duplicates
-    for v in bridges:
-        if not has[v]:
-            valves = " and ".join(k.upper() for k in VENTRICLE_VALVES[v])
-            raise ValueError(f"the {v.upper()} bridge needs the {valves} markers")
+    bridges = _which_bridges(bridges, has)
 
     info: dict[str, Any] = {"base_from_valves": b.base is None}  # updated after the cut
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
@@ -333,6 +476,7 @@ def compute(
     }
     for key, f in laplace.items():
         f.name = key
+    info["geometry"] = "biv"  # added last: base_from_valves stays the first entry
     z_f.name = "z"
     rho_f.name = "rho"
     return UVC(
@@ -349,6 +493,8 @@ def compute(
             "septum_seed": None if seed_p is None else [float(v) for v in seed_p],
             "z_fronts": z_fronts,
             "bridges": list(bridges),
+            "septum_point": None,
+            "anterior_point": None,
             "petsc_options": None if petsc_options is None else dict(petsc_options),
         },
         version=__version__,
@@ -360,6 +506,132 @@ def compute(
         phi_cos=_field(V, np.cos(phi_values), "phi_cos"),
         bridge=bridge,
         septum_facets=np.asarray(septum, dtype=np.int32),
+        apex=np.asarray(apex_used, dtype=float),
+        info=info,
+    )
+
+
+def _compute_lv(
+    mesh: dolfinx.mesh.Mesh,
+    ffun: dolfinx.mesh.MeshTags,
+    markers: Mapping[str, tuple[int, int] | Sequence[int]],
+    *,
+    names: Mapping[str, str] | None,
+    apex: Sequence[float] | np.ndarray | None,
+    septum_seed: Sequence[float] | np.ndarray | None,
+    septum_method: SeptumMethod | None,
+    t_sept: float | None,
+    z_fronts: str,
+    bridges: Sequence[str] | None,
+    septum_point: Sequence[float] | np.ndarray | None,
+    anterior_point: Sequence[float] | np.ndarray | None,
+    petsc_options: dict | None,
+) -> UVC:
+    """`compute` on an LV-only mesh (the module docstring, "LV-only meshes"). Collective."""
+    from .. import __version__
+
+    # everything that depends on the arguments only is checked before any solve
+    b = lv_boundaries(markers, names)
+    biv_args = [
+        k
+        for k, v in (
+            ("septum_method", septum_method),
+            ("septum_seed", septum_seed),
+            ("t_sept", t_sept),
+        )
+        if v is not None
+    ]
+    if biv_args:
+        verb = "applies" if len(biv_args) == 1 else "apply"
+        raise ValueError(
+            f"{' and '.join(biv_args)} {verb} to biventricular meshes (the RV septum); this mesh "
+            "has no RV endocardium marker and is LV-only"
+        )
+    apex_p = _point("apex", apex)
+    septum_p = _point("septum_point", septum_point)
+    anterior_p = _point("anterior_point", anterior_point)
+    if z_fronts not in ("single", "per_source"):
+        raise ValueError(f"z_fronts must be 'single' or 'per_source', got {z_fronts!r}")
+    which = _which_bridges(
+        bridges, {"lv": b.mv is not None and b.av is not None, "rv": False}, lv_only=True
+    )
+
+    comm = mesh.comm
+    info: dict[str, Any] = {"base_from_valves": b.base is None, "geometry": "lv"}
+    tags = [t for t in (b.lv_endo, b.epi, b.base, b.mv, b.av) if t is not None] + b.rv_facing
+    untagged = untagged_boundary_facets(mesh, ffun, tags)
+    info["untagged_boundary_facets"] = untagged
+    if untagged and comm.rank == 0:
+        rv_endo = dict(names or {}).get("rv_endo", "RV_ENDO")
+        logger.warning(
+            "UVC: %d boundary facets carry none of the given markers; the mesh was taken as "
+            "LV-only (no %s marker): if it is biventricular, give its RV endocardium",
+            untagged,
+            rv_endo,
+        )
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    long_axis = lv_long_axis(V, ffun, b.cobiveco())
+    anchor = phi_anchor(V, ffun, b, long_axis, septum_point=septum_p, anterior_point=anterior_p)
+    brs = _lv_bridges(V, ffun, b, long_axis, anchor, petsc_options, info) if which else {}
+    info["base_from_valves"] = b.base is None and not brs
+    base = _bridge_base(V, ffun, b, list(brs.values())) if brs else None
+    apex_used = lv_apex_point(V, ffun, b, long_axis, apex_p, info)
+    z_f, z_laplace = z_lv(V, ffun, b, apex_used, petsc_options, info, fronts=z_fronts, base=base)
+    rho_f = rho_lv(V, ffun, b, petsc_options, info)
+    # the bridge's z and ρ (its ρ with the ventricle's on the ring, as BiV); the centreline then
+    # sees the ventricle only (it leaves out the facets with z > 1)
+    rho_vent = rho_f.x.array.copy()
+    outer = [t for t in (b.epi, b.base) if t is not None] + b.rv_facing
+    for br in brs.values():
+        on = br.vertices
+        values = bridge_rho(V, ffun, b.cobiveco(), br, rho_vent, petsc_options, outer=outer)
+        rho_f.x.array[on] = values[on]
+        z_f.x.array[on] = br.z[on]
+    line = centreline(V, ffun, b, z_f, long_axis)
+    info["centreline_levels"] = int(line.n_levels)
+    info["centreline_held_from"] = line.held_from
+    # the mirror check (spec §5.3) for the septal anchor of the markers; a user's sign needs none
+    if anchor.clue == "rv_septum" and anchor.info["sign_rule"] != "anterior_point":
+        sign_check(anchor, line, b, V, ffun)
+    info["phi_anchor"] = anchor.info
+    phi_values = phi_lv(V, z_f, line, anchor).x.array.copy()
+    bridge = _field(V, np.zeros(phi_values.size), "bridge") if which else None
+    for v, br in brs.items():
+        on = br.vertices
+        phi_values[on] = br.phi[on]
+        assert bridge is not None
+        bridge.x.array[on] = _BRIDGE_VALUE[v]
+
+    z_laplace.name = "z"
+    z_f.name = "z"
+    rho_f.name = "rho"
+    return UVC(
+        mesh=mesh,
+        ffun=ffun,
+        markers={k: tuple(int(t) for t in v) for k, v in markers.items()},
+        laplace={"z": z_laplace},
+        options={
+            "names": dict(names or {}),
+            "apex_given": apex_p is not None,
+            "apex": None if apex_p is None else [float(v) for v in apex_p],
+            "septum_method": None,
+            "t_sept": None,
+            "septum_seed": None,
+            "z_fronts": z_fronts,
+            "bridges": list(which),
+            "septum_point": None if septum_p is None else [float(v) for v in septum_p],
+            "anterior_point": None if anterior_p is None else [float(v) for v in anterior_p],
+            "petsc_options": None if petsc_options is None else dict(petsc_options),
+        },
+        version=__version__,
+        z=z_f,
+        rho=rho_f,
+        phi=_field(V, phi_values, "phi"),
+        nu=_field(V, -np.ones(phi_values.size), "nu"),
+        phi_sin=_field(V, np.sin(phi_values), "phi_sin"),
+        phi_cos=_field(V, np.cos(phi_values), "phi_cos"),
+        bridge=bridge,
+        septum_facets=np.empty(0, dtype=np.int32),
         apex=np.asarray(apex_used, dtype=float),
         info=info,
     )

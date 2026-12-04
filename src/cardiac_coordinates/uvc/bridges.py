@@ -572,15 +572,12 @@ def biv_rv_bridge(
     return biv_bridge(V, ffun, b, split, septum_facets, "rv", petsc_options)
 
 
-def lv_long_axis(
-    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: Boundaries
-) -> np.ndarray:
-    """A long axis for the cut on a mesh without the Cobiveco heart axes (an LV-only mesh): the
-    direction most orthogonal to the LV endocardial normals (`axes.compute_long_axis`, as
-    Cobiveco's ``longAx``), oriented from the centre of the MV and AV vertices towards the LV
-    endocardium's centre of area (base to apex). The surfaces are gathered in canonical order, so
-    the axis is the same on every partition. Collective."""
-    from ..axes import center_of_area, compute_long_axis
+def canonical_surface_getter(V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags):
+    """A function ``surface(tags) -> (points, triangles)`` of the facets with any of ``tags``,
+    gathered in canonical order (`parallel.canonical_ids`): ``points`` (n, 3) the exact
+    coordinates of the surface vertices sorted by canonical id, ``triangles`` (m, 3) indexing
+    them (rows sorted, then sorted by row), the same on every rank. Collective (here and at every
+    call)."""
     from ..surfaces import boundary_surface
 
     canon = canonical_ids(V)
@@ -601,8 +598,40 @@ def lv_long_axis(
         tri = np.sort(rank[surf.triangles], axis=1)
         return x[c[order]], tri[np.lexsort(tri.T[::-1])]
 
+    return surface
+
+
+def orientation_tags(b: Any) -> list[int]:
+    """The facet tags whose vertices orient the long axis: MV and AV, else BASE (a flat base).
+
+    Raises
+    ------
+    ValueError
+        If the boundaries have none of them.
+    """
+    tags = [t for t in (b.mv, b.av) if t is not None]
+    if not tags and b.base is not None:
+        tags = [b.base]
+    if not tags:
+        raise ValueError("the boundaries have neither MV/AV nor BASE facets to orient the axis")
+    return tags
+
+
+def lv_long_axis(
+    V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, b: Boundaries
+) -> np.ndarray:
+    """A long axis for the cut on a mesh without the Cobiveco heart axes (an LV-only mesh): the
+    direction most orthogonal to the LV endocardial normals (`axes.compute_long_axis`, as
+    Cobiveco's ``longAx``), oriented from the centre of the MV and AV vertices (of the BASE
+    vertices on a flat base, without MV and AV) towards the LV
+    endocardium's centre of area (base to apex). The surfaces are gathered in canonical order, so
+    the axis is the same on every partition. Collective."""
+    from ..axes import center_of_area, compute_long_axis
+
+    surface = canonical_surface_getter(V, ffun)
     endo_pts, endo_tri = surface([b.lv_endo])
-    valve_pts, _ = surface([t for t in (b.mv, b.av) if t is not None])
+    # a flat base (no MV/AV; an LV-only mesh) orients from the BASE facets' vertices
+    valve_pts, _ = surface(orientation_tags(b))
     direction = center_of_area(endo_pts, endo_tri) - valve_pts.mean(axis=0)
     return compute_long_axis(endo_pts, endo_tri, direction)
 
@@ -614,6 +643,7 @@ def bridge_rho(
     br: ValveBridge,
     rho: np.ndarray,
     petsc_options: dict | None = None,
+    outer: Sequence[int] | None = None,
 ) -> np.ndarray:
     """ρ in the bridge: a Laplace solution on the bridge cells with 0 on the ventricle's
     endocardium (the LV endocardium; for the RV bridge RV_ENDO and RV_SEPTUM), 1 on
@@ -623,10 +653,11 @@ def bridge_rho(
     and the ventricle's ρ does not change: an extra ρ = 1 on BASE in the ventricle's own solve
     moved ρ next to the bridge by up to 0.85 (548 vertices > 0.1 on CHD3667101), since the
     ventricle's BASE is free there. Clipped to [0, 1] (the discrete maximum principle). Returns
-    values per local dof of ``V`` (NaN off the bridge). Collective."""
+    values per local dof of ``V`` (NaN off the bridge). ``outer``: the tags of the bridge's outer
+    surface (default EPI and BASE, those present). Collective."""
     mesh = V.mesh
-    tags = [t for t in (b.epi, b.base) if t is not None]
-    outer = _facet_mask(V, _owned_facets(mesh, ffun, tags))
+    tags = [t for t in (b.epi, b.base) if t is not None] if outer is None else list(outer)
+    outer_dofs = _facet_mask(V, _owned_facets(mesh, ffun, tags))
     valves = _facet_mask(V, _owned_facets(mesh, ffun, list(b.valves.values())))
     if br.ventricle == "lv":
         endo_tags = [b.lv_endo]
@@ -635,7 +666,7 @@ def bridge_rho(
     endo = _facet_mask(V, _owned_facets(mesh, ffun, endo_tags))
     ring = br.ring
     zero = endo & ~ring
-    one = outer & ~valves & ~endo & ~ring
+    one = outer_dofs & ~valves & ~endo & ~ring
     sub = submesh(mesh, np.flatnonzero(br.cells).astype(np.int32))
     pd = sub.parent_dofs
     g = dolfinx.fem.Function(sub.V)

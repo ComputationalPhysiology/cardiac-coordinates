@@ -76,6 +76,7 @@ cardiac-coordinates INPUT -o OUTPUT [--variant cobiveco|cobivecox] [--names KEY=
 cardiac-coordinates INPUT -o OUTPUT --method uvc [--names KEY=NAME] [--apex X Y Z]
     [--septum-method laplace|normals [--septum-seed X Y Z] [--t-sept T]]
     [--bridges lv [rv] | --no-bridges] [--z-fronts single|per_source] [--petsc-option KEY=VALUE]
+    [--septum-point X Y Z] [--anterior-point X Y Z]   # LV-only meshes (no RV_ENDO marker)
 ```
 
 `--method cobiveco` is the default. The options of one method are an error with the other (exit

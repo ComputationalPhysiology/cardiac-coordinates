@@ -425,6 +425,13 @@ def test_cli_uvc_options_parsed():
         "z_fronts": "single",
     }
     assert _uvc_options(build_parser().parse_args(io + ["--no-bridges"]))["bridges"] == ()
+    args = build_parser().parse_args(
+        io + ["--septum-point", "1", "2", "3", "--anterior-point", "4", "5", "6"]
+    )
+    assert _uvc_options(args) == {
+        "septum_point": [1.0, 2.0, 3.0],
+        "anterior_point": [4.0, 5.0, 6.0],
+    }
     with pytest.raises(SystemExit):  # one or the other
         build_parser().parse_args(io + ["--bridges", "lv", "--no-bridges"])
     with pytest.raises(SystemExit):
@@ -441,6 +448,8 @@ def test_cli_method_options_bad(biv_flat, shared_tmp, capsys):
     uvc = base + ["--method", "uvc"]
     cases = {
         "--apex applies to --method uvc, not cobiveco": base + ["--apex", "0", "0", "0"],
+        "--septum-point, --anterior-point apply to --method uvc": base
+        + ["--septum-point", "0", "0", "0", "--anterior-point", "0", "0", "1"],
         "--no-bridges, --z-fronts apply to --method uvc": base
         + ["--no-bridges", "--z-fronts", "single"],
         "--variant applies to --method cobiveco, not uvc": uvc + ["--variant", "cobiveco"],
@@ -459,3 +468,25 @@ def test_cli_method_options_bad(biv_flat, shared_tmp, capsys):
         if MPI.COMM_WORLD.rank == 0:
             assert "Traceback" not in err, message
             assert message in err, (message, err)
+
+
+@pytest.mark.mpi
+def test_cli_lv_points(lv_ellipsoid, shared_tmp, capsys):
+    """``--septum-point`` and ``--anterior-point`` reach `uvc.compute` on an LV-only mesh and land
+    in the saved ``options``; the septum point anchors φ (clue ``"user"``)."""
+    path = _write(shared_tmp, lv_ellipsoid)
+    mfile = _write_json(shared_tmp / "m.json", _markers_json(lv_ellipsoid))
+    out = shared_tmp / "uvc_lv.vtkhdf"
+    argv = [str(path), "-o", str(out), "--markers", str(mfile), "--method", "uvc"]
+    argv += ["--names", "lv_endo=ENDO", "--septum-point", "-5", "8", "0"]
+    argv += ["--anterior-point", "-5", "0", "8"]
+    assert main(argv) == 0
+    printed = capsys.readouterr().out
+    if MPI.COMM_WORLD.rank == 0:
+        assert "uvc on" in printed and "bridges: none" in printed
+    got = load(out, MPI.COMM_WORLD)
+    assert got.options["septum_point"] == [-5.0, 8.0, 0.0]
+    assert got.options["anterior_point"] == [-5.0, 0.0, 8.0]
+    assert got.info["geometry"] == "lv"
+    assert got.info["phi_anchor"]["clue"] == "user"
+    assert got.info["phi_anchor"]["sign_rule"] == "anterior_point"
