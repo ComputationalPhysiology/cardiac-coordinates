@@ -867,10 +867,6 @@ def biv_regions(
     return tags, biv_region_markers()
 
 
-def _ldrb_markers(markers: dict) -> dict[str, list[int]]:
-    return {k: [v] if isinstance(v, int) else list(v) for k, v in markers.items()}
-
-
 def ldrb_aha(
     mesh: dolfinx.mesh.Mesh,
     ffun: dolfinx.mesh.MeshTags,
@@ -886,7 +882,8 @@ def ldrb_aha(
     Collective.
 
     ``markers`` are fenicsx-ldrb's (``base``, ``lv``, ``epi``, ``rv``, optionally ``apex``; the
-    output of ``ldrb.ldrb.transform_markers``). In each dof of ``function_space`` the region
+    output of ``ldrb.ldrb.transform_markers``), each an integer or a sequence of integers (Python
+    or numpy). In each dof of ``function_space`` the region
     (1 LV, 2 RV, 3 septum) is taken from the epi and lv_rv solutions as the fibers'
     ``marker_scalar`` is, and the level from the apex-to-base solution normalised by its extremes:
     values with apex-to-base in (``mid_base``, ``base_max``) (times the sum of the extremes) keep
@@ -894,9 +891,9 @@ def ldrb_aha(
     (LV 4, RV 5, septum 6); the other dofs are 0. The extremes are taken over all ranks, so that
     the result does not depend on the number of ranks.
     """
-    from .fiber_laplace import _space_from_string, bayer_laplacians
+    from .fiber_laplace import _as_lists, _space_from_string, bayer_laplacians
 
-    solutions = bayer_laplacians(mesh, ffun, _ldrb_markers(markers), petsc_options)
+    solutions = bayer_laplacians(mesh, ffun, _as_lists(markers), petsc_options)
     V = _space_from_string(function_space, mesh, dim=1)
     points = V.element.interpolation_points
     points = points() if callable(points) else points

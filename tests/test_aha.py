@@ -100,6 +100,24 @@ def test_ldrb_aha_matches_release(case):
     assert np.array_equal(f.x.array[:n], r.cell_values(f"ldrb_aha_{case}"))
 
 
+@pytest.mark.mpi
+@pytest.mark.parametrize("form", ["numpy scalar", "numpy list", "numpy array"])
+def test_ldrb_aha_accepts_numpy_integers(form):
+    """Markers given as numpy integers (scalars, lists of them, arrays) give the released levels."""
+    r = ref.load("ukb_biv_clipped_10", MPI.COMM_WORLD)
+    markers = r.params["ldrb_markers"]
+    if form == "numpy scalar":
+        assert all(len(v) == 1 for v in markers.values())
+        markers = {k: np.int32(v[0]) for k, v in markers.items()}
+    elif form == "numpy list":
+        markers = {k: [np.int64(x) for x in v] for k, v in markers.items()}
+    else:
+        markers = {k: np.asarray(v, dtype=np.int32) for k, v in markers.items()}
+    f = aha.ldrb_aha(r.mesh, r.ffun, markers, **r.params["ldrb_aha_defaults_kwargs"])
+    n = r.mesh.topology.index_map(r.mesh.topology.dim).size_local
+    assert np.array_equal(f.x.array[:n], r.cell_values("ldrb_aha_defaults"))
+
+
 def test_no_runtime_dependency():
     code = textwrap.dedent(
         """

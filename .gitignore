@@ -33,6 +33,7 @@ docs/_build/
 # Data caches
 .cache/
 data/
+!tests/data/
 
 # Demo outputs
 demos/biv_flat/
