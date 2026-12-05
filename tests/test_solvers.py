@@ -371,3 +371,20 @@ def test_normalized_gradient_tie_by_centroid(order):
     left = int(np.argmin(mid[:, 0]))
     assert np.linalg.norm(vec[left]) > 0.99 and vec[left][0] < 0  # towards x = -2
     assert np.allclose(vec[middle], vec[left], atol=1e-12)
+
+
+@pytest.mark.mpi
+def test_normalized_gradient_cell_sign():
+    """cell_sign flips the gradient cell by cell, also where the shared vertices of flipped and
+    unflipped cells have u != 0 (a nodal flip of u would get those cells wrong)."""
+    mesh, V, _ = _box()
+    u = dolfinx.fem.Function(V)
+    u.interpolate(lambda p: p[0] + 1.0)
+    n = mesh.topology.index_map(3).size_local + mesh.topology.index_map(3).num_ghosts
+    mid = dolfinx.mesh.compute_midpoints(mesh, 3, np.arange(n, dtype=np.int32))
+    sign = np.where(mid[:, 0] > 0.5, -1.0, 1.0)
+    T = normalized_gradient(u, cell_sign=sign)
+    t = T.x.array.reshape(-1, 3)[T.function_space.dofmap.list[:, 0]]
+    assert np.allclose(t, sign[:, None] * np.array([1.0, 0.0, 0.0]), atol=1e-12)
+    with pytest.raises(ValueError, match="cell_sign has shape"):
+        normalized_gradient(u, cell_sign=sign[:-1])

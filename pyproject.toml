@@ -10,11 +10,14 @@ authors = [{name = "Henrik Finsberg", email = "henriknf@simula.no"}]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering",
 ]
 keywords = ["cardiac", "coordinates", "biventricular", "cobiveco"]
-urls = {Homepage = "https://github.com/finsberg/cardiac-coordinates" }
 requires-python = ">=3.12"
 dependencies = [
     "fenics-dolfinx>=0.10.0",
@@ -22,6 +25,12 @@ dependencies = [
     "numpy",
     "scipy",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ComputationalPhysiology/cardiac-coordinates"
+Documentation = "https://computationalphysiology.github.io/cardiac-coordinates"
+Source = "https://github.com/ComputationalPhysiology/cardiac-coordinates"
+Tracker = "https://github.com/ComputationalPhysiology/cardiac-coordinates/issues"
 
 [project.readme]
 file = "README.md"
@@ -133,6 +142,15 @@ sign_tags = false
 tag_name = "v{new_version}"
 tag_message = "Bump version: {current_version} → {new_version}"
 current_version = "0.1.0.dev0"
+parse = """(?x)
+    (?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)
+    (\\.(?P<release>dev)(?P<dev>\\d+))?
+"""
+serialize = ["{major}.{minor}.{patch}.{release}{dev}", "{major}.{minor}.{patch}"]
+
+[tool.bumpversion.parts.release]
+optional_value = "final"
+values = ["dev", "final"]
 
 [[tool.bumpversion.files]]
 filename = "pyproject.toml"

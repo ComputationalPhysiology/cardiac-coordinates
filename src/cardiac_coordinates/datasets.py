@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -13,6 +14,8 @@ __all__ = ["COBIVECOX_CASES", "cobivecox_zip", "extract_case"]
 COBIVECOX_FILE = "CobivecoX_TOF_patient_specific_data.zip"
 COBIVECOX_URL = f"https://zenodo.org/records/10577973/files/{COBIVECOX_FILE}?download=1"
 COBIVECOX_SIZE = 195_883_497
+#: seconds a blocking socket operation of the download may take before it fails
+DOWNLOAD_TIMEOUT = 60.0
 COBIVECOX_SHA256 = "88ebace8e53d800eb9ac569df10a8d7c1772718e7a2986428856cddbb7fae4f5"
 COBIVECOX_CASES: tuple[str, ...] = (
     "CHD0017001",
@@ -65,7 +68,10 @@ def cobivecox_zip(cache: Path | None = None) -> Path:
         return target
     cache.mkdir(parents=True, exist_ok=True)
     part = target.with_suffix(".part")
-    urllib.request.urlretrieve(COBIVECOX_URL, part)  # noqa: S310 (fixed https URL)
+    # a timeout per blocking socket operation, so a stalled connection fails instead of hanging
+    with urllib.request.urlopen(COBIVECOX_URL, timeout=DOWNLOAD_TIMEOUT) as response:  # noqa: S310
+        with open(part, "wb") as f:
+            shutil.copyfileobj(response, f)
     _check(part)
     part.replace(target)
     return target

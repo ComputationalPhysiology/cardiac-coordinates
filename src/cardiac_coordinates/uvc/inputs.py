@@ -183,7 +183,9 @@ def lv_boundaries(
     names = dict(names or {})
     unknown = sorted(set(names) - set(LV_NAMES) - set(_LV_ABSENT))
     if unknown:
-        raise ValueError(f"unknown name keys {unknown}; valid keys are {sorted(LV_NAMES)}")
+        raise ValueError(
+            f"unknown name keys {unknown}; valid keys are {sorted([*LV_NAMES, *_LV_ABSENT])}"
+        )
     lookup = {**LV_NAMES, **names}
     for key in _LV_ABSENT:
         name = names.get(key, DEFAULT_NAMES[key])

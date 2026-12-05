@@ -193,10 +193,15 @@ cells only.
   candidate remains, the ridge vertex (not on BASE) nearest to `HeartAxes.apex` is used (MATLAB would solve
   without a zero value).
 - Flipped transmural field: MATLAB negates the nodal `tm` on the vertices of the RV cells of `m1` and
-  interpolates it to `m2`. Here the nodal `tm` is negated on the vertices of `Septum.rv_cells`. The vertices
-  shared by an LV and an RV cell are septal and carry `tm = 0`, so per cell this is exactly `-grad tm` in RV
-  cells and `grad tm` in LV cells; the normalised gradient's nearest-cell fallback for degenerate cells then
-  borrows an already flipped vector. No interpolation between meshes is needed.
+  interpolates it to `m2`. Here `grad tm` is negated per cell, in the cells of `Septum.rv_cells`
+  (`solvers.normalized_gradient(..., cell_sign=...)`), before the nearest-cell fallback for degenerate cells,
+  which then borrows an already flipped vector. A nodal flip gives the same field only where every vertex
+  shared by an LV and an RV cell has `tm = 0`. That holds for Cobiveco, but not always for CobivecoX, whose
+  septum is derived again on the ventricle submesh while `tm` is the whole mesh's: on the UKB mean mesh at
+  3 mm, 7 of 535 shared vertices have `tm` between 0.54 and 1, and a nodal flip pointed the tangent the wrong
+  way in 37 cells around them. The per-cell flip changes the CobivecoX `rt` near those vertices (23 of 9900
+  vertices by more than 0.01, within about 11 mm) and, through the `rt` isolines it is built on, `ab` by up
+  to 0.06; Cobiveco is unchanged bit for bit. No interpolation between meshes is needed.
 - Trajectory distances (consequence of no remeshing): on the staircase, a group of ridge vertices where the
   trajectories leave a cell set can be touched by fewer cells than it has vertices, so the least-squares
   system `sum (T . grad d - 1)^2` is singular (exact null vectors supported on the outflow ridge). MATLAB's
@@ -679,7 +684,7 @@ with `@uvc` runs so.
   ρ and φ are computed as without the bridge, on the LV submesh that still holds the bridge cells, and
   are then replaced on the bridge:
   - **ρ in the bridge** is its own Laplace solution on the bridge cells: 0 on the LV endocardium; 1 on
-    the bridge's outer surface, EPI and also BASE (controller ruling: the CobivecoX patients tag the
+    the bridge's outer surface, EPI and also BASE (the CobivecoX patients tag the
     bridge's outer wall BASE, where `@uvc`'s rule leaves ρ free, and ρ stayed below 0.14 to 0.62 in the
     bridge on eight patients); and the ventricle's ρ on the ring, so ρ is continuous there. It is
     clipped to [0, 1]. A first version set ρ = 1 on the bridge's BASE vertices inside the ventricle's

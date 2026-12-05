@@ -17,8 +17,8 @@ no paper or code, docs/differences.md).
    plain angle and BiV's Laplace angle part, near the apex on biv_fine and the base on UKB).
    ``anterior_point`` overrides the sign. `sign_check`: the AV centre must have φ > 0 when the
    RV-facing surfaces and the AV are both present (one warning if not).
-3. **The centreline** (`centreline`): N equal bins of z in [0, 1], adaptive (controller ruling,
-   2026-12-03, on spec §5.4 step 1, which fixes N = 20): N = min(`N_LEVELS`, floor(L / (2 h))),
+3. **The centreline** (`centreline`): N equal bins of z in [0, 1], adaptive rather than a fixed
+   N = 20: N = min(`N_LEVELS`, floor(L / (2 h))),
    at least `MIN_LEVELS`, with L the extent of the LV endocardium along the straight long axis
    and h the mean edge length, so that a bin is not narrower than the mesh (narrower bins hold a
    sparse, ragged piece of the ring whose centre is off the axis by a fraction of h, and the
@@ -34,10 +34,11 @@ no paper or code, docs/differences.md).
    in (−π, π]. A vertex within `ON_AXIS` mean edge lengths of the centreline takes the circular
    mean of φ over its edge neighbours off it (0 if it has none).
 
-Parallel layout: centres and areas are exact sums over owned facets (`parallel.exact_sum`); the
-gap test and the on-axis rule work on gathered data in canonical order; so the anchor and the
-centreline are the same on any number of ranks, and φ follows z (whose Laplace solve differs by
-the Krylov tolerance between partitions).
+Parallel layout: centres and areas are exact sums over owned facets (`parallel.exact_sum`), of
+per-facet terms that can differ in the last bits between partitions (the vertex order of a facet
+is local); the gap test and the on-axis rule work on gathered data in canonical order; so the
+anchor and the centreline agree to round-off on any number of ranks, and φ follows z (whose
+Laplace solve differs by the Krylov tolerance between partitions).
 """
 
 from __future__ import annotations
@@ -84,6 +85,9 @@ MIN_LEVELS = 3
 MAX_GAP_DEG = 60.0
 #: on the axis or the centreline: within this many mean edge lengths
 ON_AXIS = 1e-6
+#: a ventricle z overshoots 1 by round-off (about 1e-10); a vertex with z above 1 + this is on a
+#: valve bridge
+Z_BRIDGE_TOL = 1e-8
 #: the anterior side (φ > 0) is the side of ``CHIRALITY * cross(a₀, base-to-apex)`` (module
 #: docstring: measured on the pinned BiV meshes)
 CHIRALITY = 1.0
@@ -129,8 +133,9 @@ def _area_centre(
     facets: np.ndarray | None = None,
 ) -> np.ndarray:
     """The area-weighted centre of the facets with any of ``tags`` (or of the given local
-    ``facets``; only the owned ones count), (3,); NaN when they have no area. Exact sums, so the
-    same bits on any partition. Collective."""
+    ``facets``; only the owned ones count), (3,); NaN when they have no area. The sums over the
+    facets are exact, but each facet's area and centre come from its vertices in the rank's local
+    order, so the result can differ in the last bits between partitions. Collective."""
     mesh = V.mesh
     if facets is None:
         facets = _owned_facets(mesh, ffun, tags or [])
@@ -308,7 +313,8 @@ def centreline(
     Raises
     ------
     ValueError
-        If no LV endocardial facet lies off the bridge (every vertex z <= 1; on every rank).
+        If no LV endocardial facet lies off the bridge (one with every vertex
+        z <= 1 + Z_BRIDGE_TOL; on every rank).
     """
     mesh = V.mesh
     comm = mesh.comm
@@ -323,7 +329,8 @@ def centreline(
     n = max(MIN_LEVELS, min(N_LEVELS, int(math.floor(length / (2.0 * h)))))
     zd = np.asarray(z.x.array)[dofs]
     zf = zd.mean(axis=1)
-    keep = np.all(zd <= 1.0, axis=1)  # a vertex with z > 1: on a valve bridge
+    # a vertex with z > 1: on a valve bridge (a ventricle z overshoots 1 by round-off only)
+    keep = np.all(zd <= 1.0 + Z_BRIDGE_TOL, axis=1)
     cut = bool(comm.allreduce(int(not keep.all()), op=MPI.MAX))  # a bridge was cut
     dofs, x, area, zf = dofs[keep], x[keep], area[keep], zf[keep]
     level = np.clip(np.floor(zf * n), 0, n - 1).astype(int)

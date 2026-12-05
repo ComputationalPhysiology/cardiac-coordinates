@@ -93,3 +93,10 @@ def test_untagged_boundary_facets(lv_ellipsoid, lv_ellipsoid_serial):
     assert untagged_boundary_facets(smesh, sffun, short) == n
     assert untagged_boundary_facets(smesh, sffun, full) == 0
     assert MPI.COMM_WORLD.allreduce(n, op=MPI.MAX) == n
+
+
+def test_lv_boundaries_unknown_key_lists_every_valid_key():
+    """The message lists the BiV keys an LV-only mesh accepts too (rv_endo, tv, pv)."""
+    ok = {"LV_ENDO": (1, 2), "EPI": (2, 2), "BASE": (3, 2)}
+    with pytest.raises(ValueError, match=r"valid keys are \[.*'pv'.*'rv_endo'.*'tv'\]"):
+        lv_boundaries(ok, {"nonsense": "X"})

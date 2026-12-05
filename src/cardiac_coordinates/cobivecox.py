@@ -55,7 +55,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from .apicobasal import apicobasal_on
+from .apicobasal import apicobasal_on, solve_3x3
 from .axes import HeartAxes
 from .bridges import LV_BRIDGE, RV_BRIDGE, Bridges
 from .markers import Boundaries
@@ -252,7 +252,7 @@ def _bary_values(sm: Submesh, pts: np.ndarray, values: list[np.ndarray], k: int 
         cdofs = Vs.dofmap.list[owned[idx]]  # (npts, kk, 4)
         X = xs[cdofs]
         T = np.transpose(X[:, :, 1:] - X[:, :, :1], (0, 1, 3, 2))
-        lam = np.linalg.solve(T, (pts[:, None, :] - X[:, :, 0])[..., None])[..., 0]
+        lam = solve_3x3(T, (pts[:, None, :] - X[:, :, 0])[..., None])[..., 0]
         bary = np.concatenate([1.0 - lam.sum(axis=2, keepdims=True), lam], axis=2)
         inside = bary.min(axis=2) >= -1e-10
         d = np.where(inside, 0.0, d)  # a containing cell wins
@@ -587,7 +587,7 @@ def cobivecox_coordinates(
         rt_b, has_b = _to_parent(V, r.sm, r.rt)
         ab_b, _ = _to_parent(V, r.sm, r.ab)
         on = bridge == lab
-        if not np.all(has_b[on]):
+        if mesh.comm.allreduce(int(not np.all(has_b[on])), op=MPI.MAX):
             raise RuntimeError(f"a {name.upper()} bridge vertex without a bridge cell")
         rt[on] = rt_b[on]
         ab[on] = ab_b[on]

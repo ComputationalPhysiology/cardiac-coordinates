@@ -17,6 +17,9 @@ API reference
 .. automodule:: cardiac_coordinates.regions
     :members:
 
+.. automodule:: cardiac_coordinates.aha
+    :members:
+
 .. automodule:: cardiac_coordinates.cli
     :members:
 
@@ -33,4 +36,21 @@ API reference
     :members:
 
 .. automodule:: cardiac_coordinates.datasets
+    :members:
+
+Universal Ventricular Coordinates
+---------------------------------
+
+.. automodule:: cardiac_coordinates.uvc
+
+.. autofunction:: cardiac_coordinates.uvc.compute
+
+.. autofunction:: cardiac_coordinates.uvc.boundaries
+
+.. autofunction:: cardiac_coordinates.uvc.to_cobiveco
+
+.. autoclass:: cardiac_coordinates.uvc.UVC
+    :members:
+
+.. autoclass:: cardiac_coordinates.uvc.UVCBoundaries
     :members:

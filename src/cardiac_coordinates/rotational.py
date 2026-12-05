@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -343,7 +345,7 @@ def rotational_on(
     """Rotational coordinate on the P1 space ``V`` of any mesh (the whole mesh, or a submesh such
     as the CobivecoX ventricles), given its boundary sets. Collective.
 
-    ``rv_cells``: per local cell, True in the RV (``tm`` is negated there); ``tm`` and
+    ``rv_cells``: per local cell, True in the RV (``grad(tm)`` is negated there); ``tm`` and
     ``ridge_laplace``: P1 functions on ``V``; ``base_dofs``: local dofs (owned and ghost, the same
     on every rank) where the apicobasal Laplace solution is 1; ``epi_dofs``: local dofs of the
     epicardium (septal-volume vertices there without a ridge label take the nearest label).
@@ -352,7 +354,7 @@ def rotational_on(
     anterior/posterior split by the nearest septal-curve point [``idsAnt``, ``idsPost``], apex
     vertices [``idsApex``] and the apicobasal Laplace solution to the base [``abLaplace``], ridge
     labels copied to the unlabelled epicardial vertices of the septal volume, tangent field
-    ``grad(tm_flipped) x grad(ab_laplace)`` with tm negated in the RV [``rtGrad``], and the
+    ``grad(tm) x grad(ab_laplace)`` with grad(tm) negated in RV cells [``rtGrad``], and the
     trajectory distances from the posterior and anterior ridge on the septal volume and the free
     wall separately. ``rt = 2/3 d_post/(d_ant + d_post)`` on the free wall and
     ``2/3 + 1/3 (1 - d_post/(d_ant + d_post))`` on the septal volume (which wins on the ridge),
@@ -388,12 +390,10 @@ def rotational_on(
     epi[np.asarray(epi_dofs, dtype=np.int32)] = True
     sept_labels = _copy_epicardial_septal_labels(V, labels, in_sept & epi, x)
 
-    # tangent field: tm negated in the RV (nodal; the septal vertices, shared by LV and RV cells,
-    # have tm = 0, so per cell this is exactly -grad(tm) in RV cells and grad(tm) in LV cells)
-    tm_flipped = dolfinx.fem.Function(V)
-    rv = _cell_dof_flags(V, rv_cells)
-    tm_flipped.x.array[:] = np.where(rv, -1.0, 1.0) * tm.x.array
-    t_tm = normalized_gradient(tm_flipped)
+    # tangent field: grad(tm) negated in RV cells, cell by cell. (A nodal flip of tm is the same
+    # only where every vertex shared by LV and RV cells has tm = 0: true for Cobiveco, not on
+    # the CobivecoX ventricle submesh, whose septum is derived anew while tm is the whole mesh's.)
+    t_tm = normalized_gradient(tm, cell_sign=np.where(np.asarray(rv_cells, dtype=bool), -1.0, 1.0))
     t_ab = normalized_gradient(ab)
     rt_grad = dolfinx.fem.Function(t_tm.function_space)
     rt_grad.x.array[:] = np.cross(t_tm.x.array.reshape(-1, 3), t_ab.x.array.reshape(-1, 3)).ravel()
@@ -407,7 +407,7 @@ def rotational_on(
     ratio_free = _rt_on(sm_free, labels, rt_grad, trajectory_petsc_options, "free_wall")
     rt_sept, has_sept = _to_parent(V, sm_sept, 2.0 / 3.0 + 1.0 / 3.0 * (1.0 - ratio_sept))
     rt_free, has_free = _to_parent(V, sm_free, 2.0 / 3.0 * ratio_free)
-    if not np.all(has_sept | has_free):
+    if mesh.comm.allreduce(int(not np.all(has_sept | has_free)), op=MPI.MAX):
         raise RuntimeError("a vertex in neither the septal volume nor the free wall")
     values = np.where(has_sept, rt_sept, rt_free)
     # MATLAB min(max(rt, 0), 1) maps NaN (0/0) to 0

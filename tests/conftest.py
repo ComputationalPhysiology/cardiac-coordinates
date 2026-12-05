@@ -1,6 +1,12 @@
 import os
 import shutil
 
+# One thread for OpenMP and the threaded BLAS (set before numpy, PETSc or MUMPS load them):
+# threaded MUMPS/BLAS round-off is not reproducible run to run, and on the UKB mean mesh that is
+# enough to change whether a bridge path needs its fallback (test_bridge_fallback_ukb failed
+# about one run in three with 18 threads). A value set by the caller is kept.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 from mpi4py import MPI
 
 import pytest

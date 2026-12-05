@@ -46,12 +46,12 @@ p95 < 0.06; bridges `rt` median < 0.005 and `ab` median < 0.025.
 |---|---|---|---|---|---|---|
 | CHD0017001 | 154755 | 2.3e-03 | 8.9e-03 | 2.4e-03 | 1.2e-02 | 69 |
 | CHD0033401 | 175369 | 2.5e-03 | 1.2e-02 | 2.3e-03 | 1.1e-02 | 32 |
-| CHD1055302 | 134865 | 1.9e-03 | 6.4e-03 | 3.0e-03 | 1.6e-02 | 35 |
+| CHD1055302 | 134865 | 1.9e-03 | 6.4e-03 | 3.1e-03 | 1.6e-02 | 35 |
 | CHD3568301 | 224266 | 2.4e-03 | 1.2e-02 | 2.8e-03 | 2.2e-02 | 69 |
 | CHD3667101 | 167225 | 2.0e-03 | 9.8e-03 | 7.1e-03 | 2.0e-02 | 35 |
-| CHD4918401 | 120086 | 3.0e-03 | 1.2e-02 | 4.3e-03 | 1.5e-02 | 36 |
+| CHD4918401 | 120086 | 3.0e-03 | 1.2e-02 | 4.2e-03 | 1.4e-02 | 36 |
 | CHD5287101 | 179121 | 3.1e-03 | 1.6e-02 | 3.5e-03 | 1.8e-02 | 40 |
-| CHD5762701 | 141608 | 3.7e-03 | 1.4e-02 | 5.1e-03 | 2.4e-02 | 41 |
+| CHD5762701 | 141608 | 3.7e-03 | 1.4e-02 | 5.1e-03 | 2.5e-02 | 41 |
 | CHD7552902 | 170636 | 2.5e-03 | 9.9e-03 | 3.2e-03 | 1.0e-02 | 46 |
 | CHD9100701 | 161497 | 2.6e-03 | 1.3e-02 | 3.3e-03 | 4.1e-02 | 269 |
 
@@ -64,9 +64,9 @@ p95 < 0.06; bridges `rt` median < 0.005 and `ab` median < 0.025.
 | CHD1055302 | 916 | 6.6e-04 | 1.1e-02 | 7.1e-04 | 3.5e-03 | 2999 | 4.4e-04 | 2.4e-03 | 1.6e-03 | 1.0e-02 |
 | CHD3568301 | 1960 | 5.7e-04 | 2.8e-03 | 3.6e-04 | 1.7e-03 | 4006 | 4.3e-04 | 2.4e-03 | 1.7e-03 | 1.3e-02 |
 | CHD3667101 | 1061 | 1.8e-03 | 5.5e-02 | 2.4e-03 | 9.8e-03 | 1883 | 5.9e-04 | 1.0e-02 | 2.6e-03 | 1.7e-02 |
-| CHD4918401 | 1389 | 7.8e-04 | 8.0e-03 | 1.9e-03 | 8.4e-03 | 1790 | 4.8e-04 | 4.7e-03 | 1.0e-03 | 1.1e-02 |
+| CHD4918401 | 1389 | 7.8e-04 | 8.0e-03 | 1.9e-03 | 8.4e-03 | 1790 | 4.8e-04 | 4.7e-03 | 9.9e-04 | 1.1e-02 |
 | CHD5287101 | 1358 | 3.8e-04 | 2.3e-03 | 4.1e-04 | 3.2e-03 | 2403 | 3.8e-04 | 3.3e-03 | 1.3e-03 | 1.2e-02 |
-| CHD5762701 | 1589 | 4.5e-04 | 8.4e-03 | 3.8e-04 | 3.3e-03 | 3420 | 4.0e-04 | 2.1e-03 | 8.4e-04 | 2.2e-02 |
+| CHD5762701 | 1589 | 4.5e-04 | 8.4e-03 | 3.8e-04 | 3.3e-03 | 3420 | 4.0e-04 | 2.1e-03 | 8.3e-04 | 2.2e-02 |
 | CHD7552902 | 1289 | 8.3e-04 | 6.0e-03 | 6.6e-04 | 4.5e-03 | 4723 | 2.9e-04 | 1.1e-03 | 5.1e-04 | 4.7e-03 |
 | CHD9100701 | 2071 | 5.5e-04 | 3.1e-03 | 3.4e-04 | 2.3e-03 | 2222 | 1.1e-03 | 7.2e-03 | 1.7e-02 | 5.5e-02 |
 
@@ -76,10 +76,10 @@ The largest per-case median and 95th percentile of |Δ| on the ventricles in eac
 
 | band | `rt` max median | `rt` max p95 | `ab` max median | `ab` max p95 |
 |---|---|---|---|---|
-| `[0h,0.25h)` | 2.2e-03 | 1.7e-02 | 7.1e-03 | 4.5e-02 |
-| `[0.25h,1h)` | 2.7e-03 | 1.4e-02 | 7.7e-03 | 5.1e-02 |
-| `[1h,2h)` | 3.0e-03 | 1.2e-02 | 9.3e-03 | 5.6e-02 |
-| `[2h,4h)` | 3.4e-03 | 1.4e-02 | 8.1e-03 | 5.8e-02 |
+| `[0h,0.25h)` | 2.2e-03 | 1.6e-02 | 7.4e-03 | 4.3e-02 |
+| `[0.25h,1h)` | 2.7e-03 | 1.3e-02 | 8.1e-03 | 4.7e-02 |
+| `[1h,2h)` | 3.0e-03 | 1.2e-02 | 9.5e-03 | 5.0e-02 |
+| `[2h,4h)` | 3.5e-03 | 1.4e-02 | 8.2e-03 | 5.7e-02 |
 | `[4h,inf)` | 4.8e-03 | 1.7e-02 | 6.6e-03 | 3.7e-02 |
 
 ## Regions on the UK Biobank mean shape
@@ -87,7 +87,9 @@ The largest per-case median and 95th percentile of |Δ| on the ventricles in eac
 There is no reference parcellation from the authors' code. As an independent check, the regions of
 the UK Biobank mean shape (5 mm, `levels="short-axis"`) are compared cell by cell with
 cardiac-geometriesx's template-based regions (`biv_regions`, from the atlas's own landmarks). The
-two methods define the regions differently, so the overlap is expected to be partial: the Dice
+two methods define the regions differently (the template method is `cardiac_coordinates.aha`, see
+[Regions](regions.md); it needs the atlas's landmarks, `regions` does not), so the overlap is
+expected to be partial: the Dice
 overlap is 0.27 to 0.81 per region. The apex cap is where they differ most: ours takes the lowest
 tenth of the apex-to-base extent, about six times the template's apex region. All 33 regions are
 non-empty in both. Output of `tests/test_regions.py::test_ukb_vs_template`:

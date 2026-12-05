@@ -14,6 +14,11 @@ Cobiveco   from the LV-only UVC (``z``, ``rho``, ``phi``, ``bridge``)
 ``bridge`` the UVC ``bridge``
 =========  ==================================================================================
 
+The rt of the ventricle takes φ = 0 for the mid-septum, which it is when φ is anchored on the
+septum: on RV_SEPTUM or SEPTAL_BRIDGE (clue ``"rv_septum"``) or on the user's ``septum_point``
+(``"user"``). Anchored on the AV (``"aortic_valve"``, about 18° from the septum on the UKB LV)
+or on the fixed direction (``"fixed"``), rt is shifted by that angle: `to_cobiveco` warns.
+
 ``ORIENTATION`` is the direction in which Cobiveco's rt increases around the axis relative to
 the UVC's φ (positive towards the anterior side), measured on a CobivecoX case's LV
 (``tests/uvc/test_convert.py::test_rt_orientation_matches_cobiveco``): see the constant.
@@ -21,12 +26,19 @@ the UVC's φ (positive towards the anterior side), measured on a CobivecoX case'
 
 from __future__ import annotations
 
+import logging
+
 import dolfinx
 import numpy as np
 
 from .result import UVC
 
-__all__ = ["ORIENTATION", "to_cobiveco"]
+__all__ = ["ORIENTATION", "SEPTAL_CLUES", "to_cobiveco"]
+
+logger = logging.getLogger("cardiac_coordinates")
+
+#: the anchors of φ (``info["phi_anchor"]["clue"]``) for which φ = 0 is the septum
+SEPTAL_CLUES = ("rv_septum", "user")
 
 #: +1: rt increases with φ; -1: against it. Measured on the LV of CobivecoX case CHD0017001 (φ
 #: anchored at the BiV septum's centre): over the 338 604 mesh edges between LV ventricle vertices
@@ -47,11 +59,23 @@ def to_cobiveco(result: UVC) -> dict[str, dolfinx.fem.Function]:
     Returns P1 functions on the space of ``result.z`` named ``ab``, ``tm``, ``tv``, ``rt``,
     ``rtSin``, ``rtCos`` and, if the result has a bridge, ``bridge`` (the same function values
     as ``result.bridge``). Raises ValueError for a biventricular result. Collective.
+
+    rt takes φ = 0 for the mid-septum (5/6). A result whose φ is anchored elsewhere (the clue in
+    ``result.info["phi_anchor"]`` is not one of `SEPTAL_CLUES`) is converted all the same, with
+    one warning: its rt is shifted by the angle between that anchor and the septum.
     """
     if result.info.get("geometry") != "lv":
         raise ValueError(
             "to_cobiveco converts LV-only results; this one is "
             f"{result.info.get('geometry')!r} (BiV UVC has no rt of Cobiveco's kind)"
+        )
+    clue = (result.info.get("phi_anchor") or {}).get("clue")
+    if clue not in SEPTAL_CLUES and result.z.function_space.mesh.comm.rank == 0:
+        logger.warning(
+            "to_cobiveco: phi = 0 (anchor %r) is not the septum, so rt = 5/6 is not Cobiveco's "
+            "mid-septum; mark RV_SEPTUM or SEPTAL_BRIDGE, or give septum_point, for a septal "
+            "anchor",
+            clue,
         )
     V = result.z.function_space
     z, rho, phi = (np.asarray(f.x.array) for f in (result.z, result.rho, result.phi))

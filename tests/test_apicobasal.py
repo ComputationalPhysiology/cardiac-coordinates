@@ -452,3 +452,37 @@ def test_extrapolation_preonly(flat):
         ab2 = apicobasal(V, ffun, b, t, r, ax, petsc_options=direct)
     assert np.all(np.isfinite(ab2.x.array))
     assert np.abs(ab2.x.array - ab.x.array).max() < 1e-6
+
+
+def test_solve_3x3_regular_unchanged_and_degenerate_finite():
+    """Regular systems: the same bits as np.linalg.solve; a zero-volume tetrahedron gives finite
+    values instead of a LinAlgError (which on one rank would hang the others)."""
+    from cardiac_coordinates.apicobasal import solve_3x3
+
+    rng = np.random.default_rng(0)
+    T = rng.normal(size=(5, 3, 3))
+    b = rng.normal(size=(5, 3, 1))
+    assert np.array_equal(solve_3x3(T, b), np.linalg.solve(T, b))
+    T[2] = [[1.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 0.0]]  # flat
+    out = solve_3x3(T, b)
+    assert np.all(np.isfinite(out))
+    keep = [0, 1, 3, 4]
+    assert np.array_equal(out[keep], np.linalg.solve(T[keep], b[keep]))
+
+
+def test_extrapolation_failure_releases_options(flat):
+    """When the fallback solve fails too (caller's options that cannot converge), the error is a
+    SolveError and the extrapolation's PETSc options are removed (they stayed before)."""
+    from petsc4py import PETSc
+
+    from cardiac_coordinates.solvers import SolveError
+
+    mesh, ffun, V, b, s, t, ax, r, ab = flat
+    failing = {"ksp_type": "cg", "pc_type": "none", "ksp_max_it": 1, "ksp_rtol": 1e-300,
+               "ksp_atol": 0.0}  # fmt: skip
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(SolveError):
+            apicobasal(V, ffun, b, t, r, ax, petsc_options=failing)
+    left = [k for k in PETSc.Options().getAll() if k.startswith("cc_ab_extrap")]
+    assert left == []

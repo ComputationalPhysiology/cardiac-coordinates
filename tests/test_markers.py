@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 from cardiac_coordinates.markers import (
@@ -67,3 +68,29 @@ def test_missing_required_error():
 def test_non_facet_marker_error():
     with pytest.raises(ValueError, match="facet"):
         boundaries_from_markers({**BASIC, "BASE": (4, 3)})
+
+
+def test_list_tag_dim_from_a_geometry_folder():
+    """cardiac-geometriesx's markers loaded from JSON are ``[tag, dim]`` lists."""
+    b = boundaries_from_markers({"LV_ENDO": [1, 2], "RV_ENDO": [2, 2], "EPI": [3, 2]})
+    assert (b.lv_endo, b.rv_endo, b.epi) == (1, 2, 3)
+
+
+def test_bare_int_and_numpy_tags():
+    import numpy as np
+
+    b = boundaries_from_markers({"LV_ENDO": 1, "RV_ENDO": np.int32(2), "EPI": np.array([3])})
+    assert (b.lv_endo, b.rv_endo, b.epi) == (1, 2, 3)
+
+
+@pytest.mark.parametrize("value", [[3, 5], (3, 5), [3, 5, 6], np.array([3, 5, 6])])
+def test_several_tags_per_surface_error(value):
+    """Several tags for one surface are not supported: an error, not the first tag alone."""
+    with pytest.raises(ValueError, match="one tag per surface"):
+        boundaries_from_markers({**BASIC, "EPI": value})
+
+
+@pytest.mark.parametrize("value", ["EPI", None, 2.5, []])
+def test_malformed_marker_error(value):
+    with pytest.raises(ValueError, match="'EPI'"):
+        boundaries_from_markers({**BASIC, "EPI": value})

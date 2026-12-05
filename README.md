@@ -18,7 +18,14 @@ From a tetrahedral mesh with tagged boundary surfaces, `compute` returns:
 the coordinates. `save` and `load` write the result to one file and read it back without
 recomputing.
 
-Status: under development (`0.1.0.dev0`).
+`cardiac_coordinates.aha` holds the region methods that cardiac-geometriesx used (from the UKB
+landmarks, and the prolate-ellipsoid regions of the LV), with the same tags, and
+`cardiac_coordinates.fiber_laplace` the Laplace problems of the fiber methods. cardiac-geometriesx
+and fenicsx-ldrb call these.
+
+`cardiac_coordinates.uvc` computes the Universal Ventricular Coordinates of Bayer et al. (2018)
+(`z`, `rho`, `phi`, `nu`) as Cobiveco's MATLAB class `@uvc` does, on biventricular meshes and on
+meshes of the left ventricle alone. `save`, `load` and the command line handle them the same way.
 
 ## Install
 
@@ -59,10 +66,18 @@ cardiac_coordinates.save(coords, "coordinates.vtkhdf", regions=(tags, region_mar
 coords = cardiac_coordinates.load("coordinates.vtkhdf", MPI.COMM_WORLD)
 ```
 
+For the Universal Ventricular Coordinates:
+
+```python
+uvc = cardiac_coordinates.uvc.compute(mesh, ffun, markers)
+z, rho, phi = uvc.z, uvc.rho, uvc.phi
+```
+
 The command-line tool does the same:
 
 ```bash
 mpirun -n 4 cardiac-coordinates heart.vtkhdf -o coordinates.vtkhdf --regions
+mpirun -n 4 cardiac-coordinates heart.vtkhdf -o uvc.vtkhdf --method uvc
 ```
 
 The input can also be a folder in the authors' layout (a `.vtu` volume plus one `.ply` file per
@@ -70,9 +85,11 @@ surface). The output opens in ParaView. See `cardiac-coordinates --help`.
 
 ## Documentation
 
-The documentation covers the method, the differences from the authors' code and papers, the
-regions, the comparison with the authors' results on their ten CobivecoX patients, and three
-demos: a flat-base BiV ellipsoid, a CobivecoX patient and the UK Biobank mean shape.
+The documentation is at <https://computationalphysiology.github.io/cardiac-coordinates>. It covers
+the method, the differences from the authors' code and papers, the Universal Ventricular
+Coordinates, the regions, the comparison with the authors' results on their ten CobivecoX patients,
+and five demos: a flat-base BiV ellipsoid, a CobivecoX patient, the UK Biobank mean shape, UVC on
+the UK Biobank mean shape and LV-only UVC.
 
 ## Tests
 
@@ -102,6 +119,13 @@ If you use this package, please cite the papers of the method:
 - L. Pankewitz et al. CobivecoX: Consistent biventricular coordinates for hearts with congenital
   heart disease. Medical Image Analysis 93:103091, 2024.
   [doi:10.1016/j.media.2024.103091](https://doi.org/10.1016/j.media.2024.103091)
+
+and, for the Universal Ventricular Coordinates:
+
+- J. Bayer, A. J. Prassl, A. Pashaei et al. Universal ventricular coordinates: A generic framework
+  for describing position within the heart and transferring data. Medical Image Analysis 45:83-93,
+  2018.
+  [doi:10.1016/j.media.2018.01.005](https://doi.org/10.1016/j.media.2018.01.005)
 
 ## Licence
 

@@ -170,8 +170,8 @@ def _lv_bridges(
     surfaces' vertices, or, on a mesh without them, the LV endocardial vertices on the negative
     side of the plane through the endocardium's centre of area (``anchor.info["centre"]``, the
     one `lv_rotational.phi_anchor` projects from) spanned by the long axis and the anchor
-    direction: ``anchor.sign * ((x - c) . cross(anchor.direction, long_axis)) < 0`` (spec §5.4
-    step 4); the side test uses the straight ``long_axis``. A failed cut gives ``{}`` (one
+    direction: ``anchor.sign * ((x - c) . cross(anchor.direction, long_axis)) < 0``; the side
+    test uses the straight ``long_axis``. A failed cut gives ``{}`` (one
     warning, ``info["bridge_fallback"]["lv"]``, the valves are the base), else ``{"lv": bridge}``
     and ``info["bridges"]["lv"]``. Collective."""
     mesh = V.mesh
@@ -436,7 +436,7 @@ def compute(
     rho_vent = rho_f.x.array.copy()  # the ring values of each bridge's ρ solve
     for br in brs.values():
         on = br.vertices
-        rho_f.x.array[on] = bridge_rho(V, ffun, b, br, rho_vent, petsc_options)[on]
+        rho_f.x.array[on] = bridge_rho(V, ffun, b, br, rho_vent, petsc_options, info=info)[on]
     apex_used = apex_point(V, ffun, b, apex_p, petsc_options, info)
     z_f, z_laplace = z(
         V,
@@ -584,13 +584,15 @@ def _compute_lv(
     outer = [t for t in (b.epi, b.base) if t is not None] + b.rv_facing
     for br in brs.values():
         on = br.vertices
-        values = bridge_rho(V, ffun, b.cobiveco(), br, rho_vent, petsc_options, outer=outer)
+        values = bridge_rho(
+            V, ffun, b.cobiveco(), br, rho_vent, petsc_options, outer=outer, info=info
+        )
         rho_f.x.array[on] = values[on]
         z_f.x.array[on] = br.z[on]
     line = centreline(V, ffun, b, z_f, long_axis)
     info["centreline_levels"] = int(line.n_levels)
     info["centreline_held_from"] = line.held_from
-    # the mirror check (spec §5.3) for the septal anchor of the markers; a user's sign needs none
+    # the mirror check (`sign_check`) for the septal anchor of the markers; a user's sign needs none
     if anchor.clue == "rv_septum" and anchor.info["sign_rule"] != "anterior_point":
         sign_check(anchor, line, b, V, ffun)
     info["phi_anchor"] = anchor.info

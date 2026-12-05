@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -59,7 +60,8 @@ def reference_values(
         seg = np.asarray(edges.lines).reshape(-1, 3)[:, 1:]
         h = float(np.linalg.norm(ref[seg[:, 0]] - ref[seg[:, 1]], axis=1).mean())
     dist, idx = cKDTree(ref).query(np.asarray(mesh_points, dtype=float))
-    assert dist.max() < 1e-6 * h, f"node mismatch: max distance {dist.max():.3e}, h = {h:.3e}"
+    if not dist.max() < 1e-6 * h:
+        raise ValueError(f"node mismatch: max distance {dist.max():.3e}, h = {h:.3e}")
     return {n: np.asarray(grid.point_data[n], dtype=float)[idx] for n in names}
 
 
@@ -238,6 +240,21 @@ def region_stats(ours: dict, vtu: Path | str, mesh_h: float) -> dict:
     return out
 
 
+def _rank0(comm: MPI.Comm, f: Any, bcast: bool = False) -> Any:
+    """``f()`` on rank 0; an exception there is raised on every rank (so none waits in a later
+    collective call). Returns the result on rank 0 (on every rank with ``bcast``), else None."""
+    result = error = None
+    if comm.rank == 0:
+        try:
+            result = f()
+        except Exception as e:
+            error = e
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise error
+    return comm.bcast(result, root=0) if bcast else result
+
+
 def compare_case(
     zip_path: Path,
     case: str,
@@ -253,7 +270,10 @@ def compare_case(
     septum, with h the mean edge length; ``tm_beyond_2h`` for vertices at least 2h away; for
     CobivecoX ``cobivecox``, see `region_stats`) on rank 0, None on the other ranks.
     ``petsc_options`` and ``trajectory_petsc_options`` as `coordinates_for_case`;
-    ``cobivecox=False`` compares ``tv`` and ``tm`` only.
+    ``cobivecox=False`` compares ``tv`` and ``tm`` only. The case is extracted to a temporary
+    directory in ``folder`` (default: the system's); on more than one node, ``folder`` must be on
+    a file system all ranks share. An error on rank 0 (e.g. an unknown case) is raised on every
+    rank.
     """
     from scipy.spatial import cKDTree
 
@@ -261,12 +281,12 @@ def compare_case(
     from .inputs import from_cobiveco_folder
     from .parallel import mean_edge_length
 
-    with tempfile.TemporaryDirectory(dir=folder) as tmp:
-        tmp = comm.bcast(tmp, root=0)
-        if comm.rank == 0:
-            extract_case(zip_path, case, Path(tmp))
-        comm.Barrier()
-        case_folder = Path(tmp) / case
+    # One directory, made by rank 0 and seen by all ranks: with more than one node, ``folder``
+    # must be on a shared file system (the default temporary directory is node-local).
+    tmp = Path(_rank0(comm, lambda: tempfile.mkdtemp(dir=folder), bcast=True))
+    try:
+        case_folder = tmp / case
+        _rank0(comm, lambda: extract_case(zip_path, case, tmp))
         mesh, ffun, markers = from_cobiveco_folder(case_folder, comm)
         h = mean_edge_length(mesh)
         ours = coordinates_for_case(
@@ -277,8 +297,8 @@ def compare_case(
             cobivecox=cobivecox,
             trajectory_petsc_options=trajectory_petsc_options,
         )
-        stats = None
-        if comm.rank == 0:
+
+        def statistics() -> dict:
             ref = reference_values(ours["x"], case_folder / "result.vtu", ["tv", "tm"])
             distance = cKDTree(ours["septal_x"]).query(ours["x"])[0]
             tm_err = np.abs(ours["tm"] - ref["tm"])
@@ -292,7 +312,14 @@ def compare_case(
             }
             if "rt" in ours:
                 stats["cobivecox"] = region_stats(ours, case_folder / "result.vtu", h)
+            return stats
+
+        stats = _rank0(comm, statistics)
+    finally:
         comm.Barrier()
+        if comm.rank == 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+        comm.Barrier()  # removed before any rank returns
     return stats
 
 

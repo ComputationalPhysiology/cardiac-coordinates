@@ -498,3 +498,11 @@ def test_regions_reference_cases(reference_regions):
         assert all(counts[t] > 0 for t in names), case
         assert dist[("RV-INLET", "tv")] < dist[("RV-INLET", "pv")], case
         assert dist[("RV-OUTLET", "pv")] < dist[("RV-OUTLET", "tv")], case
+
+
+def test_regions_rejects_other_results():
+    """A result that is not Cobiveco/CobivecoX (e.g. UVC): a ValueError, not an AttributeError."""
+    from cardiac_coordinates.regions import regions
+
+    with pytest.raises(ValueError, match="Cobiveco or CobivecoX result"):
+        regions(object())  # type: ignore[arg-type]

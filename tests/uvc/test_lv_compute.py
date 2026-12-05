@@ -211,6 +211,7 @@ def test_compute_lv_ellipsoid(request, caplog):
     assert info["untagged_boundary_facets"] == 0
     assert info["base_from_valves"] is False
     assert info["rho_clipped"] >= 0.0  # as BiV: the largest change made by the clip to [0, 1]
+    assert "bridge_rho_clipped" not in info  # no valve bridge
     assert c.options["septum_point"] is None and c.options["anterior_point"] is None
     for k in ("septum_method", "t_sept", "septum_seed"):  # the BiV-only options
         assert c.options[k] is None, k

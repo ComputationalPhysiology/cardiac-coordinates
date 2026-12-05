@@ -490,3 +490,57 @@ def test_cli_lv_points(lv_ellipsoid, shared_tmp, capsys):
     assert got.info["geometry"] == "lv"
     assert got.info["phi_anchor"]["clue"] == "user"
     assert got.info["phi_anchor"]["sign_rule"] == "anterior_point"
+
+
+@pytest.mark.mpi
+def test_cli_solve_not_converged(biv_flat, shared_tmp, capsys):
+    """A solve that does not converge (caller's options, no retry): exit 1, a message, no
+    traceback, on every rank (the convergence reason is collective)."""
+    path = _write(shared_tmp, biv_flat)
+    mfile = str(_write_json(shared_tmp / "m.json", _markers_json(biv_flat)))
+    argv = [str(path), "-o", str(shared_tmp / "o.vtkhdf"), "--markers", mfile]
+    argv += ["--petsc-option", "ksp_type=cg", "--petsc-option", "pc_type=none"]
+    argv += ["--petsc-option", "ksp_max_it=1"]
+    code, err = _bad(argv, capsys)
+    assert code == 1
+    if MPI.COMM_WORLD.rank == 0:
+        assert "did not converge" in err and "Traceback" not in err
+
+
+def test_cli_output_not_writable(biv_flat, shared_tmp, capsys, monkeypatch):
+    """An OSError when writing (serial): exit 1 and a message, no traceback."""
+    import cardiac_coordinates.cli as cli
+
+    if MPI.COMM_WORLD.size > 1:
+        pytest.skip("on more than one rank this aborts (the error may be on one rank only)")
+
+    def fail(*args, **kwargs):
+        raise PermissionError("[Errno 13] Permission denied: 'o.vtkhdf'")
+
+    monkeypatch.setattr(cli, "save", fail)
+    path = _write(shared_tmp, biv_flat)
+    mfile = str(_write_json(shared_tmp / "m.json", _markers_json(biv_flat)))
+    code, err = _bad([str(path), "-o", str(shared_tmp / "o.vtkhdf"), "--markers", mfile], capsys)
+    assert code == 1
+    assert "Permission denied" in err and "Traceback" not in err
+
+
+@pytest.mark.mpi
+def test_cli_input_options_of_the_other_kind(biv_flat, shared_tmp, capsys):
+    """--input-backend and --meshtags-name for a folder, --case for a file: rejected (were
+    silently ignored)."""
+    path = _write(shared_tmp, biv_flat)
+    out = str(shared_tmp / "out.vtkhdf")
+    code, err = _bad([str(path), "-o", out, "--case", "x"], capsys)
+    assert code == 2
+    if MPI.COMM_WORLD.rank == 0:
+        assert "--case applies to an authors' folder" in err
+    folder = shared_tmp / "a_folder"
+    if MPI.COMM_WORLD.rank == 0:
+        folder.mkdir(exist_ok=True)
+    MPI.COMM_WORLD.barrier()
+    for opt in ("--input-backend", "--meshtags-name"):
+        code, err = _bad([str(folder), "-o", out, opt, "x"], capsys)
+        assert code == 2, opt
+        if MPI.COMM_WORLD.rank == 0:
+            assert f"{opt} applies to an input file" in err, err

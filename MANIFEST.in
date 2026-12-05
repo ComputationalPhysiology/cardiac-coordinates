@@ -1,0 +1,4 @@
+# The sdist carries the whole test suite (conftest, helpers, tests/uvc, reference data), so a
+# downstream recipe (conda-forge) can run it.
+graft tests
+global-exclude __pycache__ *.py[cod]
