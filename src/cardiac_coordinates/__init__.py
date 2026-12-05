@@ -1,13 +1,22 @@
 """Biventricular cardiac coordinates on FEniCSx (a port of Cobiveco and CobivecoX)."""
 
 from email.utils import parseaddr
-from importlib.metadata import metadata
+from importlib.metadata import PackageNotFoundError, metadata
 
-_meta = metadata("cardiac-coordinates")
-__version__ = _meta["Version"]
-__program_name__ = _meta["Name"]
-__author__, __email__ = parseaddr(_meta["Author-email"])
-__license__ = _meta["License-Expression"]
+
+def _package_metadata() -> tuple[str, str, str, str, str]:
+    """Version, name, author, email and license from the installed package metadata. Without
+    an installed distribution (the source tree on ``PYTHONPATH``) the version is
+    ``0.0.0+unknown`` and the other fields are empty, so the package still imports."""
+    try:
+        meta = metadata("cardiac-coordinates")
+    except PackageNotFoundError:
+        return "0.0.0+unknown", "cardiac-coordinates", "", "", ""
+    author, email = parseaddr(meta["Author-email"])
+    return meta["Version"], meta["Name"], author, email, meta["License-Expression"]
+
+
+__version__, __program_name__, __author__, __email__, __license__ = _package_metadata()
 
 from . import aha, uvc  # noqa: E402, F401  (`aha`: template regions; `uvc` registers the UVC result class)
 from .bridges import BridgePathError  # noqa: E402
