@@ -452,3 +452,19 @@ def test_extrapolation_preonly(flat):
         ab2 = apicobasal(V, ffun, b, t, r, ax, petsc_options=direct)
     assert np.all(np.isfinite(ab2.x.array))
     assert np.abs(ab2.x.array - ab.x.array).max() < 1e-6
+
+
+def test_solve_3x3_regular_unchanged_and_degenerate_finite():
+    """Regular systems: the same bits as np.linalg.solve; a zero-volume tetrahedron gives finite
+    values instead of a LinAlgError (which on one rank would hang the others)."""
+    from cardiac_coordinates.apicobasal import solve_3x3
+
+    rng = np.random.default_rng(0)
+    T = rng.normal(size=(5, 3, 3))
+    b = rng.normal(size=(5, 3, 1))
+    assert np.array_equal(solve_3x3(T, b), np.linalg.solve(T, b))
+    T[2] = [[1.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 0.0]]  # flat
+    out = solve_3x3(T, b)
+    assert np.all(np.isfinite(out))
+    keep = [0, 1, 3, 4]
+    assert np.array_equal(out[keep], np.linalg.solve(T[keep], b[keep]))

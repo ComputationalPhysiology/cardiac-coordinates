@@ -521,11 +521,27 @@ def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
     return mine, cell_dofs, _barycentric(x, cell_dofs, points[mine])
 
 
+def solve_3x3(T: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``np.linalg.solve`` for stacked 3x3 systems ``T (..., 3, 3)``, ``b (..., 3, 1)`` that
+    does not raise on a degenerate (zero-volume) tetrahedron: those systems, with a determinant
+    below 1e-14 of the cube of their largest entry, take the pseudo-inverse instead. The others
+    are solved exactly as before (a LinAlgError on one rank would leave the others hanging)."""
+    det = np.linalg.det(T)
+    scale = np.abs(T).max(axis=(-2, -1), initial=0.0) ** 3
+    ok = np.abs(det) > 1e-14 * scale
+    out = np.empty(b.shape, dtype=np.result_type(T, b))
+    if ok.any():
+        out[ok] = np.linalg.solve(T[ok], b[ok])
+    if not ok.all():
+        out[~ok] = np.linalg.pinv(T[~ok]) @ b[~ok]
+    return out
+
+
 def _barycentric(x: np.ndarray, cell_dofs: np.ndarray, points: np.ndarray) -> np.ndarray:
     """(k, 4) barycentric coordinates of ``points`` in the tetrahedra ``x[cell_dofs]``."""
     X = x[cell_dofs]  # (k, 4, 3)
     T = np.transpose(X[:, 1:] - X[:, :1], (0, 2, 1))  # (k, 3, 3)
-    lam = np.linalg.solve(T, (points - X[:, 0])[:, :, None])[:, :, 0]
+    lam = solve_3x3(T, (points - X[:, 0])[:, :, None])[:, :, 0]
     return np.column_stack([1.0 - lam.sum(axis=1), lam])
 
 

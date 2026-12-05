@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -405,7 +407,7 @@ def rotational_on(
     ratio_free = _rt_on(sm_free, labels, rt_grad, trajectory_petsc_options, "free_wall")
     rt_sept, has_sept = _to_parent(V, sm_sept, 2.0 / 3.0 + 1.0 / 3.0 * (1.0 - ratio_sept))
     rt_free, has_free = _to_parent(V, sm_free, 2.0 / 3.0 * ratio_free)
-    if not np.all(has_sept | has_free):
+    if mesh.comm.allreduce(int(not np.all(has_sept | has_free)), op=MPI.MAX):
         raise RuntimeError("a vertex in neither the septal volume nor the free wall")
     values = np.where(has_sept, rt_sept, rt_free)
     # MATLAB min(max(rt, 0), 1) maps NaN (0/0) to 0
