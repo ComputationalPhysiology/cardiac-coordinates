@@ -8,8 +8,9 @@ options and result are in [UVC](uvc.md).
 ## Input
 
 `compute(mesh, ffun, markers)` takes a tetrahedral dolfinx mesh, its facet tags and a dictionary of
-markers, `name -> (tag, dim)` as in cardiac-geometriesx or `name -> [tag]` as in fenicsx-ldrb. Every
-boundary facet should carry one marker:
+markers, `name -> (tag, dim)` as in cardiac-geometriesx (also as a `[tag, dim]` list, as read from
+JSON) or `name -> [tag]` as in fenicsx-ldrb. Each surface takes one tag; a marker with several tags
+raises a `ValueError`. Every boundary facet should carry one marker:
 
 | Key | Default name | Needed for |
 |---|---|---|
