@@ -18,6 +18,11 @@ From a tetrahedral mesh with tagged boundary surfaces, `compute` returns:
 the coordinates. `save` and `load` write the result to one file and read it back without
 recomputing.
 
+`cardiac_coordinates.aha` holds the region methods that cardiac-geometriesx used (from the UKB
+landmarks, and the prolate-ellipsoid regions of the LV), with the same tags, and
+`cardiac_coordinates.fiber_laplace` the Laplace problems of the fiber methods. cardiac-geometriesx
+and fenicsx-ldrb call these.
+
 `cardiac_coordinates.uvc` computes the Universal Ventricular Coordinates of Bayer et al. (2018)
 (`z`, `rho`, `phi`, `nu`) as Cobiveco's MATLAB class `@uvc` does, on biventricular meshes and on
 meshes of the left ventricle alone. `save`, `load` and the command line handle them the same way.
