@@ -32,6 +32,36 @@ def test_to_cobiveco_ranges(lv_ellipsoid):
     assert np.allclose(c["rtCos"].x.array, np.cos(2 * np.pi * rt))
 
 
+@pytest.mark.mpi
+def test_to_cobiveco_warns_without_a_septal_anchor(lv_ellipsoid, caplog):
+    """rt = 5/6 is the mid-septum only if phi = 0 is: from RV_SEPTUM / SEPTAL_BRIDGE or the user's
+    septum_point. With the AV or the fixed direction it is not; to_cobiveco says so (once, rank 0)
+    but still converts. (Every collective call comes before the asserts: no hang on a failure.)"""
+    import logging
+
+    from mpi4py import MPI
+
+    mesh, ffun, markers = lv_ellipsoid
+    msg = "is not the septum"
+
+    def convert(**kwargs):
+        r = compute(mesh, ffun, markers, names=_ELLIPSOID, **kwargs)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+            c = to_cobiveco(r)
+        warned = [rec.getMessage() for rec in caplog.records if msg in rec.getMessage()]
+        return r.info["phi_anchor"]["clue"], c, warned
+
+    clue_fixed, c, warned_fixed = convert()
+    clue_user, _, warned_user = convert(septum_point=[-10.0, 10.0, 0.0])
+
+    assert clue_fixed == "fixed" and clue_user == "user"
+    assert len(warned_fixed) == (1 if MPI.COMM_WORLD.rank == 0 else 0)
+    assert all("'fixed'" in w for w in warned_fixed)
+    assert set(c) == {"ab", "tm", "tv", "rt", "rtSin", "rtCos"}
+    assert warned_user == []
+
+
 def test_to_cobiveco_rejects_biv(biv_fine):
     mesh, ffun, markers = biv_fine
     r = compute(mesh, ffun, markers)

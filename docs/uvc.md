@@ -487,7 +487,10 @@ as in the BiV UVC.
 
 **Conversion to Cobiveco.** `uvc.to_cobiveco(result)` returns the fields `ab`, `tm`, `tv`, `rt`,
 `rtSin`, `rtCos` and, with a bridge, `bridge`, as P1 functions on the mesh, without any new
-computation. It raises a `ValueError` for a BiV result.
+computation. It raises a `ValueError` for a BiV result. `rt` takes φ = 0 for the mid-septum, which
+holds when φ is anchored on the septum (clue `rv_septum` or `user`); with the `aortic_valve` or
+`fixed` clue `rt` is shifted by the angle between that anchor and the septum (about 0.05 with the
+AV on the UKB LV), and `to_cobiveco` warns.
 
 | Cobiveco | from the LV-only UVC |
 |---|---|
