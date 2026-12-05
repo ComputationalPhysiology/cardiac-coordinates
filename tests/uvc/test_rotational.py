@@ -335,7 +335,9 @@ def test_phi_rv_has_plus_minus_half_pi_on_the_interface(name, request):
     assert np.abs(vals).max() <= np.pi / 2 + 1e-9
     n = s.rv.V.dofmap.index_map.size_local
     on = np.abs(vals[:n]) == np.pi / 2
-    assert comm.allreduce(int(on.sum())) == info["rv_interface_plus"] + info["rv_interface_minus"]
+    # every interface point is exactly +-pi/2; an interior vertex whose neighbours all carry the
+    # same value may be too (exactly with a direct solve, to round-off with CG + GAMG)
+    assert comm.allreduce(int(on.sum())) >= info["rv_interface_plus"] + info["rv_interface_minus"]
     assert info["rv_interface_plus"] > 0 and info["rv_interface_minus"] > 0
     assert info["rv_interface_plus"] + info["rv_interface_minus"] <= info["rv_interface_points"]
     # the sign: the nearest LV vertex's lap2

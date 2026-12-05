@@ -28,28 +28,33 @@ from the exact coordinates (`parallel.dof_coordinates`); a curve point is locate
 by its centroid, not by rank or local order (`_locate`); and the sums that set the spline misfit,
 the mean edge length and the misfit of the lambda search are exact (`parallel.exact_sum`). Only
 the parallel PETSc products and solves remain (last bits).
+
+Without petsc4py (`linalg.HAS_PETSC` False) the extrapolation matrices are built with scipy and
+the lambda search runs on rank 0 with direct solves (scipy SuperLU); the result is broadcast. This
+is correct under MPI, but the extrapolation is then serial.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from mpi4py import MPI
-from petsc4py import PETSc
 
 import dolfinx
-import dolfinx.fem.petsc
 import numpy as np
+import scipy.sparse
 import ufl
 from scipy.interpolate import make_smoothing_spline
 from scipy.linalg import solve_banded
 from scipy.optimize import brentq
 from scipy.spatial import cKDTree
 
+from . import linalg
 from .axes import HeartAxes
 from .contours import connected_components, isolines, isosurface, merge
 from .markers import Boundaries
@@ -66,6 +71,18 @@ from .rotational import Rotational
 from .solvers import SolveError, retry_petsc_options, solve_with_retry
 from .transmural import Transmural
 from .transventricular import boundary_dofs
+
+if linalg.HAS_PETSC:
+    from petsc4py import PETSc
+
+    import dolfinx.fem.petsc
+
+    _SAME: Any = PETSc.Mat.Structure.SAME_NONZERO_PATTERN
+    _SUBSET: Any = PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN
+    #: the errors that make the lambda search fall back to the initial lambda
+    _SEARCH_ERRORS: tuple[type[Exception], ...] = (ValueError, RuntimeError, PETSc.Error)
+else:
+    _SEARCH_ERRORS = (ValueError, RuntimeError)
 
 __all__ = [
     "Curves",
@@ -94,8 +111,6 @@ LAMBDA_EXPONENT = 4.0  #: the exponent of hwhm in the initial lambda (MATLAB: 3.
 SECANT_MAXIT = 300  #: secant.m default
 BARY_TOL = 1e-10  #: a point is in a cell when all its barycentric coordinates are >= -BARY_TOL
 _counter = itertools.count()
-_SAME: Any = PETSc.Mat.Structure.SAME_NONZERO_PATTERN
-_SUBSET: Any = PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN
 TIE_TOL = 1e-6  #: abLaplace values closer than this are sorted by coordinates (see `_order`)
 
 
@@ -561,7 +576,7 @@ def _point_matrix(V, cell_dofs, bary, n_rows_local):
     return M
 
 
-def _smoothness_matrix(V: dolfinx.fem.FunctionSpace) -> tuple[PETSc.Mat, PETSc.Mat]:
+def _smoothness_matrix(V: dolfinx.fem.FunctionSpace) -> tuple[Any, Any]:
     """``L'*L`` with ``L = massMat \\ cotmatrix``: K diag(1/m^2) K with the P1 stiffness matrix K
     and the lumped (row-sum) mass m."""
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
@@ -612,7 +627,13 @@ def extrapolate(
     ``info`` (optional dict) receives ``lambda0``, ``target`` (the misfit target), ``tol`` (the
     secant tolerance), ``history`` (list of ``(lambda, rms misfit)``), ``lambda``, ``misfit``
     (of the returned solution) and ``converged`` (the secant met its tolerance).
+
+    Without PETSc the solves are direct (scipy SuperLU on rank 0) and ``petsc_options`` are
+    ignored.
     """
+    if not linalg.HAS_PETSC:
+        linalg.ignore_petsc_options(petsc_options)
+        return _extrapolate_scipy(V, points, values, lengths, base_dofs, ab_extrap_smooth, info)
     comm = V.mesh.comm
     im = V.dofmap.index_map
     n = im.size_local
@@ -714,7 +735,7 @@ def extrapolate(
             converged = flag == 0 and abs(history[-1][1] - misfit) < tol
             if flag:
                 warnings.warn(f"Secant stopped at iteration {it} without converging.", stacklevel=2)
-        except (ValueError, RuntimeError, PETSc.Error) as err:
+        except _SEARCH_ERRORS as err:
             warnings.warn(
                 f"Optimization of lambda failed ({err}). Using default value instead.", stacklevel=2
             )
@@ -739,6 +760,104 @@ def extrapolate(
         for obj in (ksp, A, A0, B, K, MM, M, ab, ab_cl, res, rhs, diag, guess):
             obj.destroy()
     return out.x.array.copy()
+
+
+def _extrapolate_scipy(
+    V: dolfinx.fem.FunctionSpace,
+    points: np.ndarray,
+    values: np.ndarray,
+    lengths: np.ndarray,
+    base_dofs: np.ndarray,
+    ab_extrap_smooth: float,
+    info: dict | None,
+) -> np.ndarray:
+    """`extrapolate` without PETSc: the same system (``M'M + eta I_base + lambda K diag(1/m^2) K``)
+    and lambda search, assembled in global dof numbering on rank 0 and solved directly with scipy;
+    the solution and ``info`` are broadcast."""
+    comm = V.mesh.comm
+    im = V.dofmap.index_map
+    n = im.size_local
+    gdofs = global_dofs(V)
+    mine, cell_dofs, bary = _locate(V, points)
+    rows = comm.gather(
+        (np.asarray(mine), gdofs[cell_dofs].reshape(-1, 4), np.asarray(bary).reshape(-1, 4)), root=0
+    )
+    owned_base = base_dofs[base_dofs < n]
+    base = linalg.gather_owned(comm, gdofs[owned_base])
+    nbase = comm.allreduce(int(owned_base.size))
+    ncl = len(values)
+    eta = (ncl / nbase) ** 2
+
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    K = dolfinx.fem.assemble_matrix(dolfinx.fem.form(ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx))
+    K.scatter_reverse()
+    Kg = linalg.gather_csr(K)
+    m = dolfinx.fem.assemble_vector(dolfinx.fem.form(v * ufl.dx))
+    m.scatter_reverse(dolfinx.la.InsertMode.add)
+    mg = linalg.gather_owned(comm, m.array[:n])
+
+    hwhm = float(np.mean(lengths)) / 100.0
+    lam0 = ncl / im.size_global * LAMBDA_FACTOR * hwhm**LAMBDA_EXPONENT
+    misfit = ab_extrap_smooth / 100.0
+    tol = 1e-2 * misfit
+
+    result = None
+    if comm.rank == 0:
+        assert rows is not None and Kg is not None and mg is not None and base is not None
+        pid, cols, bc = (np.concatenate(x) for x in zip(*rows))
+        order = np.argsort(pid, kind="stable")
+        pid, cols, bc = pid[order], cols[order], bc[order]
+        N = im.size_global
+        M = scipy.sparse.csr_matrix(
+            (bc.ravel(), (np.repeat(np.arange(len(pid)), 4), cols.ravel())), shape=(len(pid), N)
+        )
+        ab_cl = np.asarray(values, dtype=float)[pid]
+        B = (Kg @ scipy.sparse.diags(1.0 / mg**2) @ Kg).tocsc()
+        e = np.zeros(N)
+        e[base] += eta
+        A0 = (M.T @ M + scipy.sparse.diags(e)).tocsc()
+        rhs = M.T @ ab_cl + e
+        state: dict[str, Any] = {}
+        history: list[tuple[float, float]] = []
+        messages: list[str] = []
+
+        def objective(lam: float) -> float:
+            if not lam > 0:
+                raise ValueError(f"non-positive lambda {lam:.3e}")
+            ab = linalg.splu(A0 + lam * B).solve(rhs)
+            if not np.all(np.isfinite(ab)):
+                raise linalg.SolveError("extrapolation solve failed (non-finite solution)")
+            res = M @ ab - ab_cl
+            rms = math.sqrt(math.fsum(res**2) / ncl)
+            state["ab"] = ab
+            history.append((float(lam), rms))
+            return rms - misfit
+
+        converged = False
+        try:
+            _, flag, it = secant(objective, 0.1 * lam0, lam0, tol)
+            converged = flag == 0 and abs(history[-1][1] - misfit) < tol
+            if flag:
+                messages.append(f"Secant stopped at iteration {it} without converging.")
+        except _SEARCH_ERRORS as err:
+            messages.append(f"Optimization of lambda failed ({err}). Using default value instead.")
+            objective(lam0)
+        record = dict(
+            lambda0=lam0,
+            target=misfit,
+            tol=tol,
+            history=list(history),
+            converged=converged,
+            **{"lambda": history[-1][0], "misfit": history[-1][1]},
+        )
+        result = (state["ab"], record, messages)
+
+    ab_global, record, messages = comm.bcast(result, root=0)
+    for message in messages:
+        warnings.warn(message, stacklevel=3)
+    if info is not None:
+        info.update(record)
+    return np.asarray(ab_global)[gdofs]
 
 
 # --- driver ---------------------------------------------------------------------------------------

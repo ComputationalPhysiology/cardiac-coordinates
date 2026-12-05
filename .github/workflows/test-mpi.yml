@@ -30,3 +30,9 @@ jobs:
 
       - name: Run tests
         run: mpirun -n 2 python3 -m pytest -v -m mpi
+
+      # As DOLFINx on Windows (no PETSc): the Laplace solves use SuperLU_DIST in parallel
+      - name: Run tests without PETSc (simulated)
+        env:
+          CARDIAC_COORDINATES_SIMULATE_NO_PETSC: "1"
+        run: mpirun -n 2 python3 -m pytest -v -m mpi

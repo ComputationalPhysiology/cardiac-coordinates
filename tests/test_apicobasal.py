@@ -8,6 +8,7 @@ import dolfinx
 import numpy as np
 import pytest
 
+from cardiac_coordinates import linalg
 from cardiac_coordinates.apicobasal import apicobasal
 from cardiac_coordinates.axes import heart_axes
 from cardiac_coordinates.datasets import COBIVECOX_CASES
@@ -16,6 +17,9 @@ from cardiac_coordinates.parallel import gather
 from cardiac_coordinates.rotational import rotational
 from cardiac_coordinates.transmural import transmural
 from cardiac_coordinates.transventricular import boundary_dofs, transventricular
+
+#: the retry of a failed default solve and the PETSc options are PETSc's
+requires_petsc = pytest.mark.skipif(not linalg.HAS_PETSC, reason="tests the PETSc solver")
 
 
 def _run(mesh, ffun, markers, variant="cobiveco", petsc_options=None):
@@ -389,6 +393,7 @@ def test_runs():
     assert [r.tolist() for r in _runs(np.ones(3, dtype=bool), True)] == [[0, 1, 2]]
 
 
+@requires_petsc
 @pytest.mark.mpi
 def test_extrapolation_retry(flat, monkeypatch, caplog):
     """With a failing default solver (one CG iteration) every default solve is retried directly,
@@ -470,6 +475,7 @@ def test_solve_3x3_regular_unchanged_and_degenerate_finite():
     assert np.array_equal(out[keep], np.linalg.solve(T[keep], b[keep]))
 
 
+@requires_petsc
 def test_extrapolation_failure_releases_options(flat):
     """When the fallback solve fails too (caller's options that cannot converge), the error is a
     SolveError and the extrapolation's PETSc options are removed (they stayed before)."""

@@ -21,6 +21,9 @@ CobivecoX reference case CHD0033401 run serially, CG + GAMG stopped on the ventr
 Laplace problem (an SPD system) after 8 iterations at a relative residual of 3e-4 ("indefinite
 preconditioner"). The decision to retry is taken on all ranks together. Options passed by the
 caller are never retried.
+
+Without petsc4py (DOLFINx on Windows) every solve is a direct solve with SuperLU_DIST (or scipy),
+see `cardiac_coordinates.linalg`; PETSc options are then ignored and nothing is retried.
 """
 
 from __future__ import annotations
@@ -31,15 +34,27 @@ from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
 from mpi4py import MPI
-from petsc4py import PETSc
 
 import dolfinx
-import dolfinx.fem.petsc
 import numpy as np
 import ufl
 from scipy.spatial import cKDTree
 
+from . import linalg
+from .linalg import SolveError
+
+if linalg.HAS_PETSC:
+    from petsc4py import PETSc
+
+    import dolfinx.fem.petsc
+
+    #: the errors a failed PETSc solve raises
+    _SOLVE_ERRORS: tuple[type[Exception], ...] = (PETSc.Error, RuntimeError)
+else:
+    _SOLVE_ERRORS = (RuntimeError,)
+
 __all__ = [
+    "SolveError",
     "default_petsc_options",
     "default_trajectory_petsc_options",
     "laplace",
@@ -55,11 +70,6 @@ _T = TypeVar("_T")
 _TIE_CANDIDATES = 8
 
 _counter = itertools.count()
-
-
-class SolveError(RuntimeError):
-    """A linear solve did not converge. Raised on every rank (the KSP convergence reason is the
-    same on all of them)."""
 
 
 def default_petsc_options() -> dict[str, Any]:
@@ -105,14 +115,20 @@ def solve_with_retry(
     ``run`` must be collective and restartable (set up its own solver from the options). A failure
     is a `petsc4py.PETSc.Error` or a `RuntimeError` from ``run``; the decision to retry is reduced
     over ``comm`` so every rank retries together. Caller options are never retried.
+
+    Without PETSc, ``run`` gets the caller's options (which it should ignore) or the defaults,
+    and is not retried (its solve is direct).
     """
+    if not linalg.HAS_PETSC:
+        linalg.ignore_petsc_options(petsc_options)
+        return run(default_petsc_options() if petsc_options is None else dict(petsc_options))
     if petsc_options is not None:
         return run(dict(petsc_options))
     error: Exception | None = None
     out: Any = None
     try:
         out = run(default_petsc_options())
-    except (PETSc.Error, RuntimeError) as err:
+    except _SOLVE_ERRORS as err:
         error = err
     if not comm.allreduce(error is not None, op=MPI.LOR):
         return out
@@ -133,7 +149,13 @@ def solve_with_retry(
 
 def _solve(a, L, V, bcs, petsc_options, name) -> dolfinx.fem.Function:
     """Linear solve; with ``petsc_options`` None the defaults with one direct retry
-    (`solve_with_retry`)."""
+    (`solve_with_retry`). Without PETSc a direct solve (`linalg.direct_solve`)."""
+    if not linalg.HAS_PETSC:
+        u = linalg.direct_solve(a, L, V, bcs, name)
+        for bc in bcs:
+            bc.set(u.x.array)
+        u.x.scatter_forward()
+        return u
 
     def run(opts: dict[str, Any]) -> dolfinx.fem.Function:
         prefix = f"cc_{name}_{next(_counter)}_"  # the same on every rank
@@ -171,6 +193,7 @@ def laplace(
     ]
     a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
     L = dolfinx.fem.Constant(V.mesh, 0.0) * v * ufl.dx
+    linalg.ignore_petsc_options(petsc_options)
     return _solve(a, L, V, bcs, petsc_options, name)
 
 
@@ -305,5 +328,6 @@ def trajectory_distance(
     """
     a, L = _trajectory_forms(V, T, regularization)
     bc = dolfinx.fem.dirichletbc(0.0, np.asarray(zero_dofs, dtype=np.int32), V)
+    linalg.ignore_petsc_options(petsc_options)
     opts = default_trajectory_petsc_options() if petsc_options is None else petsc_options
     return _solve(a, L, V, [bc], opts, name)

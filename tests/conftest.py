@@ -7,9 +7,42 @@ import shutil
 # about one run in three with 18 threads). A value set by the caller is kept.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
+
+def _simulate_no_petsc() -> None:
+    """``CARDIAC_COORDINATES_SIMULATE_NO_PETSC=1``: run the tests as on a DOLFINx built without
+    PETSc (Windows) where petsc4py is installed: petsc4py and the DOLFINx PETSc modules cannot be
+    imported and ``dolfinx.has_petsc4py`` is False. Must run before cardiac_coordinates (and
+    anything else that checks for PETSc) is imported."""
+    import importlib.abc
+    import sys
+
+    blocked = ("dolfinx.fem.petsc", "dolfinx.la.petsc", "dolfinx.nls.petsc")
+
+    class _BlockPETSc(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name.split(".")[0] == "petsc4py" or name in blocked:
+                raise ImportError(f"{name} is blocked (CARDIAC_COORDINATES_SIMULATE_NO_PETSC)")
+            return None
+
+    sys.meta_path.insert(0, _BlockPETSc())
+    import dolfinx
+    import dolfinx.common
+
+    dolfinx.has_petsc4py = dolfinx.common.has_petsc4py = False  # type: ignore[misc]
+
+
+if os.environ.get("CARDIAC_COORDINATES_SIMULATE_NO_PETSC"):
+    _simulate_no_petsc()
+
 from mpi4py import MPI
 
 import pytest
+
+
+def import_or_skip(name: str):
+    """``pytest.importorskip`` that also skips when the module exists but cannot be imported:
+    cardiac-geometriesx (through scifem) needs PETSc, which DOLFINx on Windows does not have."""
+    return pytest.importorskip(name, exc_type=ImportError)
 
 
 def pytest_addoption(parser):
@@ -41,7 +74,7 @@ def _facet_markers(geo):
 
 @pytest.fixture(scope="session")
 def _biv_flat_geo(tmp_path_factory):
-    from cardiac_geometries.mesh import biv_ellipsoid
+    biv_ellipsoid = import_or_skip("cardiac_geometries.mesh").biv_ellipsoid
 
     # every rank must write to the same folder (mktemp differs per rank under mpirun)
     comm = MPI.COMM_WORLD
@@ -60,7 +93,7 @@ def biv_flat(_biv_flat_geo):
 @pytest.fixture(scope="session")
 def biv_flat_serial(_biv_flat_geo):
     """The same mesh as `biv_flat`, whole on every rank (MPI.COMM_SELF): the serial reference."""
-    from cardiac_geometries.geometry import Geometry
+    Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _biv_flat_geo
     geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
@@ -69,7 +102,7 @@ def biv_flat_serial(_biv_flat_geo):
 
 @pytest.fixture(scope="session")
 def _lv_ellipsoid_geo(tmp_path_factory):
-    from cardiac_geometries.mesh import lv_ellipsoid
+    lv_ellipsoid = import_or_skip("cardiac_geometries.mesh").lv_ellipsoid
 
     comm = MPI.COMM_WORLD
     outdir = comm.bcast(tmp_path_factory.mktemp("lv_ellipsoid") if comm.rank == 0 else None, root=0)
@@ -88,7 +121,7 @@ def lv_ellipsoid(_lv_ellipsoid_geo):
 @pytest.fixture(scope="session")
 def lv_ellipsoid_serial(_lv_ellipsoid_geo):
     """The same mesh as `lv_ellipsoid`, whole on every rank (MPI.COMM_SELF)."""
-    from cardiac_geometries.geometry import Geometry
+    Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _lv_ellipsoid_geo
     geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
@@ -98,7 +131,7 @@ def lv_ellipsoid_serial(_lv_ellipsoid_geo):
 @pytest.fixture(scope="session")
 def lv_ellipsoid_p2(_lv_ellipsoid_geo, tmp_path_factory):
     """The `lv_ellipsoid` with geometry degree 2 (the same vertices plus mid-edge nodes)."""
-    from cardiac_geometries.mesh import lv_ellipsoid
+    lv_ellipsoid = import_or_skip("cardiac_geometries.mesh").lv_ellipsoid
 
     comm = MPI.COMM_WORLD
     outdir = comm.bcast(
@@ -110,7 +143,7 @@ def lv_ellipsoid_p2(_lv_ellipsoid_geo, tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def _biv_fine_geo(tmp_path_factory):
-    from cardiac_geometries.mesh import biv_ellipsoid
+    biv_ellipsoid = import_or_skip("cardiac_geometries.mesh").biv_ellipsoid
 
     comm = MPI.COMM_WORLD
     outdir = comm.bcast(tmp_path_factory.mktemp("biv_fine") if comm.rank == 0 else None, root=0)
@@ -128,7 +161,7 @@ def biv_fine(_biv_fine_geo):
 @pytest.fixture(scope="session")
 def biv_fine_serial(_biv_fine_geo):
     """The same mesh as `biv_fine`, whole on every rank (MPI.COMM_SELF)."""
-    from cardiac_geometries.geometry import Geometry
+    Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _biv_fine_geo
     geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
@@ -246,7 +279,7 @@ def biv_fine_pinned_pair(tmp_path_factory):
     degree 2)."""
     import tarfile
 
-    from cardiac_geometries import utils
+    utils = import_or_skip("cardiac_geometries.utils")
 
     if MPI.COMM_WORLD.size > 1:
         pytest.skip("serial comparison")
@@ -301,7 +334,7 @@ def _ukb_mean_3mm_pinned_msh(tmp_path_factory):
 
 
 def _read_pinned(comm, path):
-    from cardiac_geometries import utils
+    utils = import_or_skip("cardiac_geometries.utils")
 
     geo = utils.gmsh2dolfin(comm=comm, msh_file=path)
     return geo.mesh, geo.ffun, _facet_markers(geo)
@@ -345,7 +378,7 @@ def ukb_mean_3mm_pinned_serial(_ukb_mean_3mm_pinned_msh, tmp_path_factory):
 @pytest.fixture(scope="session")
 def biv_fine_p2(_biv_fine_geo, tmp_path_factory):
     """The `biv_fine` BiV with geometry degree 2 (the same vertices plus mid-edge nodes)."""
-    from cardiac_geometries.mesh import biv_ellipsoid
+    biv_ellipsoid = import_or_skip("cardiac_geometries.mesh").biv_ellipsoid
 
     comm = MPI.COMM_WORLD
     outdir = comm.bcast(tmp_path_factory.mktemp("biv_fine_p2") if comm.rank == 0 else None, root=0)
@@ -369,7 +402,7 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
     generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``, or
     ``ukb_<geometry>_ed_<char_length>`` for another ``geometry`` such as ``"lv"``):
     (geometry, folder); the folder also holds ukb-atlas's ``landmarks_ED.json``."""
-    cg_mesh = pytest.importorskip("cardiac_geometries.mesh")
+    cg_mesh = import_or_skip("cardiac_geometries.mesh")
     try:
         import ukb.cli  # noqa: F401
     except ImportError as e:
@@ -448,7 +481,7 @@ def ukb_lv_3mm(_ukb_lv_3mm_geo):
 def ukb_lv_3mm_serial(_ukb_lv_3mm_geo):
     """The same mesh as `ukb_lv_3mm` (the same folder, not meshed again), whole on every rank
     (MPI.COMM_SELF): the serial reference."""
-    from cardiac_geometries.geometry import Geometry
+    Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _ukb_lv_3mm_geo
     geo = Geometry.from_folder(MPI.COMM_SELF, outdir)

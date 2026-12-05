@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- petsc4py is optional. Without it (DOLFINx on Windows), the solves are direct with SuperLU_DIST in
+  parallel or scipy's SuperLU in serial (`cardiac_coordinates.linalg`; `CARDIAC_COORDINATES_SOLVER`
+  overrides the choice). PETSc options are then ignored with a warning.
+- CI: Windows tests against the PETSc-free DOLFINx wheels, and the Linux tests also run with
+  PETSc blocked (`CARDIAC_COORDINATES_SIMULATE_NO_PETSC=1`).
+
 ## 0.1.0 (unreleased)
 
 First release.

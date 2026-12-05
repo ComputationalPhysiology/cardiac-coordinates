@@ -132,6 +132,11 @@ Two of these solves are public, so that other packages do not need their own cop
   least-squares systems are nearly singular, and CG with GAMG broke down on one reference case and
   gave partition-dependent results on another. A small scale-free regularisation
   (`1e-8 · Σ |∇d|²`) makes the system definite. `trajectory_petsc_options` replaces the defaults.
+- **Without PETSc** (DOLFINx built without petsc4py, as on Windows): every solve is direct, with
+  SuperLU_DIST in parallel and scipy's SuperLU in serial (`cardiac_coordinates.linalg`). The
+  apicobasal extrapolation, whose smoothness matrix is the product `K diag(1/m²) K`, is assembled
+  with scipy and solved on rank 0. PETSc options are ignored with a warning, and nothing is retried.
+  The results agree with the defaults above to the CG tolerance.
 
 ## Parallel runs
 
