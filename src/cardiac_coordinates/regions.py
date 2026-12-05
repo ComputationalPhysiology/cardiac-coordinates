@@ -260,9 +260,14 @@ def regions(
     Raises
     ------
     ValueError
-        For an unknown ``levels``, ``rv_septum_fraction`` outside [0, 1], or ``coords`` without
-        ``laplace["tv"]``.
+        For an unknown ``levels``, ``rv_septum_fraction`` outside [0, 1], ``coords`` that are not
+        a Cobiveco or CobivecoX result (e.g. UVC), or ``coords`` without ``laplace["tv"]``.
     """
+    if not isinstance(coords, Coordinates):
+        raise ValueError(
+            "regions need a Cobiveco or CobivecoX result (`compute` or `load`), got "
+            f"{type(coords).__name__}"
+        )
     if levels not in ("ab", "short-axis"):
         raise ValueError(f"levels must be 'ab' or 'short-axis', got {levels!r}")
     if not 0.0 <= rv_septum_fraction <= 1.0:

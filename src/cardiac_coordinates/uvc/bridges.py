@@ -644,6 +644,7 @@ def bridge_rho(
     rho: np.ndarray,
     petsc_options: dict | None = None,
     outer: Sequence[int] | None = None,
+    info: dict | None = None,
 ) -> np.ndarray:
     """ρ in the bridge: a Laplace solution on the bridge cells with 0 on the ventricle's
     endocardium (the LV endocardium; for the RV bridge RV_ENDO and RV_SEPTUM), 1 on
@@ -654,7 +655,9 @@ def bridge_rho(
     moved ρ next to the bridge by up to 0.85 (548 vertices > 0.1 on CHD3667101), since the
     ventricle's BASE is free there. Clipped to [0, 1] (the discrete maximum principle). Returns
     values per local dof of ``V`` (NaN off the bridge). ``outer``: the tags of the bridge's outer
-    surface (default EPI and BASE, those present). Collective."""
+    surface (default EPI and BASE, those present). ``info`` (if given) gets
+    ``"bridge_rho_clipped"``: the largest change the clip made on any bridge so far (over all
+    ranks), as ``rho_clipped`` for the ventricle. Collective."""
     mesh = V.mesh
     tags = [t for t in (b.epi, b.base) if t is not None] if outer is None else list(outer)
     outer_dofs = _facet_mask(V, _owned_facets(mesh, ffun, tags))
@@ -680,4 +683,11 @@ def bridge_rho(
     a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
     L = dolfinx.fem.Constant(sub.mesh, 0.0) * v * ufl.dx
     w = _solve(a, L, sub.V, bcs, petsc_options, f"rho_{br.ventricle}_bridge")
-    return np.clip(_from_submesh(sub, V, w.x.array), 0.0, 1.0)
+    raw = _from_submesh(sub, V, w.x.array)
+    out = np.clip(raw, 0.0, 1.0)
+    if info is not None:
+        on = np.isfinite(raw)
+        change = float(np.max(np.abs(raw[on] - out[on]), initial=0.0))
+        change = float(mesh.comm.allreduce(change, op=MPI.MAX))
+        info["bridge_rho_clipped"] = max(info.get("bridge_rho_clipped", 0.0), change)
+    return out

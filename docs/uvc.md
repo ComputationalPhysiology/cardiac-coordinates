@@ -132,6 +132,7 @@ base).
 | `junction_split` (per curve: `threshold`, `pieces` or `pca`), `junction_split_reason`, `junction_fallback`, `junction_fallback_reason` | how each junction curve was cut into its anterior and posterior part; `pca` is `@uvc`'s fallback plane, with a warning, and `junction_fallback_reason` says why it was needed |
 | `rv_interface_points`, `rv_interface_plus`, `rv_interface_minus`, `rv_interface_lap2_distance` | the RV's ±π/2 sets; the largest distance, in mean edge lengths, from an RV interface vertex to the LV vertex whose second Laplace value gives its sign |
 | `rho_clipped` | the largest change made by clipping ρ to [0, 1] |
+| `bridge_rho_clipped` | with valve bridges: the largest change made by clipping the bridges' ρ to [0, 1] |
 | `base_from_valves` | True when every valve facet is the base (no bridge) |
 | `bridges`, `bridges_shared_vertices`, `bridge_fallback` | per bridge: its counts and clipping, and `start_fallbacks`, the paths of its cut that took the fallback start search; the vertices on both bridges; per bridge whose cut failed: why (its valves are then the base) |
 
@@ -510,7 +511,8 @@ The `info` keys of an LV-only result are `geometry`, `phi_anchor` (`clue`, `dire
 `sign`, `sign_rule`, `chirality`, and `skipped`, `surface` and `phi_sign_check` where they apply),
 `centreline_levels`, `centreline_held_from` (the z from which the centre is held; null if nowhere),
 `apex_method` and `apex`, the z entries `apex_epi`, `apex_nodes`, `geodesic_length` and
-`geodesic_points`, `rho_clipped`, `untagged_boundary_facets`, and the bridge entries and
+`geodesic_points`, `rho_clipped`, `untagged_boundary_facets`, and the bridge entries (with
+`bridge_rho_clipped`) and
 `base_from_valves` as for the BiV UVC. On an LV-only mesh `laplace` holds `z` only.
 
 ## Valve bridges

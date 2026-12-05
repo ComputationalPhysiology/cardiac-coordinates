@@ -206,6 +206,7 @@ def test_ukb_bridge_cut(ukb_bridges, ventricle):
     _, _, inflow, outflow = BRIDGE[ventricle]
     info = c.info["bridges"][ventricle]
     assert list(c.info)[0] == "base_from_valves" and c.info["base_from_valves"] is False
+    assert 0.0 <= c.info["bridge_rho_clipped"] < 1.0  # the clip of the bridges' rho, recorded
     assert info["parts"] == 2 and info["ring_septal"] > 0 and info["ring_free_wall"] > 0
     assert info["septal_distance"] < info["free_wall_distance"]
     assert info == br.info

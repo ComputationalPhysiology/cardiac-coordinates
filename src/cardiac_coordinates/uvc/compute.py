@@ -436,7 +436,7 @@ def compute(
     rho_vent = rho_f.x.array.copy()  # the ring values of each bridge's ρ solve
     for br in brs.values():
         on = br.vertices
-        rho_f.x.array[on] = bridge_rho(V, ffun, b, br, rho_vent, petsc_options)[on]
+        rho_f.x.array[on] = bridge_rho(V, ffun, b, br, rho_vent, petsc_options, info=info)[on]
     apex_used = apex_point(V, ffun, b, apex_p, petsc_options, info)
     z_f, z_laplace = z(
         V,
@@ -584,7 +584,9 @@ def _compute_lv(
     outer = [t for t in (b.epi, b.base) if t is not None] + b.rv_facing
     for br in brs.values():
         on = br.vertices
-        values = bridge_rho(V, ffun, b.cobiveco(), br, rho_vent, petsc_options, outer=outer)
+        values = bridge_rho(
+            V, ffun, b.cobiveco(), br, rho_vent, petsc_options, outer=outer, info=info
+        )
         rho_f.x.array[on] = values[on]
         z_f.x.array[on] = br.z[on]
     line = centreline(V, ffun, b, z_f, long_axis)
