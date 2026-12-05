@@ -1,6 +1,13 @@
 """Biventricular cardiac coordinates on FEniCSx (a port of Cobiveco and CobivecoX)."""
 
-__version__ = "0.1.0.dev0"
+from email.utils import parseaddr
+from importlib.metadata import metadata
+
+_meta = metadata("cardiac-coordinates")
+__version__ = _meta["Version"]
+__program_name__ = _meta["Name"]
+__author__, __email__ = parseaddr(_meta["Author-email"])
+__license__ = _meta["License-Expression"]
 
 from . import uvc  # noqa: E402, F401  (registers the UVC result class for `load`)
 from .bridges import BridgePathError  # noqa: E402
@@ -13,6 +20,10 @@ __all__ = [
     "BridgePathError",
     "CardiacCoordinates",
     "Coordinates",
+    "__author__",
+    "__email__",
+    "__license__",
+    "__program_name__",
     "__version__",
     "compute",
     "from_cobiveco_folder",
