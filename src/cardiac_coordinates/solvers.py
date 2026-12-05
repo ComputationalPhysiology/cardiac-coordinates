@@ -57,6 +57,11 @@ _TIE_CANDIDATES = 8
 _counter = itertools.count()
 
 
+class SolveError(RuntimeError):
+    """A linear solve did not converge. Raised on every rank (the KSP convergence reason is the
+    same on all of them)."""
+
+
 def default_petsc_options() -> dict[str, Any]:
     """PETSc options used for all solves (as fenicsx-ldrb 0.5.0)."""
     return {
@@ -141,7 +146,7 @@ def _solve(a, L, V, bcs, petsc_options, name) -> dolfinx.fem.Function:
         # it returns silently), so the reason is checked here
         reason: Any = problem.solver.getConvergedReason()
         if reason < 0:
-            raise RuntimeError(f"solve {name} did not converge (KSP reason {reason})")
+            raise SolveError(f"solve {name} did not converge (KSP reason {reason})")
         return u
 
     u = solve_with_retry(V.mesh.comm, run, petsc_options, name)

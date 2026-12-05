@@ -63,7 +63,7 @@ from .parallel import (
     num_dofs,
 )
 from .rotational import Rotational
-from .solvers import retry_petsc_options, solve_with_retry
+from .solvers import SolveError, retry_petsc_options, solve_with_retry
 from .transmural import Transmural
 from .transventricular import boundary_dofs
 
@@ -681,7 +681,7 @@ def extrapolate(
         ksp.solve(rhs, ab)
         reason: Any = ksp.getConvergedReason()
         if reason < 0:
-            raise RuntimeError(f"extrapolation solve failed (reason {reason})")
+            raise SolveError(f"extrapolation solve failed (reason {reason})")
 
     def objective(lam: float) -> float:
         if not lam > 0:

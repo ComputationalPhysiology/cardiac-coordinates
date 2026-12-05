@@ -46,6 +46,7 @@ from .inputs import SUFFIX_BACKENDS, from_cobiveco_folder, infer_backend, read
 from .io import BACKENDS, backend_from_suffix, save
 from .regions import regions
 from .result import FIBER_METHODS, compute
+from .solvers import SolveError
 from .uvc import compute as uvc_compute
 from .uvc.compute import BRIDGES
 
@@ -174,7 +175,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inp.add_argument(
         "--meshtags-name",
-        default="facet_tags",
         help="name of the facet tags in the input file (default facet_tags, then 'Facet tags')",
     )
     inp.add_argument("--case", help="case name in an authors' folder (default: from the files)")
@@ -318,6 +318,15 @@ def _check_paths(args: argparse.Namespace, comm: MPI.Comm) -> bool:
         folder = args.input.is_dir() and args.input.suffix != ".bp"  # ADIOS2 files are folders
         if folder and args.markers is not None:
             return folder, "--markers applies to an input file; a folder's markers are its surfaces"
+        if folder:
+            for opt, value in (
+                ("--input-backend", args.input_backend),
+                ("--meshtags-name", args.meshtags_name),
+            ):
+                if value is not None:
+                    return folder, f"{opt} applies to an input file, not to a folder"
+        elif args.case is not None:
+            return folder, "--case applies to an authors' folder, not to an input file"
         parent = args.output.resolve().parent
         if not parent.is_dir():
             return folder, f"the folder of the output, {parent}, does not exist"
@@ -444,7 +453,8 @@ def _summary(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the command line; returns the exit code (0, 2 for bad input). Collective on
+    """Run the command line; returns the exit code (0; 2 for bad input; 1 for a solve that did
+    not converge, an output that cannot be written or another runtime error). Collective on
     ``MPI.COMM_WORLD``."""
     parser = build_parser()
     args = parser.parse_args(argv)  # the same argv on every rank: exits 2 on all of them
@@ -474,7 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 comm,
                 markers=args.markers,
                 backend=input_backend,
-                meshtags_name=args.meshtags_name,
+                meshtags_name=args.meshtags_name or "facet_tags",
             )
         coords: Any
         if args.method == "uvc":
@@ -511,6 +521,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             message = str(e).replace("use `names`", "use --names KEY=NAME")
             print(f"{parser.prog}: error: {message}", file=sys.stderr)
         return 1 if isinstance(e, ImportError) else 2
+    except SolveError as e:
+        # raised on every rank (the convergence reason is collective)
+        if comm.rank == 0:
+            print(f"{parser.prog}: error: {e}", file=sys.stderr)
+        return 1
+    except (RuntimeError, OSError) as e:
+        # e.g. the output cannot be written: a message, no traceback
+        where = f" (rank {comm.rank})" if comm.size > 1 else ""
+        print(f"{parser.prog}: error{where}: {e}", file=sys.stderr)
+        if comm.size == 1:
+            return 1
+        # possibly on some ranks only: the others could wait forever in a collective
+        sys.stderr.flush()
+        comm.Abort(1)
+        raise  # not reached
     except Exception:
         if comm.size == 1:
             raise
