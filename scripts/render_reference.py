@@ -52,7 +52,9 @@ DICE_INTRO = """\
 There is no reference parcellation from the authors' code. As an independent check, the regions of
 the UK Biobank mean shape (5 mm, `levels="short-axis"`) are compared cell by cell with
 cardiac-geometriesx's template-based regions (`biv_regions`, from the atlas's own landmarks). The
-two methods define the regions differently, so the overlap is expected to be partial: the Dice
+two methods define the regions differently (the template method is `cardiac_coordinates.aha`, see
+[Regions](regions.md); it needs the atlas's landmarks, `regions` does not), so the overlap is
+expected to be partial: the Dice
 overlap is 0.27 to 0.81 per region. The apex cap is where they differ most: ours takes the lowest
 tenth of the apex-to-base extent, about six times the template's apex region. All 33 regions are
 non-empty in both. Output of `tests/test_regions.py::test_ukb_vs_template`:
