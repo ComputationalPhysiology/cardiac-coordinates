@@ -174,6 +174,9 @@ def _space_from_string(space: str, mesh: dolfinx.mesh.Mesh, dim: int) -> dolfinx
     quadrature = family in ("Quadrature", "Q", "Quad")
     if dim > 1:
         kwargs["value_shape" if quadrature else "shape"] = (dim,)
+    # The common base of the Lagrange and quadrature elements (basix narrows `element`'s return
+    # type on newer versions, so the first assignment alone would be too narrow for mypy).
+    el: basix.ufl._ElementBase
     if family in ("Lagrange", "P", "CG"):
         el = basix.ufl.element(family=basix.ElementFamily.P, discontinuous=False, **kwargs)
     elif family in ("Discontinuous Lagrange", "DG", "dP"):
