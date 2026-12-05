@@ -158,7 +158,8 @@ def lv_apex_point(
     order, so the result is the vertex's exact coordinates and the same on every rank.
 
     ``info`` (if given) gets ``"apex_method"`` (``"user"`` or ``"lv_axis"``) and ``"apex"``
-    (``[x, y, z]``). Collective.
+    (``[x, y, z]``). A ``point`` more than `APEX_FAR` mean edge lengths from the epicardium gets
+    one warning and ``info["apex_far_from_surface"]`` (its distance), as in `z`. Collective.
 
     Raises
     ------
@@ -175,8 +176,22 @@ def lv_apex_point(
     epi, _ = surface([b.epi])
     if point is not None:
         # argmin returns the first minimum: the lowest canonical id
-        p = epi[np.argmin(np.linalg.norm(epi - p, axis=1))]
+        given = p
+        p = epi[np.argmin(np.linalg.norm(epi - given, axis=1))]
         method = "user"
+        # as on a BiV mesh (`z`): a point far from the surface is likely in the wrong units or
+        # the wrong place; it is still snapped. Every rank has the same p and given.
+        to_surface = float(np.linalg.norm(p - given))
+        h = mean_edge_length(V.mesh)
+        if to_surface > APEX_FAR * h:
+            if V.mesh.comm.rank == 0:
+                logger.warning(
+                    "UVC apicobasal: the apex point is %.3g mean edge lengths from the "
+                    "epicardium; snapped to its nearest epicardial vertex",
+                    to_surface / h,
+                )
+            if info is not None:
+                info["apex_far_from_surface"] = to_surface
     else:
         centre = surface(orientation_tags(b))[0].mean(axis=0)
         axis = np.asarray(long_axis, dtype=float).ravel()

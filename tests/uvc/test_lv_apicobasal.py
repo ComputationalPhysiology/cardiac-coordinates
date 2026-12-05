@@ -73,6 +73,30 @@ def test_lv_apex_point_user(lv_ellipsoid):
     )
     with pytest.raises(ValueError):
         lv_apex_point(V, ffun, b, np.array([-1.0, 0, 0]), point=[np.nan, 0, 0])
+    assert "apex_far_from_surface" not in info  # 1.5 mm from the epicardium: near
+
+
+@pytest.mark.mpi
+def test_lv_apex_point_far_warns(lv_ellipsoid, caplog):
+    """A user apex far from the epicardium (wrong units, wrong point) is snapped as before but
+    warned about once on rank 0 and recorded, as on a BiV mesh (`APEX_FAR` mean edge lengths)."""
+    import logging
+
+    from cardiac_coordinates.uvc.apicobasal import APEX_FAR
+
+    V, ffun, b = _setup(lv_ellipsoid)
+    h = mean_edge_length(V.mesh)
+    target = np.array([-20.0 - 2 * APEX_FAR * h, 0.0, 0.0])  # beyond the apex (-20, 0, 0)
+    info = {}
+    with caplog.at_level(logging.WARNING, logger="cardiac_coordinates"):
+        p = lv_apex_point(V, ffun, b, np.array([-1.0, 0, 0]), point=target, info=info)
+    distance = float(np.linalg.norm(target - p))
+    assert distance > APEX_FAR * h
+    assert info["apex_far_from_surface"] == pytest.approx(distance)
+    warned = [
+        r for r in caplog.records if "mean edge lengths from the epicardium" in r.getMessage()
+    ]
+    assert len(warned) == (1 if MPI.COMM_WORLD.rank == 0 else 0)
 
 
 @pytest.mark.slow

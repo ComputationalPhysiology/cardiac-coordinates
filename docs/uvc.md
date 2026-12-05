@@ -421,7 +421,8 @@ maps `septal_bridge`.
 
 - **z** as in the BiV UVC: the Laplace solution from the apex to the base and the geodesic that
   normalises it. The apex is the epicardial vertex farthest from the base along the long axis, or
-  `apex` snapped to the nearest epicardial vertex.
+  `apex` snapped to the nearest epicardial vertex. A given `apex` more than 3 mean edge lengths from
+  the epicardium is warned about and recorded in `info["apex_far_from_surface"]`, as in the BiV UVC.
 - **ρ** as in the BiV UVC: 0 on `LV_ENDO`, 1 on the other surfaces but the base. At a rim, a vertex on
   `LV_ENDO` and `EPI` is 1 and a vertex on `LV_ENDO` and an RV-facing surface is 0 (as in the BiV UVC).
 - **ν** is −1 everywhere, and `septum_facets` is empty.
