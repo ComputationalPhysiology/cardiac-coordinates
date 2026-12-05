@@ -12,7 +12,7 @@ execute:
 
 # Information about where the book exists on the web
 repository:
-  url: https://github.com/finsberg/cardiac-coordinates
+  url: https://github.com/ComputationalPhysiology/cardiac-coordinates
   branch: main
 
 html:

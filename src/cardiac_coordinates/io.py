@@ -18,9 +18,9 @@ Everything goes through io4dolfinx. The file holds:
   ``functions`` (output name or Laplace key -> array name and Lagrange degree), which is how
   `load` finds the arrays.
 
-Backends:
+Backends (by default from the suffix: ``.bp`` ADIOS2, ``.h5`` h5py, any other VTKHDF):
 
-- ``"vtkhdf"`` (default): the functions are point data on the geometry nodes, which ParaView
+- ``"vtkhdf"``: the functions are point data on the geometry nodes, which ParaView
   opens directly. On a higher-order mesh, a P1 field is interpolated into the geometry's
   Lagrange space for writing and its vertex values are copied back on reading. Values are
   copied, not interpolated, wherever the nodes coincide (vertices; every node for Lagrange of
@@ -50,10 +50,20 @@ import numpy as np
 from .result import METHODS, CardiacCoordinates, Coordinates
 from .uvc import result as _uvc_result  # noqa: F401  (registers the UVC result class)
 
-__all__ = ["BACKENDS", "FACET_TAGS", "REGIONS", "save", "load"]
+__all__ = [
+    "BACKENDS",
+    "FACET_TAGS",
+    "REGIONS",
+    "SUFFIX_BACKENDS",
+    "backend_from_suffix",
+    "save",
+    "load",
+]
 
 #: backends `save` and `load` accept (each also as io4dolfinx's ``<name>-serial``)
 BACKENDS = ("vtkhdf", "adios2", "h5py")
+#: backend of `save` and `load` by suffix when none is given (any other suffix: VTKHDF)
+SUFFIX_BACKENDS: dict[str, str] = {".bp": "adios2", ".h5": "h5py"}
 #: name of the facet tags in the file
 FACET_TAGS = "facet_tags"
 #: name of the region cell tags in the file
@@ -62,6 +72,12 @@ REGIONS = "regions"
 ATTRIBUTES = "cardiac_coordinates"
 #: version of the file layout, stored as the ``format`` attribute
 FORMAT = 1
+
+
+def backend_from_suffix(filename: Path | str) -> str:
+    """The backend `save` and `load` use for ``filename`` when none is given: ``"adios2"`` for
+    ``.bp``, ``"h5py"`` for ``.h5``, else ``"vtkhdf"`` (`SUFFIX_BACKENDS`; case ignored)."""
+    return SUFFIX_BACKENDS.get(Path(filename).suffix.lower(), "vtkhdf")
 
 
 def _check_backend(backend: str) -> str:
@@ -139,7 +155,7 @@ def _layout(coords: CardiacCoordinates) -> tuple[dict[str, Any], dict[str, dolfi
 def save(
     coords: CardiacCoordinates,
     filename: Path | str,
-    backend: str = "vtkhdf",
+    backend: str | None = None,
     regions: tuple[Any, ...] | None = None,
 ) -> None:
     """Save ``coords`` to ``filename`` (overwritten), to be read back with `load`. Collective.
@@ -151,8 +167,9 @@ def save(
     filename
         The file (``.vtkhdf`` for VTKHDF; ADIOS2 writes a folder, e.g. ``.bp``).
     backend
-        ``"vtkhdf"`` (default; the functions as point data, opens in ParaView), ``"adios2"`` or
-        ``"h5py"`` (the functions as io4dolfinx function checkpoints).
+        ``"vtkhdf"`` (the functions as point data, opens in ParaView), ``"adios2"`` or
+        ``"h5py"`` (the functions as io4dolfinx function checkpoints). Default: from the suffix
+        (`backend_from_suffix`: ``.bp`` ADIOS2, ``.h5`` h5py, else VTKHDF).
     regions
         Cell tags and markers to store with the result, ``(MeshTags, markers)`` or the triple
         `regions.regions` returns (the list of empty regions is not stored). Default:
@@ -163,8 +180,8 @@ def save(
     ValueError
         For a backend that cannot write attributes or functions (e.g. ``"pyvista"``).
     """
-    backend = _check_backend(backend)
     filename = Path(filename)
+    backend = _check_backend(backend or backend_from_suffix(filename))
     mesh = coords.mesh
     layout, arrays = _layout(coords)
 
@@ -280,7 +297,7 @@ def _reader(
 
 
 def load(
-    filename: Path | str, comm: MPI.Comm = MPI.COMM_WORLD, backend: str = "vtkhdf"
+    filename: Path | str, comm: MPI.Comm = MPI.COMM_WORLD, backend: str | None = None
 ) -> CardiacCoordinates:
     """Load a result written by `save`: the class registered for the file's ``method`` (a
     `Coordinates` for ``"cobiveco"``, which a file without the attribute is), on any number of
@@ -294,14 +311,16 @@ def load(
     the loaded tags include the ghost cells (`regions.regions` returns owned cells only). The
     options come back through JSON: tuples become lists and non-string keys strings.
 
+    ``backend`` defaults to the one `save` picks for the suffix (`backend_from_suffix`).
+
     Raises
     ------
     ValueError
         For a backend that cannot read attributes or functions (e.g. ``"pyvista"``), or a file
-        not written by `save`, or of a method this version does not know.
+        not written by `save`, of a file format or a method this version does not know.
     """
-    backend = _check_backend(backend)
     filename = Path(filename)
+    backend = _check_backend(backend or backend_from_suffix(filename))
     abackend = _attribute_backend(backend)
     if not filename.exists():
         raise FileNotFoundError(filename)
@@ -310,9 +329,13 @@ def load(
     except KeyError as e:  # h5py: no attribute group
         raise ValueError(f"{filename} was not written by cardiac_coordinates.save") from e
     attrs = {k: _decode(v) for k, v in raw.items()}
-    if attrs.get("format") != FORMAT:
+    fmt = attrs.get("format")
+    if fmt is None:
+        raise ValueError(f"{filename} was not written by cardiac_coordinates.save")
+    if fmt != FORMAT:
         raise ValueError(
-            f"{filename} was not written by cardiac_coordinates.save (file format {FORMAT})"
+            f"{filename} is in file format {fmt}; this version of cardiac-coordinates reads "
+            f"format {FORMAT} (a newer format needs a newer cardiac-coordinates)"
         )
 
     method = attrs.get("method", Coordinates.method)  # files from before UVC have none

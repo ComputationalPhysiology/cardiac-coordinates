@@ -648,7 +648,7 @@ def bridge_rho(
     """ρ in the bridge: a Laplace solution on the bridge cells with 0 on the ventricle's
     endocardium (the LV endocardium; for the RV bridge RV_ENDO and RV_SEPTUM), 1 on
     the bridge's outer surface (EPI, and BASE where the mesh tags the bridge's outer wall so, as
-    the CobivecoX patients do; controller ruling) and the ventricle's ρ (``rho``, per local dof of
+    the CobivecoX patients do) and the ventricle's ρ (``rho``, per local dof of
     ``V``) on the ring; the valve rims are free. The ring values make ρ continuous at the ring,
     and the ventricle's ρ does not change: an extra ρ = 1 on BASE in the ventricle's own solve
     moved ρ next to the bridge by up to 0.85 (548 vertices > 0.1 on CHD3667101), since the

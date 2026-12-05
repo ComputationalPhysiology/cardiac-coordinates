@@ -156,8 +156,12 @@ remain:
   which amplifies round-off in the contour points by up to about 1e7. On CHD0017001 this leaves
   `ab` differences of about 2e-6 even with direct solves.
 
-Serial runs are bit-reproducible. Parallel runs are not, even on the same number of ranks, because
-MUMPS's scheduling is not deterministic. For tighter agreement of the Laplace solutions, `tm` and
+Serial runs are bit-reproducible with one thread (`OMP_NUM_THREADS=1`). With several OpenMP
+threads, MUMPS and the threaded BLAS round differently from run to run, and parallel runs are not
+reproducible either, even on the same number of ranks, because MUMPS's scheduling is not
+deterministic. This round-off is usually invisible, but on a mesh where a CobivecoX bridge path is
+borderline it can decide whether the path needs its fallback (`options["bridge_fallbacks"]`); set
+`OMP_NUM_THREADS=1` for reproducible results. For tighter agreement of the Laplace solutions, `tm` and
 `rt`, pass `petsc_options` with a smaller `ksp_rtol` (for example 1e-14, at about the same cost on
 the meshes we tried) or with a direct solver (MUMPS LU, about twice the time and memory at 160 000
 vertices).

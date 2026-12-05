@@ -43,7 +43,7 @@ from mpi4py import MPI
 
 from . import __version__
 from .inputs import SUFFIX_BACKENDS, from_cobiveco_folder, infer_backend, read
-from .io import BACKENDS, save
+from .io import BACKENDS, backend_from_suffix, save
 from .regions import regions
 from .result import FIBER_METHODS, compute
 from .uvc import compute as uvc_compute
@@ -78,8 +78,6 @@ _METHOD_OPTIONS = {
 
 #: backends of the output: what `save` accepts
 OUTPUT_BACKENDS = BACKENDS + tuple(f"{b}-serial" for b in BACKENDS)
-#: output backend by suffix when ``--backend`` is not given (else VTKHDF)
-OUTPUT_SUFFIXES = {".bp": "adios2", ".h5": "h5py"}
 
 
 class InputError(ValueError):
@@ -457,7 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         trajectory_petsc_options = _options(args.trajectory_petsc_option)
         names = _names(args.names)
         region_options = _region_options(args)
-        backend = args.backend or OUTPUT_SUFFIXES.get(args.output.suffix.lower(), "vtkhdf")
+        backend = args.backend or backend_from_suffix(args.output)
         folder = _check_paths(args, comm)
         input_backend = args.input_backend
         if input_backend is not None:

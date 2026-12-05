@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
+
 __all__ = ["DEFAULT_NAMES", "Boundaries", "Variant", "boundaries_from_markers", "detect_variant"]
 
 DEFAULT_NAMES: dict[str, str] = {
@@ -43,18 +45,38 @@ class Boundaries:
         return {k: getattr(self, k) for k in _VALVES if getattr(self, k) is not None}
 
 
-def _facet_tag(key: str, name: str, value: tuple[int, int] | Sequence[int]) -> int:
-    vals = [int(v) for v in value]
-    if len(vals) == 2 and not isinstance(value, list):
-        tag, dim = vals
-        if dim != 2:
+def _facet_tag(key: str, name: str, value: int | tuple[int, int] | Sequence[int]) -> int:
+    """The facet tag of a marker value: ``tag``, ``[tag]`` (fenicsx-ldrb) or ``(tag, dim)`` /
+    ``[tag, dim]`` (cardiac-geometriesx; a list once read from JSON) with ``dim`` 2, as
+    `inputs.read` reads them. Several tags for one surface are not supported (a ValueError, not
+    the first tag alone)."""
+    several = (
+        f"Marker {name!r} ({key}) is {value!r}: one tag per surface is supported, as tag, "
+        "[tag] or (tag, 2); give the surface one tag"
+    )
+    try:
+        raw = np.ravel(np.asarray(value))
+        if raw.dtype.kind not in "iu" and not (raw.dtype.kind == "f" and np.all(raw == raw // 1)):
+            raise TypeError
+        vals = [int(v) for v in raw]
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(
+            f"Marker {name!r} ({key}) is {value!r}; expected tag, [tag] or (tag, dim)"
+        ) from None
+    if len(vals) == 0:
+        raise ValueError(f"Marker {name!r} ({key}) has no tag")
+    if len(vals) == 1:
+        return vals[0]
+    if len(vals) > 2:
+        raise ValueError(several)
+    tag, dim = vals
+    if dim != 2:
+        if dim in (0, 1, 3):
             raise ValueError(
                 f"Marker {name!r} ({key}) has dimension {dim}; only facet (dim 2) markers are used"
             )
-        return tag
-    if len(vals) == 0:
-        raise ValueError(f"Marker {name!r} ({key}) has no tag")
-    return vals[0]
+        raise ValueError(several)
+    return tag
 
 
 def boundaries_from_markers(
@@ -63,8 +85,9 @@ def boundaries_from_markers(
 ) -> Boundaries:
     """Resolve the boundary tags from a marker dictionary.
 
-    Values may be ``(tag, dim)`` tuples (cardiac-geometriesx) or ``[tag]`` lists (fenicsx-ldrb).
-    ``names`` overrides `DEFAULT_NAMES` per key.
+    Values may be ``(tag, dim)`` tuples or ``[tag, dim]`` lists (cardiac-geometriesx), ``[tag]``
+    lists (fenicsx-ldrb) or a bare ``tag``. A surface takes one tag: a value with several tags
+    raises a ValueError. ``names`` overrides `DEFAULT_NAMES` per key.
     """
     names = dict(names or {})
     unknown = sorted(set(names) - set(DEFAULT_NAMES))

@@ -17,8 +17,8 @@ no paper or code, docs/differences.md).
    plain angle and BiV's Laplace angle part, near the apex on biv_fine and the base on UKB).
    ``anterior_point`` overrides the sign. `sign_check`: the AV centre must have φ > 0 when the
    RV-facing surfaces and the AV are both present (one warning if not).
-3. **The centreline** (`centreline`): N equal bins of z in [0, 1], adaptive (controller ruling,
-   2026-12-03, on spec §5.4 step 1, which fixes N = 20): N = min(`N_LEVELS`, floor(L / (2 h))),
+3. **The centreline** (`centreline`): N equal bins of z in [0, 1], adaptive rather than a fixed
+   N = 20: N = min(`N_LEVELS`, floor(L / (2 h))),
    at least `MIN_LEVELS`, with L the extent of the LV endocardium along the straight long axis
    and h the mean edge length, so that a bin is not narrower than the mesh (narrower bins hold a
    sparse, ragged piece of the ring whose centre is off the axis by a fraction of h, and the

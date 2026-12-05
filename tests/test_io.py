@@ -337,3 +337,42 @@ def test_roundtrip_regions_other_ranks(flat, shared_tmp):
         assert c.regions is not None and c.regions[1] == result[1]
         assert np.array_equal(rows, _region_rows(c.mesh, c.regions[0]))
     comm.barrier()
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("suffix", [".bp", ".h5", ".vtkhdf"])
+def test_backend_from_suffix(flat, shared_tmp, suffix):
+    """Without ``backend``, save and load pick it from the suffix as the CLI does (``.bp``
+    ADIOS2, ``.h5`` h5py, else VTKHDF), so a CLI output loads without naming the backend."""
+    from cardiac_coordinates.io import backend_from_suffix
+
+    if suffix == ".bp":
+        pytest.importorskip("adios2")
+    fn = shared_tmp / f"coords{suffix}"
+    save(flat, fn)
+    c = load(fn)
+    _assert_same(flat, c)
+    # the file is in the suffix's format: it also loads with the backend named
+    _assert_same(flat, load(fn, backend=backend_from_suffix(fn)))
+    assert backend_from_suffix(fn) == {".bp": "adios2", ".h5": "h5py"}.get(suffix, "vtkhdf")
+
+
+def test_backend_from_suffix_default():
+    from cardiac_coordinates.io import backend_from_suffix
+
+    assert backend_from_suffix("x.VTKHDF") == "vtkhdf"
+    assert backend_from_suffix("x.H5") == "h5py"
+    assert backend_from_suffix("x") == "vtkhdf"
+    assert backend_from_suffix("x.vtu") == "vtkhdf"
+
+
+def test_load_other_format_version(flat, shared_tmp, monkeypatch):
+    """A file of another format version says so (and to upgrade), not "not written by save"."""
+    import cardiac_coordinates.io as cio
+
+    fn = shared_tmp / "future.vtkhdf"
+    monkeypatch.setattr(cio, "FORMAT", 2)
+    save(flat, fn)
+    monkeypatch.setattr(cio, "FORMAT", 1)
+    with pytest.raises(ValueError, match=r"file format 2.*reads format 1.*cardiac-coordinates"):
+        load(fn)
