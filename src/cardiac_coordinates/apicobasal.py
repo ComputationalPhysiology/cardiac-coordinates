@@ -661,6 +661,7 @@ def extrapolate(
 
     # the PETSc objects and the options are released also when a solve fails
     try:
+
         def configure(opts: dict[str, Any]) -> None:
             if used["opts"] == opts:
                 return
@@ -692,7 +693,9 @@ def extrapolate(
             A.scale(lam)
             A.axpy(1.0, A0, structure=_SAME)
             ab.copy(guess)
-            solve_with_retry(comm, run, used["fixed"], "ab_extrapolation", nonzero_initial_guess=True)
+            solve_with_retry(
+                comm, run, used["fixed"], "ab_extrapolation", nonzero_initial_guess=True
+            )
             if used["fixed"] is None and used["opts"] == retry_petsc_options(True):
                 used["fixed"] = used["opts"]  # retried: keep the direct solve
             M.mult(ab, res)

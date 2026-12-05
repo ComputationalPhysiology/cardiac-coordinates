@@ -27,6 +27,7 @@ def test_metadata():
 
 def test_metadata_without_installed_distribution(monkeypatch):
     """The source tree on PYTHONPATH (no installed distribution) still imports."""
+
     def missing(name):
         raise PackageNotFoundError(name)
 
