@@ -169,8 +169,14 @@ def laplace(
     return _solve(a, L, V, bcs, petsc_options, name)
 
 
-def normalized_gradient(u: dolfinx.fem.Function, tol: float = 1e-8) -> dolfinx.fem.Function:
+def normalized_gradient(
+    u: dolfinx.fem.Function, tol: float = 1e-8, cell_sign: np.ndarray | None = None
+) -> dolfinx.fem.Function:
     """Unit-length gradient of ``u`` as a DG0 vector field.
+
+    ``cell_sign``: optional factor per local cell (owned and ghost, in cell order), applied to
+    the gradient before the length check and the fill below (e.g. -1 in the RV to flip ``tm``
+    there cell by cell).
 
     A cell whose gradient is not longer than ``tol`` times the median gradient length (over all
     ranks) takes the vector of the geometrically nearest valid cell by centroid, else zero. The
@@ -190,6 +196,11 @@ def normalized_gradient(u: dolfinx.fem.Function, tol: float = 1e-8) -> dolfinx.f
     # work in cell order; the DG0 dof of a cell is not assumed to equal the cell index
     cell_dof = Q.dofmap.list[:, 0]
     t = G.x.array.reshape(-1, gdim)[cell_dof].copy()
+    if cell_sign is not None:
+        cell_sign = np.asarray(cell_sign, dtype=float)
+        if cell_sign.shape != (t.shape[0],):
+            raise ValueError(f"cell_sign has shape {cell_sign.shape}, expected ({t.shape[0]},)")
+        t *= cell_sign[:, None]
     length = np.linalg.norm(t, axis=1)
 
     all_len = np.concatenate(comm.allgather(length[:n_owned]))
