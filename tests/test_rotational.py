@@ -163,7 +163,7 @@ _LU = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mum
 
 
 def _scaled_runs(outdir, petsc_options):
-    from cardiac_geometries.geometry import Geometry
+    Geometry = pytest.importorskip("cardiac_geometries.geometry", exc_type=ImportError).Geometry
 
     out = []
     for scale in (1.0, 1e-3):

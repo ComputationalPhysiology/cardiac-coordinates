@@ -4,6 +4,7 @@ import dolfinx
 import numpy as np
 import pytest
 
+from cardiac_coordinates import linalg
 from cardiac_coordinates.solvers import (
     default_petsc_options,
     default_trajectory_petsc_options,
@@ -11,6 +12,9 @@ from cardiac_coordinates.solvers import (
     normalized_gradient,
     trajectory_distance,
 )
+
+#: the retry of a failed default solve is PETSc's (without PETSc every solve is direct)
+requires_petsc = pytest.mark.skipif(not linalg.HAS_PETSC, reason="tests the PETSc solver")
 
 DIRECT = {
     "ksp_type": "preonly",
@@ -257,6 +261,7 @@ _FAILING = {
 
 
 @pytest.mark.mpi
+@requires_petsc
 def test_default_solve_retries_direct(monkeypatch, caplog):
     """A failing default solve (patched to one CG iteration) is retried once with a direct solve,
     on every rank together, gives the exact answer and is logged (not warned)."""
@@ -279,6 +284,7 @@ def test_default_solve_retries_direct(monkeypatch, caplog):
     assert logged == (MPI.COMM_WORLD.rank == 0)  # logged on rank 0 only
 
 
+@requires_petsc
 def test_user_options_never_retried():
     """Options passed by the caller are not retried. The failure is raised every time (PETSc's
     own ksp_error_if_not_converged only raises once per process, so the solver checks the
@@ -292,6 +298,7 @@ def test_user_options_never_retried():
 
 
 @pytest.mark.mpi
+@requires_petsc
 def test_solve_with_retry_collective():
     """A failure on one rank only makes every rank retry (no rank is left waiting)."""
     from petsc4py import PETSc
@@ -318,6 +325,7 @@ def test_solve_with_retry_collective():
 
 
 @pytest.mark.mpi
+@requires_petsc
 def test_solve_with_retry_empty_message(caplog):
     """A failure with an empty message is retried and logged (no IndexError), on rank 0 only."""
     import logging

@@ -133,7 +133,7 @@ def _rv(ab, rt):
 
 
 def test_region_markers_as_cardiac_geometriesx():
-    cg = pytest.importorskip("cardiac_geometries.aha")
+    cg = pytest.importorskip("cardiac_geometries.aha", exc_type=ImportError)
     assert region_markers() == cg.biv_region_markers()
     assert sorted(v[0] for v in M.values()) == list(range(1, 34))
 
@@ -414,7 +414,7 @@ def test_ukb_vs_template(ukb_mean_geo):
     """UKB mean shape, short-axis levels: every region non-empty; the overlap (Dice, by cell)
     per region with cardiac-geometriesx's template regions (`biv_regions`) is printed (recorded,
     no threshold)."""
-    from cardiac_geometries.aha import biv_regions
+    biv_regions = pytest.importorskip("cardiac_geometries.aha", exc_type=ImportError).biv_regions
 
     geo, folder = ukb_mean_geo
     comm = geo.mesh.comm

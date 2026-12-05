@@ -26,6 +26,9 @@ API reference
 .. automodule:: cardiac_coordinates.solvers
     :members:
 
+.. automodule:: cardiac_coordinates.linalg
+    :members:
+
 .. automodule:: cardiac_coordinates.markers
     :members:
 

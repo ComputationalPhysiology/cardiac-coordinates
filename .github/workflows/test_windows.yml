@@ -1,0 +1,71 @@
+name: Test package on Windows
+
+# DOLFINx on Windows is built without PETSc (but with SuperLU_DIST), so this checks that
+# cardiac-coordinates installs, imports and computes with the direct-solver fallback there
+# (cardiac_coordinates.linalg). Tests that need PETSc, or test dependencies that need it
+# (cardiac-geometriesx through scifem, fenicsx-ldrb), are skipped.
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The DOLFINx wheels for Windows need Intel MPI.
+      - name: Install MPI
+        run: python -m pip install impi-rt mpi4py
+
+      # Only the FEniCSx packages come from TestPyPI; their other dependencies are resolved from
+      # PyPI in the next steps, so nothing else can be picked up from TestPyPI.
+      - name: Install DOLFINx (built without PETSc) from TestPyPI
+        run: >
+          python -m pip install --pre --no-deps --index-url https://test.pypi.org/simple/
+          fenics-dolfinx fenics-basix fenics-ffcx fenics-ufl
+
+      # The TestPyPI wheel is a development version of DOLFINx: use io4dolfinx from git, as the
+      # nightly job of test.yml does.
+      - name: Install development version of io4dolfinx
+        run: python -m pip install git+https://github.com/scientificcomputing/io4dolfinx.git
+
+      # Not the test extra: cardiac-geometriesx (through scifem) and fenicsx-ldrb need PETSc, so
+      # the tests that use them are skipped.
+      - name: Install package
+        run: python -m pip install . pytest
+
+      - name: Check installed dependencies
+        run: python -m pip check
+
+      - name: Check DOLFINx is built without PETSc
+        run: >
+          python -c "import dolfinx; assert not dolfinx.has_petsc4py;
+          print(dolfinx.__version__, 'superlu_dist:', dolfinx.has_superlu_dist)"
+
+      - name: Check the linear-algebra backend
+        run: >
+          python -c "from cardiac_coordinates import linalg;
+          assert linalg.BACKEND in ('superlu_dist', 'scipy'), linalg.BACKEND;
+          print(linalg.BACKEND)"
+
+      - name: Run tests
+        run: python -m pytest -v -rs tests

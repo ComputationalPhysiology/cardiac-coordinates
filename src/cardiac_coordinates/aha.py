@@ -740,9 +740,11 @@ def transventricular(
 
     The default solver is conjugate gradients with algebraic multigrid (PETSc's GAMG) to a
     relative tolerance of 1e-10, as in fenicsx-ldrb; pass `petsc_options` to change it. The
-    Dirichlet values are set exactly after the solve."""
-    from dolfinx.fem.petsc import LinearProblem
+    Dirichlet values are set exactly after the solve. Without petsc4py the solve is direct
+    (`linalg.direct_solve`) and `petsc_options` are ignored."""
+    from . import linalg
 
+    linalg.ignore_petsc_options(petsc_options)
     if petsc_options is None:
         petsc_options = TRANSVENTRICULAR_PETSC_OPTIONS
 
@@ -762,14 +764,21 @@ def transventricular(
     ]
     u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
     zero = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(0.0))
-    problem = LinearProblem(
-        ufl.dot(ufl.grad(u), ufl.grad(v)) * ufl.dx,
-        zero * v * ufl.dx,
-        bcs=bcs,
-        petsc_options=petsc_options,
-        petsc_options_prefix="cardiac_coordinates_aha_transventricular",
-    )
-    uh = problem.solve()
+    a = ufl.dot(ufl.grad(u), ufl.grad(v)) * ufl.dx
+    L = zero * v * ufl.dx
+    if linalg.HAS_PETSC:
+        from dolfinx.fem.petsc import LinearProblem
+
+        problem = LinearProblem(
+            a,
+            L,
+            bcs=bcs,
+            petsc_options=petsc_options,
+            petsc_options_prefix="cardiac_coordinates_aha_transventricular",
+        )
+        uh = problem.solve()
+    else:
+        uh = linalg.direct_solve(a, L, V, bcs, "aha_transventricular")
     assert isinstance(uh, dolfinx.fem.Function)
     for bc in bcs:
         bc.set(uh.x.array)

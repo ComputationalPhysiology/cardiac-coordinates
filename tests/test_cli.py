@@ -10,7 +10,7 @@ import io4dolfinx
 import numpy as np
 import pytest
 
-from cardiac_coordinates import compute, load, read
+from cardiac_coordinates import compute, linalg, load, read
 from cardiac_coordinates.cli import main, parse_option
 from cardiac_coordinates.parallel import dof_coordinates, gather
 
@@ -492,6 +492,7 @@ def test_cli_lv_points(lv_ellipsoid, shared_tmp, capsys):
     assert got.info["phi_anchor"]["sign_rule"] == "anterior_point"
 
 
+@pytest.mark.skipif(not linalg.HAS_PETSC, reason="PETSc options (without PETSc solves are direct)")
 @pytest.mark.mpi
 def test_cli_solve_not_converged(biv_flat, shared_tmp, capsys):
     """A solve that does not converge (caller's options, no retry): exit 1, a message, no

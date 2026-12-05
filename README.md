@@ -44,6 +44,15 @@ python3 -m pip install "cardiac-coordinates[cobiveco-files]"
 
 A conda-forge package is planned.
 
+### Without PETSc (Windows)
+
+petsc4py is optional. Where DOLFINx is built without PETSc (as on Windows), every linear solve
+is direct, so PETSc options are ignored, with a warning. Parallel runs use SuperLU_DIST, and serial
+runs (or builds without SuperLU_DIST) use scipy's SuperLU. The apicobasal extrapolation is then
+solved on rank 0. The results agree with the PETSc solvers to their tolerance (1e-10).
+`cardiac_coordinates.linalg.BACKEND` names the backend in use. The environment variable
+`CARDIAC_COORDINATES_SOLVER` (`petsc`, `superlu_dist` or `scipy`) overrides it.
+
 ## Quick start
 
 The surfaces need facet tags named `LV_ENDO`, `RV_ENDO` and `EPI`, plus `BASE` for a flat base
@@ -100,6 +109,8 @@ Zenodo, or from a folder given by `CARDIAC_COORDINATES_DATA`):
 pre-commit run --all-files
 python3 -m pytest -q
 mpirun -n 2 python3 -m pytest -q -m mpi
+# as on Windows: petsc4py blocked, every solve direct
+CARDIAC_COORDINATES_SIMULATE_NO_PETSC=1 python3 -m pytest -q
 # the reference comparison (slow, needs the CobivecoX data)
 python3 -m pytest -q -m slow --runslow
 mpirun -n 2 python3 -m pytest -q -m "slow and mpi" --runslow

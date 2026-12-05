@@ -651,7 +651,7 @@ def _same_records(a, b):
 @pytest.mark.mpi
 def test_bridge_fallback_mpi(ukb_mean_geo, monkeypatch):
     """The fallback gives the same bridge cells on any number of ranks as serially."""
-    from cardiac_geometries.geometry import Geometry
+    Geometry = pytest.importorskip("cardiac_geometries.geometry", exc_type=ImportError).Geometry
     from scipy.spatial import cKDTree
 
     _force_fallback(monkeypatch)
