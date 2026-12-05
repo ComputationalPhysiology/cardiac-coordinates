@@ -24,6 +24,8 @@ import dolfinx
 import numpy as np
 import ufl
 
+from .markers import _facet_tag
+
 logger = logging.getLogger("cardiac_coordinates")
 
 
@@ -604,8 +606,9 @@ def _gather_facet_midpoints(
 
 
 def _marker(markers: dict[str, Any], name: str) -> int:
-    value = markers[name]
-    return int(value[0]) if isinstance(value, (tuple, list)) else int(value)
+    """The facet tag of ``markers[name]`` (``tag``, ``[tag]`` or ``(tag, 2)``); several tags for
+    one surface raise a ValueError instead of keeping the first."""
+    return _facet_tag(name, name, markers[name])
 
 
 def lv_long_axis(

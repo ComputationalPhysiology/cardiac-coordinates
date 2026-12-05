@@ -128,3 +128,14 @@ def test_no_runtime_dependency():
         """
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("value", [3, [3], (3, 2), [3, 2], np.array([3, 2])])
+def test_marker_forms(value):
+    assert aha._marker({"MV": value}, "MV") == 3
+
+
+def test_marker_several_tags_raise():
+    """Several tags for one surface raise instead of silently keeping the first."""
+    with pytest.raises(ValueError, match="one tag per surface"):
+        aha._marker({"MV": [3, 5, 6]}, "MV")
