@@ -659,79 +659,82 @@ def extrapolate(
     A = B.duplicate(copy=True)
     guess = ab.duplicate()
 
-    def configure(opts: dict[str, Any]) -> None:
-        if used["opts"] == opts:
-            return
+    # the PETSc objects and the options are released also when a solve fails
+    try:
+        def configure(opts: dict[str, Any]) -> None:
+            if used["opts"] == opts:
+                return
+            if used["prefix"] is not None:
+                for k in used["opts"]:
+                    del options[used["prefix"] + k]
+            prefix = f"cc_ab_extrap_{next(_counter)}_"  # the same on every rank
+            for k, v in opts.items():
+                options[prefix + k] = v
+            ksp.setOptionsPrefix(prefix)
+            ksp.setFromOptions()
+            # warm start (as MATLAB's pcg), except for a direct solve: preonly refuses a guess
+            ksp.setInitialGuessNonzero(ksp.getType() != PETSc.KSP.Type.PREONLY)
+            used.update(prefix=prefix, opts=dict(opts))
+
+        def run(opts: dict[str, Any]) -> None:
+            configure(opts)
+            guess.copy(ab)  # the warm start, also for a retry
+            ksp.setOperators(A)
+            ksp.solve(rhs, ab)
+            reason: Any = ksp.getConvergedReason()
+            if reason < 0:
+                raise SolveError(f"extrapolation solve failed (reason {reason})")
+
+        def objective(lam: float) -> float:
+            if not lam > 0:
+                raise ValueError(f"non-positive lambda {lam:.3e}")
+            B.copy(A, structure=_SAME)
+            A.scale(lam)
+            A.axpy(1.0, A0, structure=_SAME)
+            ab.copy(guess)
+            solve_with_retry(comm, run, used["fixed"], "ab_extrapolation", nonzero_initial_guess=True)
+            if used["fixed"] is None and used["opts"] == retry_petsc_options(True):
+                used["fixed"] = used["opts"]  # retried: keep the direct solve
+            M.mult(ab, res)
+            res.axpy(-1.0, ab_cl)
+            # exact sum of squares (not PETSc's dot): the same bits for the same residual on any
+            # partition, so the lambda search takes the same decisions
+            rms = float(np.sqrt(exact_sum(comm, res.array**2) / ncl))
+            history.append((float(lam), rms))
+            return rms - misfit
+
+        history: list[tuple[float, float]] = []
+        tol = 1e-2 * misfit
+        converged = False
+        try:
+            _, flag, it = secant(objective, 0.1 * lam0, lam0, tol)
+            converged = flag == 0 and abs(history[-1][1] - misfit) < tol
+            if flag:
+                warnings.warn(f"Secant stopped at iteration {it} without converging.", stacklevel=2)
+        except (ValueError, RuntimeError, PETSc.Error) as err:
+            warnings.warn(
+                f"Optimization of lambda failed ({err}). Using default value instead.", stacklevel=2
+            )
+            objective(lam0)
+        if info is not None:
+            info.update(
+                lambda0=lam0,
+                target=misfit,
+                tol=tol,
+                history=list(history),
+                converged=converged,
+                **{"lambda": history[-1][0], "misfit": history[-1][1]},
+            )
+
+        out = dolfinx.fem.Function(V)
+        out.x.array[:n] = ab.array
+        out.x.scatter_forward()
+    finally:
         if used["prefix"] is not None:
             for k in used["opts"]:
                 del options[used["prefix"] + k]
-        prefix = f"cc_ab_extrap_{next(_counter)}_"  # the same on every rank
-        for k, v in opts.items():
-            options[prefix + k] = v
-        ksp.setOptionsPrefix(prefix)
-        ksp.setFromOptions()
-        # warm start (as MATLAB's pcg), except for a direct solve: preonly refuses a guess
-        ksp.setInitialGuessNonzero(ksp.getType() != PETSc.KSP.Type.PREONLY)
-        used.update(prefix=prefix, opts=dict(opts))
-
-    def run(opts: dict[str, Any]) -> None:
-        configure(opts)
-        guess.copy(ab)  # the warm start, also for a retry
-        ksp.setOperators(A)
-        ksp.solve(rhs, ab)
-        reason: Any = ksp.getConvergedReason()
-        if reason < 0:
-            raise SolveError(f"extrapolation solve failed (reason {reason})")
-
-    def objective(lam: float) -> float:
-        if not lam > 0:
-            raise ValueError(f"non-positive lambda {lam:.3e}")
-        B.copy(A, structure=_SAME)
-        A.scale(lam)
-        A.axpy(1.0, A0, structure=_SAME)
-        ab.copy(guess)
-        solve_with_retry(comm, run, used["fixed"], "ab_extrapolation", nonzero_initial_guess=True)
-        if used["fixed"] is None and used["opts"] == retry_petsc_options(True):
-            used["fixed"] = used["opts"]  # retried: keep the direct solve
-        M.mult(ab, res)
-        res.axpy(-1.0, ab_cl)
-        # exact sum of squares (not PETSc's dot): the same bits for the same residual on any
-        # partition, so the lambda search takes the same decisions
-        rms = float(np.sqrt(exact_sum(comm, res.array**2) / ncl))
-        history.append((float(lam), rms))
-        return rms - misfit
-
-    history: list[tuple[float, float]] = []
-    tol = 1e-2 * misfit
-    converged = False
-    try:
-        _, flag, it = secant(objective, 0.1 * lam0, lam0, tol)
-        converged = flag == 0 and abs(history[-1][1] - misfit) < tol
-        if flag:
-            warnings.warn(f"Secant stopped at iteration {it} without converging.", stacklevel=2)
-    except (ValueError, RuntimeError, PETSc.Error) as err:
-        warnings.warn(
-            f"Optimization of lambda failed ({err}). Using default value instead.", stacklevel=2
-        )
-        objective(lam0)
-    if info is not None:
-        info.update(
-            lambda0=lam0,
-            target=misfit,
-            tol=tol,
-            history=list(history),
-            converged=converged,
-            **{"lambda": history[-1][0], "misfit": history[-1][1]},
-        )
-
-    out = dolfinx.fem.Function(V)
-    out.x.array[:n] = ab.array
-    out.x.scatter_forward()
-    if used["prefix"] is not None:
-        for k in used["opts"]:
-            del options[used["prefix"] + k]
-    for obj in (ksp, A, A0, B, K, MM, M, ab, ab_cl, res, rhs, diag, guess):
-        obj.destroy()
+        for obj in (ksp, A, A0, B, K, MM, M, ab, ab_cl, res, rhs, diag, guess):
+            obj.destroy()
     return out.x.array.copy()
 
 
