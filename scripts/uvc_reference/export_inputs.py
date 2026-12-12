@@ -160,7 +160,8 @@ def read_folder(folder: Path, comm: MPI.Comm = MPI.COMM_SELF):
         return (*from_cobiveco_folder(folder, comm), None)
     from cardiac_geometries.geometry import Geometry
 
-    geo = Geometry.from_folder(comm, folder)
+    path = next(p for p in (folder / "geometry.h5", folder / "geometry.bp") if p.exists())
+    geo = Geometry.from_file(comm, path)
     renamed = {"LV": "LV_ENDO", "RV": "RV_ENDO"}
     markers = {renamed.get(k, k): v for k, v in geo.markers.items() if v[1] == 2}
     return geo.mesh, geo.ffun, markers, None

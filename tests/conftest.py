@@ -24,9 +24,16 @@ def _simulate_no_petsc() -> None:
                 raise ImportError(f"{name} is blocked (CARDIAC_COORDINATES_SIMULATE_NO_PETSC)")
             return None
 
-    sys.meta_path.insert(0, _BlockPETSc())
+    # DOLFINx >= 0.12 built with PETSc imports petsc4py when its C++ extension loads, so it cannot
+    # be imported with petsc4py blocked: import it first, then block petsc4py and drop the copies
+    # already loaded, so that later imports of petsc4py (and the DOLFINx PETSc modules) fail.
     import dolfinx
     import dolfinx.common
+
+    sys.meta_path.insert(0, _BlockPETSc())
+    for name in list(sys.modules):
+        if name.split(".")[0] == "petsc4py" or name in blocked:
+            del sys.modules[name]
 
     dolfinx.has_petsc4py = dolfinx.common.has_petsc4py = False  # type: ignore[misc]
 
@@ -37,6 +44,17 @@ if os.environ.get("CARDIAC_COORDINATES_SIMULATE_NO_PETSC"):
 from mpi4py import MPI
 
 import pytest
+
+
+def geometry_file(folder):
+    """The geometry file cardiac-geometriesx wrote to `folder`: ``geometry.h5``, else
+    ``geometry.bp`` (what the deprecated ``Geometry.from_folder`` looked for)."""
+    from pathlib import Path
+
+    for name in ("geometry.h5", "geometry.bp"):
+        if (path := Path(folder) / name).exists():
+            return path
+    raise FileNotFoundError(f"no geometry.h5 or geometry.bp in {folder}")
 
 
 def import_or_skip(name: str):
@@ -96,7 +114,7 @@ def biv_flat_serial(_biv_flat_geo):
     Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _biv_flat_geo
-    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    geo = Geometry.from_file(MPI.COMM_SELF, geometry_file(outdir))
     return geo.mesh, geo.ffun, _facet_markers(geo)
 
 
@@ -124,7 +142,7 @@ def lv_ellipsoid_serial(_lv_ellipsoid_geo):
     Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _lv_ellipsoid_geo
-    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    geo = Geometry.from_file(MPI.COMM_SELF, geometry_file(outdir))
     return geo.mesh, geo.ffun, _facet_markers(geo)
 
 
@@ -164,7 +182,7 @@ def biv_fine_serial(_biv_fine_geo):
     Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _biv_fine_geo
-    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    geo = Geometry.from_file(MPI.COMM_SELF, geometry_file(outdir))
     return geo.mesh, geo.ffun, _facet_markers(geo)
 
 
@@ -484,7 +502,7 @@ def ukb_lv_3mm_serial(_ukb_lv_3mm_geo):
     Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
 
     _, outdir = _ukb_lv_3mm_geo
-    geo = Geometry.from_folder(MPI.COMM_SELF, outdir)
+    geo = Geometry.from_file(MPI.COMM_SELF, geometry_file(outdir))
     return geo.mesh, geo.ffun, _facet_markers(geo)
 
 

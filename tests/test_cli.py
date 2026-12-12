@@ -103,8 +103,11 @@ def test_cli_flat_file(biv_flat, shared_tmp):
     for k in a:
         assert np.array_equal(a[k][0], b[k][0]), k
         # bit-equal serially; on 2 ranks two `compute` calls on the same partition differ run to
-        # run by up to 1.7e-12 (rt, rtCos; measured): parallel solver noise, not the CLI
-        np.testing.assert_allclose(a[k][1], b[k][1], rtol=0, atol=1e-8, err_msg=k)
+        # run: parallel MUMPS sums in message-arrival order, so round-off varies. In rt, rtSin and
+        # rtCos (from the trajectory distances) the eps = 1e-8 regularized vertices amplify it by
+        # about 1/eps: 2.7e-8 measured in CI (rtSin). Not the CLI.
+        atol = 1e-6 if k in ("rt", "rtSin", "rtCos") else 1e-8
+        np.testing.assert_allclose(a[k][1], b[k][1], rtol=0, atol=atol, err_msg=k)
 
 
 @pytest.mark.mpi
