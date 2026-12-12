@@ -24,9 +24,16 @@ def _simulate_no_petsc() -> None:
                 raise ImportError(f"{name} is blocked (CARDIAC_COORDINATES_SIMULATE_NO_PETSC)")
             return None
 
-    sys.meta_path.insert(0, _BlockPETSc())
+    # DOLFINx >= 0.12 built with PETSc imports petsc4py when its C++ extension loads, so it cannot
+    # be imported with petsc4py blocked: import it first, then block petsc4py and drop the copies
+    # already loaded, so that later imports of petsc4py (and the DOLFINx PETSc modules) fail.
     import dolfinx
     import dolfinx.common
+
+    sys.meta_path.insert(0, _BlockPETSc())
+    for name in list(sys.modules):
+        if name.split(".")[0] == "petsc4py" or name in blocked:
+            del sys.modules[name]
 
     dolfinx.has_petsc4py = dolfinx.common.has_petsc4py = False  # type: ignore[misc]
 
