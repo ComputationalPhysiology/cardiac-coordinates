@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 from mpi4py import MPI
 
@@ -667,7 +668,10 @@ def test_bridge_fallback_mpi(ukb_mean_geo, monkeypatch):
     recs = comm.allgather(br.fallbacks)
     assert len(recs[0]) == 4 and all(_same_records(r, recs[0]) for r in recs)
 
-    geo1 = Geometry.from_folder(MPI.COMM_SELF, folder)
+    geo1 = Geometry.from_file(
+        MPI.COMM_SELF,
+        next(p for p in (Path(folder) / "geometry.h5", Path(folder) / "geometry.bp") if p.exists()),
+    )
     *_, br1 = _pipeline(geo1.mesh, geo1.ffun, markers)
     assert _same_records(br1.fallbacks, br.fallbacks)
     if comm.rank != 0:

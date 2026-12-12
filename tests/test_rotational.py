@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 from mpi4py import MPI
 
@@ -165,10 +166,13 @@ _LU = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mum
 def _scaled_runs(outdir, petsc_options):
     Geometry = pytest.importorskip("cardiac_geometries.geometry", exc_type=ImportError).Geometry
 
+    path = next(
+        p for p in (Path(outdir) / "geometry.h5", Path(outdir) / "geometry.bp") if p.exists()
+    )
     out = []
     for scale in (1.0, 1e-3):
         # both loaded the same way, so that only the scale differs (not the dof order)
-        geo = Geometry.from_folder(MPI.COMM_WORLD, outdir)
+        geo = Geometry.from_file(MPI.COMM_WORLD, path)
         geo.mesh.geometry.x[:] *= scale
         markers = {_RENAME.get(k, k): v for k, v in geo.markers.items() if v[1] == 2}
         V, b, s, t, ax, r = _run(geo.mesh, geo.ffun, markers, petsc_options=petsc_options)
