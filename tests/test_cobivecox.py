@@ -209,13 +209,6 @@ def test_mean_edge_length_partition_independent(biv_fine, biv_fine_serial):
 # --- reference cases (slow) --------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def _reference_root(reference_zip, tmp_path_factory):
-    comm = MPI.COMM_WORLD
-    root = comm.bcast(str(tmp_path_factory.mktemp("cx")) if comm.rank == 0 else None, root=0)
-    return reference_zip, root
-
-
 def _fmt(st):
     a = st["all"]
     if not a["n"]:
@@ -238,20 +231,13 @@ BRIDGE_MEDIAN = {"rt": 0.005, "ab": 0.025}  # each bridge
 
 @pytest.mark.slow
 @pytest.mark.parametrize("case", COBIVECOX_CASES)
-def test_reference_rt_ab(_reference_root, case):
+def test_reference_rt_ab(cobivecox_reference, case):
     """CobivecoX rt and ab on all reference cases with the package defaults: finite everywhere,
     in range, and within the go/no-go thresholds against the reference (statistics printed)."""
-    from cardiac_coordinates import datasets, inputs
-    from cardiac_coordinates.compare import coordinates_for_case, region_stats
+    from cardiac_coordinates.compare import region_stats
 
     comm = MPI.COMM_WORLD
-    zip_path, root = _reference_root
-    if comm.rank == 0 and not os.path.isdir(os.path.join(root, case)):
-        datasets.extract_case(zip_path, case, root)
-    comm.barrier()
-    case_dir = os.path.join(root, case)
-    mesh, ffun, markers = inputs.from_cobiveco_folder(case_dir, comm, case=case)
-    ours = coordinates_for_case(mesh, ffun, markers)
+    case_dir, ours, _ = cobivecox_reference(case)
 
     for k in ("rt", "rtSin", "rtCos", "ab", "bridge"):
         assert np.all(np.isfinite(ours[k])), k

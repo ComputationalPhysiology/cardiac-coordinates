@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 
@@ -72,9 +73,33 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: reference comparison (needs --runslow)")
     config.addinivalue_line("markers", "mpi: must also pass under mpirun -n 2")
+    # pytest-xdist's marker, set by `_xdist_groups` (registered here for runs without xdist)
+    config.addinivalue_line("markers", "xdist_group(name): run on one pytest-xdist worker")
 
 
+#: test modules whose slow tests of a case share one computation (`cobivecox_reference`)
+_SHARED_CASES = {"test_cobivecox": "cobivecox", "test_regions": "cobivecox"}
+
+
+def _xdist_groups(items):
+    """Put the slow tests of one mesh (parameter ``case`` or ``name``) of a module in one
+    pytest-xdist group, so that with ``--dist loadgroup`` the mesh is read and computed once (the
+    modules cache per mesh) rather than on every worker; modules in `_SHARED_CASES` share a
+    group per case."""
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        if callspec is None or "slow" not in item.keywords:
+            continue
+        mesh = callspec.params.get("case", callspec.params.get("name"))
+        if not isinstance(mesh, str):
+            continue
+        module = item.module.__name__.rsplit(".", 1)[-1]
+        item.add_marker(pytest.mark.xdist_group(f"{_SHARED_CASES.get(module, module)}:{mesh}"))
+
+
+@pytest.hookimpl(tryfirst=True)  # before pytest-xdist's own hook reads the groups
 def pytest_collection_modifyitems(config, items):
+    _xdist_groups(items)
     if config.getoption("--runslow"):
         return
     skip = pytest.mark.skip(reason="needs --runslow")
@@ -212,10 +237,15 @@ def _release_asset(name, url, size, sha256):
     target = Path.home() / ".cache" / "cardiac-coordinates" / Path(url).name
     if not target.is_file():
         target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_suffix(".part")
-        urllib.request.urlretrieve(url, part)  # noqa: S310 (fixed https URL)
-        check(part)
-        part.replace(target)
+        # a part file per process: test processes running side by side (pytest-xdist) may fetch
+        # the same asset at once; the rename is atomic, so each finds a whole file
+        part = target.with_name(f"{target.name}.{os.getpid()}.part")
+        try:
+            urllib.request.urlretrieve(url, part)  # noqa: S310 (fixed https URL)
+            check(part)
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)
     check(target)
     return target
 
@@ -415,6 +445,74 @@ def reference_zip():
         pytest.skip(f"CobivecoX data not available: {e}")
 
 
+#: the warning of the lambda optimisation on the reference meshes (docs/differences.md)
+LAMBDA_WARNING = "Optimization of lambda failed"
+
+
+@pytest.fixture(scope="session")
+def cobivecox_reference(reference_zip, tmp_path_factory):
+    """``case -> (case_dir, ours, coords)``: a CobivecoX reference case with the package defaults,
+    ``ours`` from `compare.coordinates_for_case` and ``coords`` its `result.Coordinates`; shared by
+    test_cobivecox and test_regions, so that each case is computed once. Only the latest case is
+    kept (its mesh and functions are large): run a case's tests together, as pytest-xdist does
+    with ``--dist loadgroup`` (`_xdist_groups`). A failure is kept too."""
+    import warnings
+
+    from cardiac_coordinates import datasets, inputs
+    from cardiac_coordinates.compare import coordinates_for_case
+
+    comm = MPI.COMM_WORLD
+    root = comm.bcast(
+        str(tmp_path_factory.mktemp("cobivecox_reference")) if comm.rank == 0 else None, root=0
+    )
+    latest: dict = {}
+
+    def compute(case):
+        case_dir = os.path.join(root, case)
+        if comm.rank == 0 and not os.path.isdir(case_dir):
+            datasets.extract_case(reference_zip, case, root)
+        comm.barrier()
+        mesh, ffun, markers = inputs.from_cobiveco_folder(case_dir, comm, case=case)
+        result: dict = {}
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=LAMBDA_WARNING)
+            ours = coordinates_for_case(mesh, ffun, markers, result=result)
+        return case_dir, ours, result["coordinates"]
+
+    def get(case):
+        if case not in latest:
+            latest.clear()
+            try:
+                latest[case] = compute(case)
+            except Exception as e:
+                latest[case] = e
+        if isinstance(latest[case], Exception):
+            raise latest[case]
+        return latest[case]
+
+    return get
+
+
+@contextlib.contextmanager
+def _xdist_lock(path):
+    """Hold an exclusive lock on the file ``path`` in a pytest-xdist worker, so that workers do
+    not write the same cached files at once (POSIX ``flock``). Nothing otherwise: a run without
+    xdist (also under mpirun) is one process per rank."""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        fcntl = None
+    if fcntl is None or not os.environ.get("PYTEST_XDIST_WORKER"):
+        yield
+        return
+    with open(path, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
     """The UKB mean shape (ED) meshed at ``char_length`` mm with cardiac-geometriesx and ukb-atlas,
     generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``, or
@@ -439,20 +537,21 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
     outdir = comm.bcast(outdir, root=0)
-    # rank 0 decides for all: ranks that disagree (one reading the cached mesh, one meshing anew,
-    # as when another session is still writing it) wait in different collectives forever
-    reuse = comm.bcast(
-        os.path.isfile(os.path.join(outdir, "info.json")) if comm.rank == 0 else None, root=0
-    )
     kwargs = dict(
         char_length_max=char_length, char_length_min=char_length, create_fibers=False, comm=comm
     )
     if geometry != "biv":
         kwargs["geometry"] = geometry
-    try:
-        geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
-    except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh
-        geo = cg_mesh.ukb(outdir, reuse_mesh=False, **kwargs)
+    with _xdist_lock(outdir.rstrip(os.sep) + ".lock"):
+        # rank 0 decides for all: ranks that disagree (one reading the cached mesh, one meshing
+        # anew, as when another session is still writing it) wait in different collectives forever
+        reuse = comm.bcast(
+            os.path.isfile(os.path.join(outdir, "info.json")) if comm.rank == 0 else None, root=0
+        )
+        try:
+            geo = cg_mesh.ukb(outdir, reuse_mesh=reuse, **kwargs)
+        except (ValueError, FileNotFoundError):  # an incompatible or incomplete earlier mesh
+            geo = cg_mesh.ukb(outdir, reuse_mesh=False, **kwargs)
     return geo, outdir
 
 
@@ -550,7 +649,7 @@ def _geo1_folder():
     folder.mkdir(parents=True, exist_ok=True)
     for name in GEO1_SHA256:
         if not ok(folder / name):
-            part = folder / (name + ".part")
+            part = folder / f"{name}.{os.getpid()}.part"  # one per process, as `_release_asset`
             urllib.request.urlretrieve(GEO1_URL + name, part)  # noqa: S310 (fixed https URL)
             digest = hashlib.sha256(part.read_bytes()).hexdigest()
             if digest != GEO1_SHA256[name]:

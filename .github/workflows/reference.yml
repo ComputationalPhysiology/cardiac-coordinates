@@ -16,11 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # the key changes with the pinned assets (URLs and checksums in conftest.py and datasets.py),
+      # so a new asset is saved in the cache instead of downloaded on every run
       - name: Cache reference data
         uses: actions/cache@v4
         with:
           path: ~/.cache/cardiac-coordinates
-          key: cardiac-coordinates-reference-zenodo-10577973
+          key: cardiac-coordinates-reference-${{ hashFiles('tests/conftest.py', 'src/cardiac_coordinates/datasets.py') }}
+          restore-keys: cardiac-coordinates-reference-
 
       - name: Install h5py with MPI support
         run: |
@@ -35,8 +38,10 @@ jobs:
       - name: Install package
         run: python3 -m pip install -e .[test]
 
+      # one worker per core; a mesh's tests of one module run on one worker (conftest.py
+      # `_xdist_groups`), so each mesh is read and computed once
       - name: Run reference tests
-        run: python3 -m pytest -m slow --runslow -v
+        run: python3 -m pytest -m slow --runslow -v -n auto --dist loadgroup --durations=30
 
       - name: Run reference tests in parallel
         run: mpirun -n 2 python3 -m pytest -m "slow and mpi" --runslow -v

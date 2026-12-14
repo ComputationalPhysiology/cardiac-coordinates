@@ -208,16 +208,23 @@ def _mesh(name, request):
 
 
 def _reference_file(name, mesh, folder, tmp):
-    """A file of ``@uvc``'s point data for ``mesh`` (`reference_values` reads it): the asset has
-    the values in the vertex order of the mesh the run used; the vertices are those of ``mesh``
-    once their checksum agrees."""
+    """A file of ``@uvc``'s point data for ``mesh`` (`reference_values` reads it and matches its
+    points to the mesh's vertices by position). The asset holds the values with the vertices of
+    the mesh the run used (``points``), so the vertex order of this DOLFINx does not matter. An
+    older asset without ``points`` holds them in the vertex order of the run's DOLFINx only: then
+    the vertices are those of ``mesh`` once their checksum agrees."""
     import pyvista
 
     data = np.load(folder / f"{name}.npz")
-    x = np.ascontiguousarray(mesh.geometry.x, dtype=np.float64)
-    assert hashlib.sha256(x.tobytes()).hexdigest() == str(data["points_sha256"]), (
-        f"{name}: the vertices of the mesh differ from those of the @uvc run (order or values)"
-    )
+    if "points" in data:
+        x = np.asarray(data["points"], dtype=np.float64)
+    else:
+        x = np.ascontiguousarray(mesh.geometry.x, dtype=np.float64)
+        assert hashlib.sha256(x.tobytes()).hexdigest() == str(data["points_sha256"]), (
+            f"{name}: the vertices of the mesh differ from those of the @uvc run (order or "
+            "values), and the asset has no points to match them by position: repack it "
+            "(scripts/uvc_reference/compare_all.py --pack-only)"
+        )
     grid = pyvista.PolyData(x)
     for k in ("tv", "tm", "ab", "rt"):
         grid.point_data[k] = data[k]
@@ -271,12 +278,20 @@ def _stats_fixture(mode):
         tmp = tmp_path_factory.mktemp("uvc_reference_files")
 
         def get(name):
+            # a failure is kept too: the ten tests of a mesh then fail at once, not each after
+            # computing the UVC again
             if (mode, name) not in _cache:
-                with pytest.MonkeyPatch.context() as m:
-                    mesh, ours = _ours(name, request, mode, m)
-                ref = _reference_file(name, mesh, uvc_reference, tmp)
-                _cache[mode, name] = uvc_error_stats(ours, ref, mean_edge_length(mesh))
-            return _cache[mode, name]
+                try:
+                    with pytest.MonkeyPatch.context() as m:
+                        mesh, ours = _ours(name, request, mode, m)
+                    ref = _reference_file(name, mesh, uvc_reference, tmp)
+                    _cache[mode, name] = uvc_error_stats(ours, ref, mean_edge_length(mesh))
+                except Exception as e:
+                    _cache[mode, name] = e
+            result = _cache[mode, name]
+            if isinstance(result, Exception):
+                raise result
+            return result
 
         return get
 
