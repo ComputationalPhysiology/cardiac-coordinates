@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- UVC: φ in the RV no longer depends on the number of MPI ranks where the LV's second Laplace
+  solution is 0 up to solver noise at the vertex an RV interface point takes its sign from (values
+  within `rotational.LAP2_ZERO_RTOL` of its largest magnitude count as 0). On the CobivecoX patient
+  CHD3568301, 0.3.0 gave an RV φ that differed by more than 0.1 at 760 vertices between 1 and 4 ranks.
 - petsc4py is optional. Without it (DOLFINx on Windows), the solves are direct with SuperLU_DIST in
   parallel or scipy's SuperLU in serial (`cardiac_coordinates.linalg`; `CARDIAC_COORDINATES_SOLVER`
   overrides the choice). PETSc options are then ignored with a warning.

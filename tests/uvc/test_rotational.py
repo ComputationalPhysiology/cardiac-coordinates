@@ -23,8 +23,8 @@ from .test_apicobasal import _z
 
 # 1 vs 2 and 3 ranks, by canonical id: the boundary sets are computed on gathered, canonically
 # ordered data and are identical; only the Laplace solves differ (Krylov tolerance). Measured max
-# |dphi|: 8.2e-10 (biv_fine, 2 ranks), 7.9e-10 (3), 5.4e-10 (geo1, 2), 4.8e-10 (3). No vertex
-# value lies within 1e-8 of a threshold of the set construction (task 7 report).
+# |dphi|: 8.2e-10 (biv_fine, 2 ranks), 7.9e-10 (3), 5.4e-10 (geo1, 2), 4.8e-10 (3). lap2 within
+# LAP2_ZERO_RTOL of 0 counts as 0 in the set construction (CHD3568301 has a vertex at 1e-12).
 PHI_TOL = 1e-7
 
 # biv_flat (char_length 0.4) has no LV/RV junction: its septum is one cell thick, so no vertex of
@@ -319,6 +319,21 @@ def test_rv_interface_sets_are_whole_triangles_of_one_sign():
     assert plus.dtype == np.int64 and minus.dtype == np.int64
     plus, minus = _rv_interface_sets(tris[:0], lap2)
     assert plus.size == 0 and minus.size == 0
+
+
+@pytest.mark.parametrize("noise", [-2e-12, 2e-12, -1e-9, 1e-9])
+def test_rv_interface_sets_take_solver_noise_at_zero_as_zero(noise):
+    """lap2 within the solver's accuracy of 0 is 0: its sign is noise that depends on the
+    partition (CHD3568301: an LV vertex with lap2 -1.0e-12 on 1 rank and +2.4e-12 on 4 moved three
+    interface points between the sets, and the whole RV phi with them)."""
+    tris = np.array([[0, 1, 2], [2, 3, 4], [1, 2, 5]])
+    lap2 = np.array([1.0, 1.5, noise, -1.0, -1.5, 0.5])
+    plus, minus = _rv_interface_sets(tris, lap2)
+    exact = lap2.copy()
+    exact[2] = 0.0
+    assert [a.tolist() for a in (plus, minus)] == [
+        b.tolist() for b in _rv_interface_sets(tris, exact)
+    ]
 
 
 @pytest.mark.parametrize("name", FIXTURES)

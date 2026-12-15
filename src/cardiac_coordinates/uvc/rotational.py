@@ -101,12 +101,17 @@ from .apicobasal import APEX_VERTEX_TOL, _apex_vertices, _global_by_canon
 from .inputs import UVCBoundaries
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
 
-__all__ = ["APEX_LINE_BAND", "APEX_LINE_Z", "TOL", "VALUES", "phi_lv", "phi_rv"]
+__all__ = ["APEX_LINE_BAND", "APEX_LINE_Z", "LAP2_ZERO_RTOL", "TOL", "VALUES", "phi_lv", "phi_rv"]
 
 logger = logging.getLogger("cardiac_coordinates")
 
 #: the threshold step of the junction split (``@uvc``'s ``cfg.tol``)
 TOL = 1e-8
+#: lap2 within this fraction of its largest magnitude is 0 when the RV interface takes its sign
+#: (`_rv_interface_sets`): its sign there is solver noise that depends on the partition (the solves
+#: stop at ``ksp_rtol`` 1e-10; CHD3568301 has an LV vertex with lap2 -1.0e-12 on 1 rank and
+#: +2.4e-12 on 4, and lap2 differs by up to 8.8e-10 between them on the interface)
+LAP2_ZERO_RTOL = 1e-8
 #: the apical part of the first zero surface: z Laplace at most this (``@uvc``)
 APEX_LINE_Z = 0.4
 #: the gap between the two large pieces of a junction curve is at the apex when the z Laplace of
@@ -580,7 +585,11 @@ def _rv_interface_sets(tris: np.ndarray, lap2: np.ndarray) -> tuple[np.ndarray, 
     ``vtkThreshold(..., 'points', 'lap2', [0 inf])`` keeps a triangle when *all* its points have
     ``lap2 >= 0`` (``[-inf 0]``: ``<= 0``), and the points of the kept triangles are the set; a
     point in both sets (all around ``lap2 == 0``) is in neither. ``lap2``: by canonical id (NaN
-    where not given). Sorted int64 arrays."""
+    where not given); values within `LAP2_ZERO_RTOL` of its largest magnitude are taken as 0, so
+    that the sets do not depend on the partition. Sorted int64 arrays."""
+    given = lap2[np.isfinite(lap2)]
+    if given.size:
+        lap2 = np.where(np.abs(lap2) <= LAP2_ZERO_RTOL * np.abs(given).max(), 0.0, lap2)
     plus = np.unique(_all_in(tris, lap2 >= 0.0)).astype(np.int64)
     minus = np.unique(_all_in(tris, lap2 <= 0.0)).astype(np.int64)
     both = np.intersect1d(plus, minus)

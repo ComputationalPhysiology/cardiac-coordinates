@@ -56,7 +56,10 @@ The steps follow `@uvc`'s `computeAll` (without its remeshing), each in its own 
    ±π/2.5 at the endocardial junction and ±π/2 at the epicardial junction, and a last Laplace
    solution gives φ.
 6. **φ in the RV**. A Laplace solution with ±π/2 on the interface to the LV, the sign taken from the
-   LV's second Laplace solution at the nearest LV vertex.
+   LV's second Laplace solution at the nearest LV vertex. Where that solution is within
+   `rotational.LAP2_ZERO_RTOL` (1e-8) of its largest magnitude it counts as 0, so the point is free
+   (as where it is exactly 0): its sign there is solver noise and would depend on the number of ranks
+   (CHD3568301, 0.3.0: 19 RV vertices off `@uvc` by more than 0.1 on 1 and 2 ranks, 571 on 4).
 7. **Valve bridges** (`uvc.bridges`, Bayer 2018 §2.9.2, on by default on a mesh with valves). The
    wall between the mitral and the aortic valve (LV) and between the tricuspid and the pulmonary
    valve (RV) is cut off with the CobivecoX cut and gets its own z (1.0 on the free-wall ring, 1.25
