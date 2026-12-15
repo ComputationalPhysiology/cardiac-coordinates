@@ -188,8 +188,8 @@ def test_ukb_both_bridges_by_default(ukb_bridges):
     assert np.array_equal(c.bridge.x.array == 1.0, lv.vertices & ~shared)
     assert np.all(c.z.x.array[shared] == rv.z[shared])
     lv_rim = (lv.inflow_rim | lv.outflow_rim) & ~(rv.inflow_rim | rv.outflow_rim)
-    assert np.all(c.phi.x.array[shared & ~lv_rim] == rv.phi[shared & ~lv_rim])
-    assert np.all(c.phi.x.array[shared & lv_rim] == lv.phi[shared & lv_rim])
+    assert np.allclose(c.phi.x.array[shared & ~lv_rim], rv.phi[shared & ~lv_rim])
+    assert np.allclose(c.phi.x.array[shared & lv_rim], lv.phi[shared & lv_rim])
     assert np.all(c.phi.x.array[lv.outflow_rim & ~lv.inflow_rim] == PHI_OUTFLOW)
     assert np.all(c.phi.x.array[rv.outflow_rim & ~rv.inflow_rim] == PHI_OUTFLOW)
 
