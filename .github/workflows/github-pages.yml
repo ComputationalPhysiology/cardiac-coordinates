@@ -40,6 +40,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # the demos read the CobivecoX zip (196 MB from Zenodo, which can stall); as in reference.yml
+      # the key follows the pinned assets, so it is downloaded once per asset and not on every build
+      - name: Cache CobivecoX data
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cardiac-coordinates
+          key: cardiac-coordinates-docs-${{ hashFiles('src/cardiac_coordinates/datasets.py') }}
+          restore-keys: cardiac-coordinates-docs-
+
       - name: Install dependencies for pyvista
         run: apt-get update && apt-get install -y --no-install-recommends libgl1 libosmesa6
 

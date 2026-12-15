@@ -27,27 +27,40 @@ comm = MPI.COMM_WORLD
 #
 # `datasets.cobivecox_zip` finds the zip file (196 MB) in the folder named by the environment
 # variable `CARDIAC_COORDINATES_DATA`, else in `~/.cache/cardiac-coordinates`, and downloads it
-# there otherwise; size and checksum are checked. We extract one case.
+# there otherwise; size and checksum are checked. We extract one case. The download is tried
+# once: if Zenodo does not answer, the rest of this demo is skipped (`available`).
 
 case = "CHD4918401"
-zip_path = datasets.cobivecox_zip() if comm.rank == 0 else None
-folder = datasets.extract_case(zip_path, case, Path("cobivecox_data")) if comm.rank == 0 else None
-folder = comm.bcast(folder, root=0)
-print(sorted(p.name for p in folder.iterdir()))
+zip_path, available = None, True
+if comm.rank == 0:
+    try:
+        zip_path = datasets.cobivecox_zip()
+    except OSError as error:  # a timeout or an unreachable server
+        print(f"Could not download the CobivecoX data ({error}); the rest of this demo is skipped.")
+        available = False
+available = comm.bcast(available, root=0)
+if available:
+    folder = (
+        datasets.extract_case(zip_path, case, Path("cobivecox_data")) if comm.rank == 0 else None
+    )
+    folder = comm.bcast(folder, root=0)
+    print(sorted(p.name for p in folder.iterdir()))
 
 # The folder holds the volume mesh (`result.vtu`, which also carries the authors' coordinates)
 # and one `.ply` file per surface: the endocardia, the epicardium without and with the base
 # (`epi_no_base`, `epi_base`) and the four valves. `from_cobiveco_folder` labels each boundary
 # facet with the surface that has a triangle on its three vertices.
 
-mesh, ffun, markers = cardiac_coordinates.from_cobiveco_folder(folder, comm)
-print(markers)
-print("vertices:", mesh.geometry.index_map().size_global)
+if available:
+    mesh, ffun, markers = cardiac_coordinates.from_cobiveco_folder(folder, comm)
+    print(markers)
+    print("vertices:", mesh.geometry.index_map().size_global)
 
 # ## Coordinates
 
-coords = cardiac_coordinates.compute(mesh, ffun, markers)
-print(coords.variant)
+if available:
+    coords = cardiac_coordinates.compute(mesh, ffun, markers)
+    print(coords.variant)
 
 # ## Comparison with the authors' result
 #
@@ -55,47 +68,50 @@ print(coords.variant)
 # compared as a circular quantity on the ventricles (0 and 1 are the same place). See
 # [Reference comparison](/docs/reference.md) for all ten cases.
 
-V = coords.tv.function_space
-n = V.dofmap.index_map.size_local
-x = V.tabulate_dof_coordinates()[:n]
-ref = reference_values(x, folder / "result.vtu", ["tv", "tm", "rt", "ab"])
-ours = {k: getattr(coords, k).x.array[:n] for k in ("tv", "tm", "rt", "ab")}
-ventricles = (np.rint(coords.bridge.x.array[:n]) == 0) & (ref["ab"] <= 1) & (ref["rt"] <= 1)
-print("tv: vertices that differ:", int(np.sum(ours["tv"] != ref["tv"])), "of", n)
-d_rt = np.abs(ours["rt"] - ref["rt"])[ventricles] % 1.0
-errors = {
-    "tm": np.abs(ours["tm"] - ref["tm"]),
-    "rt (ventricles)": np.minimum(d_rt, 1.0 - d_rt),
-    "ab (ventricles)": np.abs(ours["ab"] - ref["ab"])[ventricles],
-}
-for name, d in errors.items():
-    print(f"|d {name}|: median {np.median(d):.4f}, 95th percentile {np.percentile(d, 95):.4f}")
+if available:
+    V = coords.tv.function_space
+    n = V.dofmap.index_map.size_local
+    x = V.tabulate_dof_coordinates()[:n]
+    ref = reference_values(x, folder / "result.vtu", ["tv", "tm", "rt", "ab"])
+    ours = {k: getattr(coords, k).x.array[:n] for k in ("tv", "tm", "rt", "ab")}
+    ventricles = (np.rint(coords.bridge.x.array[:n]) == 0) & (ref["ab"] <= 1) & (ref["rt"] <= 1)
+    print("tv: vertices that differ:", int(np.sum(ours["tv"] != ref["tv"])), "of", n)
+    d_rt = np.abs(ours["rt"] - ref["rt"])[ventricles] % 1.0
+    errors = {
+        "tm": np.abs(ours["tm"] - ref["tm"]),
+        "rt (ventricles)": np.minimum(d_rt, 1.0 - d_rt),
+        "ab (ventricles)": np.abs(ours["ab"] - ref["ab"])[ventricles],
+    }
+    for name, d in errors.items():
+        print(f"|d {name}|: median {np.median(d):.4f}, 95th percentile {np.percentile(d, 95):.4f}")
 
 # The difference in `ab` on the surface, next to our `ab`:
 
-grid = pyvista.UnstructuredGrid(*dolfinx.plot.vtk_mesh(V))
-grid.point_data["ab"] = coords.ab.x.array
-grid.point_data["|ab - ab_ref|"] = np.zeros_like(coords.ab.x.array)
-grid.point_data["|ab - ab_ref|"][:n] = np.abs(ours["ab"] - ref["ab"])
-plotter = pyvista.Plotter(shape=(1, 2), window_size=[1200, 600])
-plotter.subplot(0, 0)
-plotter.add_mesh(grid.copy(), scalars="ab", cmap="viridis", clim=(0, 1.5))
-plotter.subplot(0, 1)
-plotter.add_mesh(grid.copy(), scalars="|ab - ab_ref|", cmap="magma", clim=(0, 0.05))
-plotter.link_views()
-if not pyvista.OFF_SCREEN:
-    plotter.show()
-else:
-    plotter.screenshot(f"{case}_ab.png")
+if available:
+    grid = pyvista.UnstructuredGrid(*dolfinx.plot.vtk_mesh(V))
+    grid.point_data["ab"] = coords.ab.x.array
+    grid.point_data["|ab - ab_ref|"] = np.zeros_like(coords.ab.x.array)
+    grid.point_data["|ab - ab_ref|"][:n] = np.abs(ours["ab"] - ref["ab"])
+    plotter = pyvista.Plotter(shape=(1, 2), window_size=[1200, 600])
+    plotter.subplot(0, 0)
+    plotter.add_mesh(grid.copy(), scalars="ab", cmap="viridis", clim=(0, 1.5))
+    plotter.subplot(0, 1)
+    plotter.add_mesh(grid.copy(), scalars="|ab - ab_ref|", cmap="magma", clim=(0, 0.05))
+    plotter.link_views()
+    if not pyvista.OFF_SCREEN:
+        plotter.show()
+    else:
+        plotter.screenshot(f"{case}_ab.png")
 
 # ## Regions, save and load
 
-tags, region_markers, empty = cardiac_coordinates.regions(coords)
-print("empty regions:", empty)
-filename = Path(f"{case}.vtkhdf")
-cardiac_coordinates.save(coords, filename, regions=(tags, region_markers))
-loaded = cardiac_coordinates.load(filename, comm=comm)
-print(loaded.variant, loaded.version, loaded.regions[0].name)
+if available:
+    tags, region_markers, empty = cardiac_coordinates.regions(coords)
+    print("empty regions:", empty)
+    filename = Path(f"{case}.vtkhdf")
+    cardiac_coordinates.save(coords, filename, regions=(tags, region_markers))
+    loaded = cardiac_coordinates.load(filename, comm=comm)
+    print(loaded.variant, loaded.version, loaded.regions[0].name)
 
 # ## The same from the command line
 #
