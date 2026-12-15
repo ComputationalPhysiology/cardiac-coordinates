@@ -15,8 +15,14 @@ def stats(reference_zip):
     cache: dict = {}
 
     def get(case):
+        # a failure is kept too, so the case's second test does not compute it again
         if case not in cache:
-            cache[case] = compare_case(reference_zip, case, MPI.COMM_WORLD, cobivecox=False)
+            try:
+                cache[case] = compare_case(reference_zip, case, MPI.COMM_WORLD, cobivecox=False)
+            except Exception as e:
+                cache[case] = e
+        if isinstance(cache[case], Exception):
+            raise cache[case]
         return cache[case]
 
     return get

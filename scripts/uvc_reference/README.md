@@ -39,9 +39,19 @@ statistics (`docs/results/uvc_reference.json`) and what they show are in `docs/u
 `tests/reference/test_uvc_reference.py` compares with `@uvc`'s results, which it does not run:
 `uvc_reference.tar.gz` holds, per mesh (geo1, biv_fine, the ten patients; not ukb_mean), `<mesh>.npz`:
 `@uvc`'s point data `tv` (uint8), `tm`, `ab`, `rt` (float32) in the vertex order of the exported
-`heart.vtu` (`result.vtu` keeps it, which `pack` checks), and `points_sha256`, the sha256 of those
-vertices (float64 bytes), which the test compares with its own mesh's `geometry.x`: the same order. It is released as `test-data-v2`; its URL,
-size and sha256 are pinned in `tests/conftest.py`.
+`heart.vtu` (`result.vtu` keeps it, which `pack` checks), `points`, those vertices (float64), and
+`points_sha256`, their sha256 (float64 bytes). The test matches `points` to its own mesh's vertices
+by position, so the vertex order of `mesh.geometry.x`, which changes between DOLFINx versions, does
+not matter. (An asset without `points`, as `test-data-v2`, works only where `geometry.x` has the
+order of the run's DOLFINx: the test then compares `points_sha256`.) Its URL, size and sha256 are
+pinned in `tests/conftest.py`.
+
+To repack the asset from the `@uvc` results already in a work folder (no Octave, no runs of ours):
+
+```bash
+python3 scripts/uvc_reference/compare_all.py --work <work folder> --pack-only \
+    --archive <work folder>/uvc_reference.tar.gz
+```
 
 ```bash
 gh release create test-data-v2 <path to uvc_reference.tar.gz> \

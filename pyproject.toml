@@ -42,10 +42,10 @@ cobiveco-files = ["pyvista"]
 test = [
     "pytest",
     "pytest-cov",
+    "pytest-xdist",
     "cardiac-geometriesx>=0.23.1",
     "fenicsx-ldrb>=0.5.0",
     "pyvista",
-    "meshio",
     "ukb-atlas>=2.2.1",
     "pre-commit",
 ]
