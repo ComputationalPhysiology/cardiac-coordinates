@@ -323,13 +323,21 @@ def _reference_cases(reference_zip, tmp_path_factory):
     return get
 
 
-def _reference_apex(case_dir):
-    import meshio
+def _reference_apex(case_dir, mesh):
+    """The vertex where the authors' ``ab`` (``result.vtu``, read with io4dolfinx's pyvista
+    backend onto ``mesh``, which was read from that file) is smallest, and the mean edge length."""
+    import io4dolfinx
 
-    ref = meshio.read(os.path.join(case_dir, "result.vtu"))
-    tets = ref.cells_dict["tetra"]
-    h = np.linalg.norm(ref.points[tets[:, 0]] - ref.points[tets[:, 1]], axis=1).mean()
-    return ref.points[np.argmin(ref.point_data["ab"])], h
+    from cardiac_coordinates.parallel import gather
+
+    ab = io4dolfinx.read_point_data(
+        os.path.join(case_dir, "result.vtu"), "ab", mesh, backend="pyvista"
+    )
+    V = ab.function_space
+    n = V.dofmap.index_map.size_local
+    values = gather(mesh.comm, ab.x.array[:n])
+    x = gather(mesh.comm, V.tabulate_dof_coordinates()[:n]).reshape(-1, 3)
+    return x[np.argmin(values)], mean_edge_length(mesh)
 
 
 def _orthonormal(ax):
@@ -350,7 +358,7 @@ def test_axes_reference_cases(_reference_cases, case, variant):
         return
     valves = boundary_surface(V, ffun, [b.mv, b.tv, b.av, b.pv]).points.mean(axis=0)
     cos = (ax.apex - valves) @ ax.long_axis / np.linalg.norm(ax.apex - valves)
-    ref_apex, h = _reference_apex(case_dir)
+    ref_apex, h = _reference_apex(case_dir, mesh)
     dist = np.linalg.norm(ax.apex - ref_apex) / h
     print(f"{case} long {ax.long_axis} cos(valves->apex) {cos:.4f} apex-to-ref-ab-min {dist:.2f} h")
     # Sanity proxies, not reference values (result.vtu stores no axes): the long axis runs roughly

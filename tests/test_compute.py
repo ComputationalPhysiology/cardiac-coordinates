@@ -253,6 +253,8 @@ def test_compute_cobivecox_case(reference_zip, tmp_path_factory):
     from cardiac_coordinates import datasets, from_cobiveco_folder
 
     comm = MPI.COMM_WORLD
+    if comm.size == 1:  # on one rank both runs are the same serial run (about 12 minutes)
+        pytest.skip("compares a run on several ranks with a serial one: run under mpirun")
     case = "CHD0017001"
     root = comm.bcast(str(tmp_path_factory.mktemp("compute")) if comm.rank == 0 else None, root=0)
     if comm.rank == 0:
@@ -312,6 +314,8 @@ def test_compute_cobivecox_mpi_equal(reference_zip, tmp_path_factory):
     from cardiac_coordinates import datasets, from_cobiveco_folder
 
     comm = MPI.COMM_WORLD
+    if comm.size == 1:  # on one rank both runs are the same serial run (about 12 minutes)
+        pytest.skip("compares a run on several ranks with a serial one: run under mpirun")
     case = "CHD0017001"
     root = comm.bcast(str(tmp_path_factory.mktemp("mpi_eq")) if comm.rank == 0 else None, root=0)
     if comm.rank == 0:

@@ -141,9 +141,10 @@ def one(name: str, work: Path, reuse: bool = False) -> dict:
 def pack(archive: Path, work: Path, names: list[str]) -> None:
     """The reference values of every mesh that ran: ``<mesh>.npz`` with ``@uvc``'s point data
     ``tv`` (uint8), ``tm``, ``ab``, ``rt`` (float32, as in the file) in the vertex order of the
-    exported ``heart.vtu`` (which ``result.vtu`` keeps), and ``points_sha256``: the sha256 of those
-    vertices as float64 bytes, so the test can check that its mesh has the same order. No points:
-    the full results are 150 MB."""
+    exported ``heart.vtu`` (which ``result.vtu`` keeps), ``points``: those vertices (float64), so
+    that the test matches them to its mesh by position (the vertex order of ``mesh.geometry.x``
+    changes between DOLFINx versions), and ``points_sha256``: their sha256 as float64 bytes. Not
+    the full results: they are 150 MB."""
     import hashlib
     import io
 
@@ -163,6 +164,7 @@ def pack(archive: Path, work: Path, names: list[str]) -> None:
                 tm=np.asarray(full.point_data["tm"], dtype=np.float32),
                 ab=np.asarray(full.point_data["ab"], dtype=np.float32),
                 rt=np.asarray(full.point_data["rt"], dtype=np.float32),
+                points=points,
                 points_sha256=np.array(hashlib.sha256(points.tobytes()).hexdigest()),
             )
             info = tarfile.TarInfo(f"{name}.npz")
@@ -179,12 +181,31 @@ def main(argv: list[str] | None = None) -> None:
         required=True,
         help="work folder (the Octave container must see it)",
     )
-    parser.add_argument("--out", type=Path, required=True, help="JSON file for the statistics")
+    parser.add_argument("--out", type=Path, help="JSON file for the statistics (needed to run)")
     parser.add_argument("--meshes", nargs="+", default=["all"], help="mesh names, or 'all'")
     parser.add_argument("--reuse", action="store_true", help="keep an existing @uvc result")
     parser.add_argument("--archive", type=Path, help="write the uvc_reference.tar.gz")
+    parser.add_argument(
+        "--pack-only",
+        action="store_true",
+        help="only write --archive from the @uvc results already in --work (no runs, no --out)",
+    )
     args = parser.parse_args(argv)
     names = list(MESHES) if args.meshes == ["all"] else args.meshes
+    if args.pack_only:
+        if args.archive is None:
+            parser.error("--pack-only needs --archive")
+        # the asset holds the meshes of the slow test: not the UKB mean shape (docs/results only)
+        done = [
+            n
+            for n in names
+            if n != "ukb_mean" and (args.work / n / "result" / "result.vtu").is_file()
+        ]
+        pack(args.archive, args.work, done)
+        print(f"packed {len(done)} meshes: {', '.join(done)}")
+        return
+    if args.out is None:
+        parser.error("--out is needed unless --pack-only")
     args.work.mkdir(parents=True, exist_ok=True)
     results = []
     for name in names:

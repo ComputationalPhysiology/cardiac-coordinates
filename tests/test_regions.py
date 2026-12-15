@@ -439,65 +439,47 @@ def test_ukb_vs_template(ukb_mean_geo):
     assert empty == [], empty
 
 
-@pytest.fixture(scope="module")
-def _reference_root(reference_zip, tmp_path_factory):
-    comm = MPI.COMM_WORLD
-    root = comm.bcast(str(tmp_path_factory.mktemp("rg")) if comm.rank == 0 else None, root=0)
-    return reference_zip, root
-
-
-@pytest.fixture(scope="module")
-def reference_regions(_reference_root):
-    """Region tags of all CobivecoX cases (computed once): case -> (counts per tag, the mean
-    distances of the inlet and outlet cells to the tricuspid and pulmonary valve centres)."""
-    from cardiac_coordinates import datasets, inputs
-
-    comm = MPI.COMM_WORLD
-    zip_path, root = _reference_root
-    out = {}
-    for case in COBIVECOX_CASES:
-        if comm.rank == 0 and not os.path.isdir(os.path.join(root, case)):
-            datasets.extract_case(zip_path, case, root)
-        comm.barrier()
-        mesh, ffun, markers = inputs.from_cobiveco_folder(os.path.join(root, case), comm, case=case)
-        coords = _compute((mesh, ffun, markers))  # lambda fallbacks expected (Task 10)
-        tags, _, empty = regions(coords)
-        mid = dolfinx.mesh.compute_midpoints(mesh, 3, tags.indices)
-        dist = {}
-        for name in ("RV-INLET", "RV-OUTLET"):
-            sel = mid[tags.values == TAG[name]]
-            for valve in ("tv", "pv"):
-                d = np.linalg.norm(sel - coords.valve_centres[valve], axis=1)
-                total = comm.allreduce(np.array([d.sum(), d.size]), op=MPI.SUM)
-                dist[(name, valve)] = total[0] / max(total[1], 1)
-        out[case] = (_counts(tags, comm), empty, dist)
-        del coords, tags, mesh, ffun
-    return out
+def _region_summary(coords):
+    """Region counts per tag, the empty regions, and the mean distances of the inlet and outlet
+    cells to the tricuspid and pulmonary valve centres."""
+    mesh = coords.tv.function_space.mesh
+    comm = mesh.comm
+    tags, _, empty = regions(coords)
+    mid = dolfinx.mesh.compute_midpoints(mesh, 3, tags.indices)
+    dist = {}
+    for name in ("RV-INLET", "RV-OUTLET"):
+        sel = mid[tags.values == TAG[name]]
+        for valve in ("tv", "pv"):
+            d = np.linalg.norm(sel - coords.valve_centres[valve], axis=1)
+            total = comm.allreduce(np.array([d.sum(), d.size]), op=MPI.SUM)
+            dist[(name, valve)] = total[0] / max(total[1], 1)
+    return _counts(tags, comm), empty, dist
 
 
 @pytest.mark.slow
-def test_regions_reference_cases(reference_regions):
-    """All ten CobivecoX patients: all 33 regions non-empty; the inlet lies nearer the tricuspid
-    valve and the outlet nearer the pulmonary valve (the RV bridge orientation)."""
+@pytest.mark.parametrize("case", COBIVECOX_CASES)
+def test_regions_reference_cases(cobivecox_reference, case):
+    """Each of the ten CobivecoX patients: all 33 regions non-empty; the inlet lies nearer the
+    tricuspid valve and the outlet nearer the pulmonary valve (the RV bridge orientation).
+    (Lambda fallbacks expected, Task 10.)"""
     comm = MPI.COMM_WORLD
     names = {v[0]: k for k, v in M.items()}
+    counts, empty, dist = _region_summary(cobivecox_reference(case)[2])
     if comm.rank == 0:
         print("\ncase        " + " ".join(f"{t:5d}" for t in range(1, 34)))
-        for case, (counts, _, dist) in reference_regions.items():
-            print(f"{case}  " + " ".join(f"{c:5d}" for c in counts[1:]))
-            print(
-                "  inlet->TV {:.1f} PV {:.1f}; outlet->TV {:.1f} PV {:.1f}".format(
-                    dist[("RV-INLET", "tv")],
-                    dist[("RV-INLET", "pv")],
-                    dist[("RV-OUTLET", "tv")],
-                    dist[("RV-OUTLET", "pv")],
-                )
+        print(f"{case}  " + " ".join(f"{c:5d}" for c in counts[1:]))
+        print(
+            "  inlet->TV {:.1f} PV {:.1f}; outlet->TV {:.1f} PV {:.1f}".format(
+                dist[("RV-INLET", "tv")],
+                dist[("RV-INLET", "pv")],
+                dist[("RV-OUTLET", "tv")],
+                dist[("RV-OUTLET", "pv")],
             )
-    for case, (counts, empty, dist) in reference_regions.items():
-        assert empty == [], (case, empty)
-        assert all(counts[t] > 0 for t in names), case
-        assert dist[("RV-INLET", "tv")] < dist[("RV-INLET", "pv")], case
-        assert dist[("RV-OUTLET", "pv")] < dist[("RV-OUTLET", "tv")], case
+        )
+    assert empty == [], (case, empty)
+    assert all(counts[t] > 0 for t in names), case
+    assert dist[("RV-INLET", "tv")] < dist[("RV-INLET", "pv")], case
+    assert dist[("RV-OUTLET", "pv")] < dist[("RV-OUTLET", "tv")], case
 
 
 def test_regions_rejects_other_results():

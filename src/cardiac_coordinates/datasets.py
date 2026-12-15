@@ -67,13 +67,17 @@ def cobivecox_zip(cache: Path | None = None) -> Path:
         _check(target)
         return target
     cache.mkdir(parents=True, exist_ok=True)
-    part = target.with_suffix(".part")
-    # a timeout per blocking socket operation, so a stalled connection fails instead of hanging
-    with urllib.request.urlopen(COBIVECOX_URL, timeout=DOWNLOAD_TIMEOUT) as response:  # noqa: S310
-        with open(part, "wb") as f:
-            shutil.copyfileobj(response, f)
-    _check(part)
-    part.replace(target)
+    # a part file per process (processes side by side may download at once); the rename is atomic
+    part = target.with_name(f"{target.name}.{os.getpid()}.part")
+    try:
+        # a timeout per blocking socket operation, so a stalled connection fails instead of hanging
+        with urllib.request.urlopen(COBIVECOX_URL, timeout=DOWNLOAD_TIMEOUT) as response:  # noqa: S310
+            with open(part, "wb") as f:
+                shutil.copyfileobj(response, f)
+        _check(part)
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
     return target
 
 

@@ -115,6 +115,7 @@ def coordinates_for_case(
     info: dict | None = None,
     cobivecox: bool = True,
     trajectory_petsc_options: dict | None = None,
+    result: dict | None = None,
 ) -> dict[str, Any]:
     """Our coordinates of a case, gathered on every rank over the owned vertices.
 
@@ -124,7 +125,8 @@ def coordinates_for_case(
     ventricles' ridge) and ``cut_x`` (the bridges' cut faces), computed by `result.compute`.
     ``info`` receives the `cobivecox.cobivecox_coordinates` info. ``cobivecox=False`` stops after
     ``tm``. ``trajectory_petsc_options`` is for the trajectory distances, ``petsc_options`` for
-    the other solves (see `solvers`).
+    the other solves (see `solvers`). ``result`` receives the `result.Coordinates` under
+    ``"coordinates"`` when they are computed (CobivecoX).
     """
     from .markers import boundaries_from_markers, detect_variant
     from .parallel import gather, mean_edge_length
@@ -148,6 +150,8 @@ def coordinates_for_case(
             trajectory_petsc_options=trajectory_petsc_options,
             info=steps,
         )
+        if result is not None:
+            result["coordinates"] = coords
         septum, tr = steps["septum"], steps["transmural"]
         V = coords.tv.function_space
     else:
