@@ -251,3 +251,59 @@ def test_cli_hex(hex_biv, tmp_path):
     got = load(out, comm)
     assert got.variant == "cobiveco"
     assert got.mesh.topology.cell_name() == "hexahedron"
+
+
+# --- same-domain agreement with the 24-tet split -----------------------------------------------
+
+#: (median, 95th percentile) bounds of the node-by-node difference between the coordinates on the
+#: hexahedral mesh and on the same mesh split into tetrahedra (`agreement`): 1.5 times the values
+#: measured on 2026-12-23 (docs/hexahedral_agreement.py), rounded up to 2 digits; a measured 0
+#: (the nodes on Dirichlet surfaces are the majority) gets 1e-6. UVC on these coarse meshes
+#: differs in discrete choices (the apex vertex, the side of single nodes, the free base rim) that
+#: converge with refinement (docs/hexahedral.md).
+AGREEMENT_BOUNDS = {
+    "cobiveco-biv": {
+        "tv": (1e-6, 1e-6),
+        "tm": (1e-6, 0.035),
+        "ab": (0.011, 0.056),
+        "rt": (0.0032, 0.038),
+    },
+    "uvc-biv": {"z": (0.069, 0.13), "rho": (1e-6, 0.24), "phi": (0.081, 0.33)},
+    "uvc-lv": {"z": (0.00017, 0.0075), "rho": (1e-6, 0.34), "phi": (0.0014, 0.0063)},
+    "cobivecox-ukb": {
+        "tv": (1e-6, 1e-6),
+        "tm": (0.00032, 0.084),
+        "ab": (0.036, 0.32),
+        "rt": (0.0054, 0.17),
+    },
+}
+_AGREEMENT_CASES = {
+    "cobiveco-biv": ("cobiveco", "hex_biv_serial", {}),
+    "uvc-biv": ("uvc", "hex_biv_serial", {}),
+    "uvc-lv": ("uvc", "hex_lv_serial", {"names": {"lv_endo": "ENDO"}}),
+    "cobivecox-ukb": ("cobivecox", "hex_ukb_serial", {}),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cobiveco-biv",
+        "uvc-biv",
+        "uvc-lv",
+        pytest.param("cobivecox-ukb", marks=pytest.mark.slow),
+    ],
+)
+def test_agreement(case, request):
+    if MPI.COMM_WORLD.rank != 0:
+        return  # serial on rank 0 (the split is serial)
+    from agreement import agreement
+
+    method, fixture, kwargs = _AGREEMENT_CASES[case]
+    mesh, ffun, markers = request.getfixturevalue(fixture)
+    markers = {k: [int(v[0])] for k, v in markers.items()}
+    got = agreement(method, mesh, ffun, markers, **kwargs)
+    for name, (median_bound, p95_bound) in AGREEMENT_BOUNDS[case].items():
+        median, p95 = got[name]
+        assert median <= median_bound, (name, median)
+        assert p95 <= p95_bound, (name, p95)
