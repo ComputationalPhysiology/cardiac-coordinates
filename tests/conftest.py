@@ -910,3 +910,17 @@ def hex_ukb_order2(_hex_ukb_order2_geo):
     """The UKB mean shape with valves, hexahedral, geometry order 2."""
     geo, _ = _hex_ukb_order2_geo
     return geo.mesh, geo.ffun, _ukb_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def hex_lv_order2(tmp_path_factory):
+    """Hexahedral LV ellipsoid (psize_ref 3) with geometry order 2: (mesh, ffun, markers)."""
+    cg = import_or_skip("cardiac_geometries.mesh")
+    geo, _ = _hex_geo(
+        tmp_path_factory,
+        "hex_lv_order2",
+        lambda d, comm: cg.lv_ellipsoid(
+            d, psize_ref=3, order=2, cell_type="hexahedron", create_fibers=False, comm=comm
+        ),
+    )
+    return geo.mesh, geo.ffun, _facet_markers(geo)

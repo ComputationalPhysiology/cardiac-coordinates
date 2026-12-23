@@ -8,6 +8,7 @@ from cardiac_coordinates.axes import (
     HeartAxes,
     axes_from_surfaces,
     compute_long_axis,
+    curve_base_point,
     epicardial_septal_curve,
     heart_axes,
     pca_surface_normal,
@@ -178,10 +179,30 @@ def test_split_septal_curve_closed_loop():
     assert np.array_equal(ant, ant2) and np.array_equal(post, post2)
 
 
+def test_curve_base_point_farthest_along_the_curve():
+    """The base point of a septal curve closed over the base is the curve point farthest from the
+    apex along the curve (so the two parts get equal halves of the base crossing), not the point
+    nearest the long axis: on the hexahedral UKB mesh that one lay at one end of the crossing and
+    the whole crossing became anterior."""
+    n = 60
+    th = 2 * np.pi * np.arange(n) / n
+    # a loop stretched on one side: arc lengths from the apex (index 0) differ on the two sides
+    pts = np.column_stack([np.where(np.sin(th) > 0, 3.0, 1.0) * np.sin(th), 0 * th, -np.cos(th)])
+    edges = np.column_stack([np.arange(n), (np.arange(n) + 1) % n])
+    seg = np.linalg.norm(pts[edges[:, 1]] - pts[edges[:, 0]], axis=1)
+    fwd = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
+    geo = np.minimum(fwd, seg.sum() - fwd)
+    assert curve_base_point(pts, edges, 0) == int(np.argmax(geo))
+    # a band two vertices wide (the staircase): the far end of the band
+    pts2, edges2, apex2, base2 = _ring()
+    far = curve_base_point(pts2, edges2, apex2)
+    assert np.linalg.norm(pts2[far] - pts2[base2]) < 0.2
+
+
 def test_axes_closed_curve_cut_at_base(biv_flat):
     """`axes_from_surfaces(cut_at_base=True)` on a septal curve closed over the base (EPI and BASE
-    triangles of the BiV ellipsoid): the parts lie on either side and the base point is the
-    curve point above the centre nearest the long axis line."""
+    triangles of the BiV ellipsoid): the parts lie on either side (the base point is
+    `curve_base_point`)."""
     mesh, ffun, V, b = _setup(biv_flat)
     s = transventricular(V, ffun, b)
     lv = boundary_surface(V, ffun, [b.lv_endo])

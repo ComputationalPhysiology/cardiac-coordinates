@@ -198,7 +198,10 @@ def laplace(
 
 
 def normalized_gradient(
-    u: dolfinx.fem.Function, tol: float = 1e-8, cell_sign: np.ndarray | None = None
+    u: dolfinx.fem.Function,
+    tol: float = 1e-8,
+    cell_sign: np.ndarray | None = None,
+    invalid: np.ndarray | None = None,
 ) -> dolfinx.fem.Function:
     """Unit-length gradient of ``u`` as a DG0 vector field.
 
@@ -207,7 +210,8 @@ def normalized_gradient(
     there cell by cell).
 
     A cell whose gradient is not longer than ``tol`` times the median gradient length (over all
-    ranks) takes the vector of the geometrically nearest valid cell by centroid, else zero. The
+    ranks), or that is ``invalid`` (optional bool per local cell, owned and ghost, in cell
+    order), takes the vector of the geometrically nearest valid cell by centroid, else zero. The
     search is over the valid owned cells of all ranks (ties: the lexicographically smallest
     centroid, from the exact geometry), so the result does not depend on the partition or on the
     cell numbering.
@@ -234,6 +238,11 @@ def normalized_gradient(
     all_len = np.concatenate(comm.allgather(length[:n_owned]))
     thresh = tol * float(np.median(all_len)) if all_len.size else 0.0
     below = length <= thresh
+    if invalid is not None:
+        invalid = np.asarray(invalid, dtype=bool)
+        if invalid.shape != (t.shape[0],):
+            raise ValueError(f"invalid has shape {invalid.shape}, expected ({t.shape[0]},)")
+        below = below | invalid
     t /= np.where(below, 1.0, length)[:, None]
     t[below] = 0.0
 

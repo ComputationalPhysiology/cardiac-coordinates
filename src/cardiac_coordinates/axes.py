@@ -24,7 +24,7 @@ import dolfinx
 import numpy as np
 from scipy.optimize import minimize
 from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
 
 from .markers import Boundaries, Variant
@@ -40,6 +40,7 @@ __all__ = [
     "axes_from_surfaces",
     "center_of_area",
     "compute_long_axis",
+    "curve_base_point",
     "epicardial_septal_curve",
     "heart_axes",
     "pca_surface_normal",
@@ -275,6 +276,23 @@ def epicardial_septal_curve(
     return points, np.unique(edges, axis=0) if len(edges) else edges
 
 
+def curve_base_point(points: np.ndarray, edges: np.ndarray, apex: int) -> int:
+    """Index of the curve point farthest from ``apex`` along the curve (shortest paths over the
+    ``edges``, weighted by their lengths): where a septal curve closed over the base (no BASE)
+    is cut at the base, so that the anterior and posterior parts each get half of the loop.
+
+    Ties go to the lowest index (the points are in canonical order, `epicardial_septal_curve`).
+    Points not connected to the apex are ignored.
+    """
+    points = np.asarray(points, dtype=float)
+    edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    w = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    n = len(points)
+    graph = coo_matrix((w, (edges[:, 0], edges[:, 1])), shape=(n, n)).tocsr()
+    dist = dijkstra(graph, directed=False, indices=int(apex))
+    return int(np.argmax(np.where(np.isfinite(dist), dist, -1.0)))
+
+
 #: radii (in mean edge lengths) of the ball around the apex tried by `split_septal_curve`
 SPLIT_RADII = tuple(np.arange(4, 25) / 4)  # 1.0, 1.25, ..., 6.0
 
@@ -361,10 +379,7 @@ def axes_from_surfaces(
     the apex to split the septal curve (`split_septal_curve`). The inputs are canonicalised first.
 
     ``cut_at_base`` (meshes without BASE, where the curve closes over the base): the curve is also
-    cut at its base point, the mirror of the apex rule: the curve point above the centre that is
-    closest to the long-axis line through the centre (its projection onto the plane through the
-    centre perpendicular to the long axis is nearest the centre, as the apex in
-    ``computeHeartAxesAndApex.m``).
+    cut at its base point, the point farthest from the apex along the curve (`curve_base_point`).
     """
     lv_pts, lv_tri = _canonical(*lv_endo)
     rv_pts, rv_tri = _canonical(*rv_endo)
@@ -428,16 +443,8 @@ def axes_from_surfaces(
     ind3 = int(ind1[np.argmin(np.linalg.norm(proj - center, axis=1))])
     apex = curve_pts[ind3].copy()
 
-    # base point of a curve closed over the base (no BASE): the mirror of the apex rule
-    base_idx = None
-    if cut_at_base:
-        d = (curve_pts - center) @ long_ax
-        ind1 = np.flatnonzero(d < 0)
-        if ind1.size == 0:
-            raise ValueError("no epicardial septal curve point above the heart centre")
-        p_base_curve = curve_pts[ind1]
-        proj = p_base_curve + ((center - p_base_curve) @ long_ax)[:, None] * long_ax
-        base_idx = int(ind1[np.argmin(np.linalg.norm(proj - center, axis=1))])
+    # base point of a curve closed over the base (no BASE): the far end of the loop from the apex
+    base_idx = curve_base_point(curve_pts, curve_edges, ind3) if cut_at_base else None
 
     # split the septal curve at the apex (a ball around it on the staircase band)
     ant_idx, post_idx, _ = split_septal_curve(

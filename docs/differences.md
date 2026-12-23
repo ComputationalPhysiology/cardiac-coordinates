@@ -244,14 +244,16 @@ cells only.
   `HeartAxes.apex`. Sorting the line points by abLaplace (`sortInd`) orders values within 1e-6 of each other
   (chained) by their coordinates, so that the order does not depend on the dof numbering (two distinct points
   can carry the same abLaplace up to solver noise, and swapping them changes the chord lengths).
-- Smoothing spline: MATLAB's `spaps(d, P', tol, w)` (Curve Fitting Toolbox) is replaced by
-  `scipy.interpolate.make_smoothing_spline` (the same cubic smoothing spline, objective
-  `sum w |P - s(d)|^2 + lam int |s''|^2`) with `lam` found by root finding (Brent, in log10 lam to 1e-6) so
-  that the error equals `tol = numel(d) * splineMisfit^2`, as `spaps` does. The error is evaluated with
-  Reinsch's banded algorithm (`apicobasal.spline_error`, equal to the scipy spline's error to round-off).
-  Lengths are normalised by the line length first, so the result is scale-free. If even the straight line
-  meets the tolerance, the limit of a very large `lam` is used. Lines with fewer than five points after
-  removing duplicates (none seen) are interpolated linearly instead (`make_smoothing_spline` needs five).
+- Smoothing spline: MATLAB's `spaps(d, P', tol, w)` (Curve Fitting Toolbox) is replaced by the same
+  cubic smoothing spline (objective `sum w |P - s(d)|^2 + lam int |s''|^2`), computed with Reinsch's
+  banded algorithm (Green & Silverman, ch. 2; `apicobasal._reinsch`), with `lam` found by root
+  finding (Brent, in log10 lam to 1e-6) so that the error equals `tol = numel(d) * splineMisfit^2`,
+  as `spaps` does. (scipy's `make_smoothing_spline` solves the same problem, but loses about 3e-3
+  of the line length when the knots cluster, which made `ab` depend on the partition.) Lengths
+  are normalised by the line length first, so the result is scale-free. If even the straight line
+  meets the tolerance, that line (the weighted least-squares fit, the spline's limit at large
+  `lam`) is used. Lines with fewer than five points after removing duplicates (none seen) are
+  interpolated linearly instead.
 - Point evaluation `M` (`baryInterpMat`): of the cells holding a curve point (bounding-box tree candidates,
   then barycentric coordinates of the P1 vertices >= -1e-10) over all ranks, the one with the
   lexicographically smallest centroid takes it. Points in no cell take the cell with the nearest centroid
@@ -427,11 +429,14 @@ is optional (author's decision), and where the code has no answer, BASE is taken
   sets as with BASE. The ventricles' ridge zero set was EPI only (class 2) already.
 - Heart axes: the epicardial septal curve (EPI triangles only, as MATLAB's `idsEpi`) closes over the base
   into a loop (on the UKB mean shape it touches the tricuspid annulus), so a ball around the apex leaves
-  one arc and the split fails at any radius. Without BASE the curve is also cut at its base point, the
-  mirror of MATLAB's apex rule: the curve point above the centre that is closest to the long-axis
-  line through the centre (its projection onto the plane through the centre perpendicular to the
-  long axis is nearest the centre, as `computeHeartAxesAndApex.m` does for the apex below the
-  centre). It is cut by a ball of the same radius k·h as at the apex. With BASE nothing changes.
+  one arc and the split fails at any radius. Without BASE the curve is also cut at its base point: the curve point
+farthest from the apex point along the curve (shortest paths over the curve's edges,
+`axes.curve_base_point`). It is cut by a ball of the same radius k·h as at the apex, so the two
+arcs between apex and base are the anterior and posterior halves, and each takes its share of the
+crossing over the base. (A first rule, the curve point above the centre closest to the long axis,
+the mirror of MATLAB's apex rule, put the whole crossing over the base into one half on the
+hexahedral UKB mesh: that half's ridge then ran over the base, and `rt` there was 2/3 on 43 % of
+the base nodes.) With BASE nothing changes.
 - Spline misfit of the apicobasal coordinate (`5e-4 * norm(mean(class 1) - mean(apexPoints))`, a length
   scale): without BASE the mean of the ventricles' base (valves and cut faces, classes 5 to 10, the set
   where `ab` is 1) replaces the mean of BASE. On the 10 reference cases (which have BASE) the
@@ -439,6 +444,14 @@ is optional (author's decision), and where the code has no answer, BASE is taken
   changes by at most 9.3e-4 (median at most 2e-5), so the reference cases keep BASE and meshes without
   it get nearly the same length scale. On the UKB mean shape (5 mm) `ab` is 0 at the apex, 1 on every valve, and
   its Spearman correlation with the height along the long axis is 0.97.
+- Apicobasal contour lines that close into loops (not in the authors' code). Without BASE an
+  rtSin or rtCos isoline can close into a loop below the base (on the UKB meshes, most often on
+  hexahedra). MATLAB sorts each line by abLaplace, which interleaves the two branches of a loop. A
+  closed line (or a closed line's run between cuts at the apex) is cut into branches at its lowest
+  and highest abLaplace (the middle of a plateau within 1e-6, so ties do not depend on the order of
+  the points); a loop whose abLaplace varies by at most 0.05 stays whole. Open lines are as in
+  MATLAB. On the tetrahedral UKB mesh this adds 4 lines and changes `ab` by at most 5.7e-3; meshes
+  with BASE have no such loops.
 - Bridge start search, fallback (not in the authors' code; author's decision, 2026-11-30). The
   start search (`findPointInGraph`, tolerances in code millimetres, scaled by h / 1.275 here) looks
   for an endocardial path-graph vertex in a box around each start point; the box grows 6 times, to

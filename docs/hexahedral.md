@@ -69,8 +69,8 @@ compared with those computed on the split mesh (P1), node by node at the hexahed
 | BiV ellipsoid | Cobiveco | 4041 | `rt` | 0.0021 | 0.025 |
 | UKB mean shape | CobivecoX | 12608 | `tv` | 0 | 0 |
 | UKB mean shape | CobivecoX | 12608 | `tm` | 0.00021 | 0.056 |
-| UKB mean shape | CobivecoX | 12608 | `ab` | 0.024 | 0.21 |
-| UKB mean shape | CobivecoX | 12608 | `rt` | 0.0036 | 0.11 |
+| UKB mean shape | CobivecoX | 12608 | `ab` | 0.025 | 0.11 |
+| UKB mean shape | CobivecoX | 12608 | `rt` | 0.0037 | 0.070 |
 | BiV ellipsoid | UVC | 4041 | `z` | 0.046 | 0.081 |
 | BiV ellipsoid | UVC | 4041 | `rho` | 0 | 0.16 |
 | BiV ellipsoid | UVC | 4041 | `phi` | 0.054 | 0.22 |
@@ -88,8 +88,9 @@ The meshes are cardiac-geometriesx's: the BiV ellipsoid at `char_length` 0.25 (f
 LV ellipsoid at `psize_ref` 3 (finer: 1.5) and the UK Biobank mean shape with valves (ukb-atlas,
 default size). `tv` is 0 or 1 at every node on both meshes.
 
-Cobiveco and CobivecoX agree closely. The larger UVC differences on the coarse meshes come from
-discrete choices that the two meshes make differently and that agree as the mesh is refined:
+Cobiveco and CobivecoX agree closely. The larger UVC
+differences on the coarse meshes come from discrete choices that the two meshes make differently
+and that agree as the mesh is refined:
 
 - **The apex.** On the coarse BiV the hexahedral and the split mesh pick apex points 0.26 apart
   (`z` median 0.046); on the finer BiV they pick the same point (`z` median 0.005).
@@ -100,6 +101,15 @@ discrete choices that the two meshes make differently and that agree as the mesh
   0.23 on the coarse LV, 0.020 on the finer one; away from the base at most 0.04).
 - **Single nodes on the other side.** On the coarse BiV a few nodes near the septum fall on the LV
   side on one mesh and on the RV side on the other, where ρ and φ jump.
+
+**Partitions and the UK Biobank mesh.** Every coordinate on every hexahedral mesh is independent
+of the partition up to the solvers' tolerance. With direct solves (`petsc_options={"ksp_type":
+"preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}`) CobivecoX on the hexahedral UKB
+mesh agrees to 2e-10 between one and two ranks. With the default iterative solves (relative
+tolerance 1e-10) the Laplace solutions agree to about 3e-9, but near the base, where the cut faces
+step around hexahedra, the tangent field used for `rt` turns with that noise: `rt` then differs by
+up to about 6e-6 and `ab` by up to a few 1e-3 between partitions. Use direct solves where `ab` must
+be reproducible across partitions to round-off.
 
 At the apex itself φ is not defined (it is the angle around the centreline through the apex);
 there the two meshes can differ by up to π/4.

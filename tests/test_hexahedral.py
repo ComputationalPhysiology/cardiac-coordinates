@@ -126,7 +126,7 @@ def _coords(name, request, **kwargs):
     from cardiac_coordinates import uvc
 
     method, fixture = name.split(":")
-    key = (name, MPI.COMM_WORLD.size, tuple(sorted(kwargs.items())))
+    key = (name, MPI.COMM_WORLD.size, repr(sorted(kwargs.items())))
     if key not in _cache:
         mesh, ffun, markers = request.getfixturevalue(fixture)
         fn = cardiac_coordinates.compute if method == "cc" else uvc.compute
@@ -196,23 +196,74 @@ def test_uvc_septum_normals_hex(request):
     assert c.mesh.comm.allreduce(len(c.septum_facets), op=MPI.SUM) > 0
 
 
-@pytest.mark.mpi
-@pytest.mark.parametrize("name", ["cc:hex_biv", "uvc:hex_biv", "uvc:hex_lv"], ids=lambda s: s)
-def test_hex_partition_independent(name, request):
-    par = _coords(name, request)
-    ser = _coords(name + "_serial", request)
+#: direct solves (MUMPS LU) for every solve
+DIRECT = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+
+
+def _partition_differences(name, request, **kwargs):
+    par = _coords(name, request, **kwargs)
+    ser = _coords(name + "_serial", request, **kwargs)
     x, a = _gathered(par)
     xs, b = _gathered(ser)
     assert np.array_equal(x, xs)
     assert set(a) == set(b)
+    out = {}
     for k in a:
         d = np.abs(a[k] - b[k])
         if k in ("rt",):
             d = np.minimum(d % 1.0, 1.0 - d % 1.0)
-        assert d.max() < 1e-6, (k, d.max())
+        out[k] = float(d.max())
+    return par, ser, out
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize(
+    "name",
+    [
+        "cc:hex_biv",
+        "uvc:hex_biv",
+        "uvc:hex_lv",
+        pytest.param("cc:hex_ukb", marks=pytest.mark.slow),
+    ],
+    ids=lambda s: s,
+)
+def test_hex_partition_independent(name, request):
+    # hex UKB with direct solves: there the default iterative solves' noise is amplified (see
+    # test_cobivecox_hex_ukb_partition_default_solvers); the method itself is exact
+    kwargs = {"petsc_options": DIRECT} if name == "cc:hex_ukb" else {}
+    par, ser, diff = _partition_differences(name, request, **kwargs)
+    for k, d in diff.items():
+        assert d < 1e-6, (k, d)
     if name.startswith("uvc:"):
         assert par.info.get("septum_method") == ser.info.get("septum_method")
         assert np.array_equal(par.apex, ser.apex)
+
+
+@pytest.mark.mpi
+@pytest.mark.slow
+def test_cobivecox_hex_ukb_partition_default_solvers(request):
+    """With the default iterative solves (rtol 1e-10) the Laplace solutions agree to 3e-9 between
+    partitions on hex UKB, but near the base, where the cut faces step around hexahedra, the
+    tangent field turns with that noise: rt differs by up to 6e-6 and ab by up to a few 1e-3
+    (docs/hexahedral.md). Every Laplace solution and tm stay at solver round-off."""
+    _, _, diff = _partition_differences("cc:hex_ukb", request)
+    for k, d in diff.items():
+        if k.startswith("laplace/") or k in ("tv", "tm", "bridge"):
+            assert d < 1e-7, (k, d)
+    assert diff["rt"] < 1e-4 and diff["ab"] < 1e-2, diff
+
+
+@pytest.mark.slow
+def test_cobivecox_hex_ukb_base_rt(request):
+    """rt along the base of the hexahedral UKB ventricles is not stuck at the anterior ridge
+    value 2/3. The septal curve closes over the base there (no BASE); cut at the point nearest
+    the long axis, the whole base crossing was anterior, and 43% of the base-band vertices had
+    rt = 2/3 exactly (tets: 11%)."""
+    c = _coords("cc:hex_ukb_serial", request)
+    _, v = _gathered(c)
+    band = (v["bridge"] == 0) & (v["laplace/ab_ventricles"] > 0.99)
+    frac = float(np.isclose(v["rt"][band], 2.0 / 3.0, atol=1e-12).mean())
+    assert frac < 0.1, frac
 
 
 @pytest.mark.slow
@@ -227,6 +278,17 @@ def test_cobivecox_hex_order2(hex_ukb_order2):
     _check_ranges(c)
 
 
+@pytest.mark.slow
+def test_uvc_lv_hex_order2(hex_lv_order2):
+    from cardiac_coordinates import uvc
+
+    mesh, ffun, markers = hex_lv_order2
+    assert mesh.geometry.cmap.degree == 2
+    c = uvc.compute(mesh, ffun, markers, names={"lv_endo": "ENDO"})
+    _check_ranges(c)
+
+
+@pytest.mark.mpi
 @pytest.mark.filterwarnings(LAMBDA)
 def test_cli_hex(hex_biv, tmp_path):
     import io4dolfinx
@@ -273,8 +335,8 @@ AGREEMENT_BOUNDS = {
     "cobivecox-ukb": {
         "tv": (1e-6, 1e-6),
         "tm": (0.00032, 0.084),
-        "ab": (0.036, 0.32),
-        "rt": (0.0054, 0.17),
+        "ab": (0.038, 0.17),
+        "rt": (0.0056, 0.11),
     },
 }
 _AGREEMENT_CASES = {

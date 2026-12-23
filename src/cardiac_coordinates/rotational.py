@@ -89,6 +89,18 @@ def _cell_dof_flags(V: dolfinx.fem.FunctionSpace, cells: np.ndarray) -> np.ndarr
     return or_reduce(V, flags)
 
 
+def _base_heavy_cells(V: dolfinx.fem.FunctionSpace, base: np.ndarray) -> np.ndarray:
+    """Per local cell: more of its vertices in ``base`` (local dofs, owned and ghost) than a
+    facet has: a hexahedron with two or three faces on the base (where the CobivecoX cut faces
+    step around its corner), a tetrahedron with all four vertices there."""
+    mesh = V.mesh
+    facet = dolfinx.mesh.cell_entity_type(mesh.topology.cell_type, mesh.topology.dim - 1, 0)
+    per_facet = dolfinx.mesh.cell_num_vertices(facet)
+    on = np.zeros(num_dofs(V), dtype=bool)
+    on[np.asarray(base, dtype=np.int32)] = True
+    return on[V.dofmap.list].sum(axis=1) > per_facet
+
+
 def septal_volume(
     V: dolfinx.fem.FunctionSpace, ridge_laplace: dolfinx.fem.Function
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -394,7 +406,10 @@ def rotational_on(
     # only where every vertex shared by LV and RV cells has tm = 0: true for Cobiveco, not on
     # the CobivecoX ventricle submesh, whose septum is derived anew while tm is the whole mesh's.)
     t_tm = normalized_gradient(tm, cell_sign=np.where(np.asarray(rv_cells, dtype=bool), -1.0, 1.0))
-    t_ab = normalized_gradient(ab)
+    # a cell with more vertices on the base than a facet has: its abLaplace gradient is set by
+    # the one to three vertices just below 1, so its direction by solver noise; it takes the
+    # nearest cell's (a tetrahedron there has gradient zero and does so anyway)
+    t_ab = normalized_gradient(ab, invalid=_base_heavy_cells(V, base))
     rt_grad = dolfinx.fem.Function(t_tm.function_space)
     rt_grad.x.array[:] = np.cross(t_tm.x.array.reshape(-1, 3), t_ab.x.array.reshape(-1, 3)).ravel()
 

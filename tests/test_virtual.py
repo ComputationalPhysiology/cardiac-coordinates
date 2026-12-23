@@ -267,6 +267,7 @@ def test_locate_on_shared_face():
     assert np.allclose(cen, [[0.25, 0.25, 0.75], [0.25, 0.25, 0.25], [0.25, 0.25, 0.75]])
 
 
+@pytest.mark.mpi
 def test_bary_values_hex():
     from cardiac_coordinates.cobivecox import _bary_values
     from cardiac_coordinates.parallel import dof_coordinates, submesh
@@ -279,5 +280,39 @@ def test_bary_values_hex():
     rng = np.random.default_rng(5)
     pts = rng.random((150, 3)) * [0.45, 1.0, 1.0]  # inside the submesh
     pts = np.concatenate([pts, [[0.6, 0.5, 0.5]]])  # outside: extrapolated
+    # on the faces shared by cells (x = 1/3, y = 2/3), where ranks may tie
+    pts = np.concatenate([pts, [[1 / 3, 0.25, 0.4], [0.2, 2 / 3, 0.7], [1 / 3, 2 / 3, 0.5]]])
     vals = _bary_values(sm, pts, [f])
+    allv = np.stack(mesh.comm.allgather(vals))
+    assert (allv == allv[0]).all()  # the same on every rank
     assert np.allclose(vals[:, 0], _linear(pts.T), atol=1e-12)
+
+
+def test_on_axis_means_tets_unchanged():
+    """On tetrahedra an on-axis vertex keeps the plain circular mean of its neighbours, also when
+    they cancel (the lowest-id rule is for hexahedra only)."""
+    import math
+
+    from cardiac_coordinates.uvc.lv_rotational import _on_axis_means
+
+    mesh = _cube(comm=MPI.COMM_SELF, n=2, cell=dolfinx.mesh.CellType.tetrahedron)
+    V = _space(mesh)
+    canon = canonical_ids(V)
+    x = V.tabulate_dof_coordinates()
+    v = int(np.argmin(np.linalg.norm(x - 0.5, axis=1)))  # the centre vertex
+    mesh.topology.create_connectivity(1, 0)
+    e = mesh.topology.connectivity(1, 0).array.reshape(-1, 2)
+    from cardiac_coordinates.surfaces import vertex_to_dof
+
+    e = vertex_to_dof(V)[e]
+    nb = np.unique(e[(e == v).any(axis=1)].ravel())
+    nb = nb[nb != v]
+    nb = nb[np.argsort(canon[nb])]
+    phi = np.zeros(len(canon))
+    phi[nb] = 2 * np.pi * np.arange(len(nb)) / len(nb) - np.pi + 0.1  # all around: they cancel
+    on = np.zeros(len(canon), dtype=bool)
+    on[v] = True
+    got = _on_axis_means(V, phi, on)[v]
+    p = phi[nb]
+    expect = math.atan2(math.fsum(np.sin(p)), math.fsum(np.cos(p)))
+    assert got == (np.pi if expect <= -np.pi else expect)
