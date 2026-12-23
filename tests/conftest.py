@@ -889,3 +889,24 @@ def hex_ukb(_hex_ukb_geo):
 @pytest.fixture(scope="session")
 def hex_ukb_serial(_hex_ukb_geo):
     return _serial(_hex_ukb_geo[1], _ukb_markers)
+
+
+@pytest.fixture(scope="session")
+def _hex_ukb_order2_geo(request, tmp_path_factory):
+    cg = import_or_skip("cardiac_geometries.mesh")
+    try:
+        import ukb.cli  # noqa: F401
+    except ImportError as e:
+        pytest.skip(f"ukb-atlas is not installed: {e}")
+    return _hex_geo(
+        tmp_path_factory,
+        "hex_ukb_order2",
+        lambda d, comm: cg.ukb(d, cell_type="hexahedron", order=2, create_fibers=False, comm=comm),
+    )
+
+
+@pytest.fixture(scope="session")
+def hex_ukb_order2(_hex_ukb_order2_geo):
+    """The UKB mean shape with valves, hexahedral, geometry order 2."""
+    geo, _ = _hex_ukb_order2_geo
+    return geo.mesh, geo.ffun, _ukb_markers(geo)

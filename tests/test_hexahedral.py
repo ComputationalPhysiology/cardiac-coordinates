@@ -10,6 +10,7 @@ import pytest
 import ufl
 
 from cardiac_coordinates import cells, solvers
+from cardiac_coordinates.parallel import gather
 
 
 def _unit_cube(cell_type):
@@ -109,3 +110,144 @@ def test_hex_surface_partition_independent(hex_biv, hex_biv_serial):
         return np.sort(t.reshape(len(t), -1), axis=0)
 
     assert np.array_equal(canonical(*hex_biv), canonical(*hex_biv_serial))
+
+
+# --- end to end -----------------------------------------------------------------------------------
+
+LAMBDA = "ignore:Optimization of lambda failed"
+_cache: dict = {}
+
+
+def _coords(name, request, **kwargs):
+    """Cobiveco/CobivecoX (``cc``) or UVC (``uvc``) on a hex fixture, cached per number of ranks."""
+    import warnings
+
+    import cardiac_coordinates
+    from cardiac_coordinates import uvc
+
+    method, fixture = name.split(":")
+    key = (name, MPI.COMM_WORLD.size, tuple(sorted(kwargs.items())))
+    if key not in _cache:
+        mesh, ffun, markers = request.getfixturevalue(fixture)
+        fn = cardiac_coordinates.compute if method == "cc" else uvc.compute
+        if fixture.startswith("hex_lv"):
+            kwargs = {"names": {"lv_endo": "ENDO"}, **kwargs}
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Optimization of lambda failed")
+            _cache[key] = fn(mesh, ffun, markers, **kwargs)
+    return _cache[key]
+
+
+def _gathered(c):
+    """Exact vertex coordinates and every field and Laplace solution over the owned vertices,
+    gathered and sorted by coordinates."""
+    from cardiac_coordinates.parallel import dof_coordinates
+
+    funcs = {**c.fields(), **{f"laplace/{k}": f for k, f in c.laplace.items()}}
+    V = next(iter(funcs.values())).function_space
+    n = V.dofmap.index_map.size_local
+    x = gather(V.mesh.comm, dof_coordinates(V)[:n])
+    o = np.lexsort(x.T)
+    return x[o], {k: gather(V.mesh.comm, f.x.array[:n])[o] for k, f in funcs.items()}
+
+
+RANGES = {
+    "tm": (0, 1),
+    "ab": (0, 1),
+    "rt": (0, 1),
+    "tv": (0, 1),
+    "z": (0, 1),
+    "rho": (0, 1),
+    "phi": (-np.pi, np.pi),
+    "nu": (-1, 1),
+}
+
+
+def _check_ranges(c):
+    _, v = _gathered(c)
+    for k, a in v.items():
+        assert np.all(np.isfinite(a)), k
+        if k in RANGES:
+            lo, hi = RANGES[k]
+            if getattr(c, "variant", None) == "cobivecox" and k in ("ab", "rt"):
+                hi = 1.5  # the valve bridges (docs/method.md)
+            assert a.min() >= lo - 1e-9 and a.max() <= hi + 1e-9, (k, a.min(), a.max())
+
+
+@pytest.mark.parametrize(
+    "name", ["cc:hex_biv", "uvc:hex_biv", "uvc:hex_lv", "cc:hex_ukb"], ids=lambda s: s
+)
+def test_methods_on_hex(name, request):
+    c = _coords(name, request)
+    assert c.mesh.topology.cell_name() == "hexahedron"
+    if name.startswith("cc:"):
+        assert c.variant == ("cobivecox" if name.endswith("ukb") else "cobiveco")
+    _check_ranges(c)
+
+
+def test_uvc_septum_normals_hex(request):
+    """The paper's region growing on the quads of the RV endocardium. On this mesh (larger facets
+    than the tet mesh of the same char_length) the default t_sept 0.005 stops at 0.7% and falls
+    back; t_sept 0.01 grows 37.6% (tets at 0.005: 37.1%)."""
+    c = _coords("uvc:hex_biv", request, septum_method="normals", t_sept=0.01)
+    assert c.info["septum_method"] == "normals"
+    assert 0.3 < c.info["septum_area_fraction"] < 0.45
+    _check_ranges(c)
+    assert c.mesh.comm.allreduce(len(c.septum_facets), op=MPI.SUM) > 0
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("name", ["cc:hex_biv", "uvc:hex_biv", "uvc:hex_lv"], ids=lambda s: s)
+def test_hex_partition_independent(name, request):
+    par = _coords(name, request)
+    ser = _coords(name + "_serial", request)
+    x, a = _gathered(par)
+    xs, b = _gathered(ser)
+    assert np.array_equal(x, xs)
+    assert set(a) == set(b)
+    for k in a:
+        d = np.abs(a[k] - b[k])
+        if k in ("rt",):
+            d = np.minimum(d % 1.0, 1.0 - d % 1.0)
+        assert d.max() < 1e-6, (k, d.max())
+    if name.startswith("uvc:"):
+        assert par.info.get("septum_method") == ser.info.get("septum_method")
+        assert np.array_equal(par.apex, ser.apex)
+
+
+@pytest.mark.slow
+@pytest.mark.filterwarnings(LAMBDA)
+def test_cobivecox_hex_order2(hex_ukb_order2):
+    import cardiac_coordinates
+
+    mesh, ffun, markers = hex_ukb_order2
+    assert mesh.geometry.cmap.degree == 2
+    c = cardiac_coordinates.compute(mesh, ffun, markers)
+    assert c.variant == "cobivecox"
+    _check_ranges(c)
+
+
+@pytest.mark.filterwarnings(LAMBDA)
+def test_cli_hex(hex_biv, tmp_path):
+    import io4dolfinx
+
+    from cardiac_coordinates import load
+    from cardiac_coordinates.cli import main
+
+    comm = MPI.COMM_WORLD
+    folder = comm.bcast(tmp_path if comm.rank == 0 else None, root=0)
+    mesh, ffun, markers = hex_biv
+    path = folder / "heart.vtkhdf"
+    io4dolfinx.write_mesh(path, mesh, mode=io4dolfinx.FileMode.write, backend="vtkhdf")
+    io4dolfinx.write_meshtags(path, mesh, ffun, meshtag_name="facet_tags", backend="vtkhdf")
+    mfile = folder / "m.json"
+    if comm.rank == 0:
+        import json
+
+        mfile.write_text(json.dumps({k: list(v) for k, v in markers.items()}))
+    comm.barrier()
+    out = folder / "out.vtkhdf"
+    assert main([str(path), "-o", str(out), "--markers", str(mfile)]) == 0
+    got = load(out, comm)
+    assert got.variant == "cobiveco"
+    assert got.mesh.topology.cell_name() == "hexahedron"

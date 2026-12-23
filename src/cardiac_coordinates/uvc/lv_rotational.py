@@ -65,6 +65,7 @@ __all__ = [
     "MIN_LEVELS",
     "N_LEVELS",
     "ON_AXIS",
+    "ON_AXIS_RESULTANT",
     "Anchor",
     "Centreline",
     "centreline",
@@ -85,6 +86,9 @@ MIN_LEVELS = 3
 MAX_GAP_DEG = 60.0
 #: on the axis or the centreline: within this many mean edge lengths
 ON_AXIS = 1e-6
+#: an on-axis vertex whose neighbours' unit vectors e^{iφ} sum to less than this times their
+#: number (neighbours all around the axis) takes the φ of its lowest-id neighbour, not the mean
+ON_AXIS_RESULTANT = 1e-6
 #: a ventricle z overshoots 1 by round-off (about 1e-10); a vertex with z above 1 + this is on a
 #: valve bridge
 Z_BRIDGE_TOL = 1e-8
@@ -391,7 +395,8 @@ def _plain_angle(
 
 def _on_axis_means(V: dolfinx.fem.FunctionSpace, phi: np.ndarray, on: np.ndarray) -> np.ndarray:
     """φ at the ``on`` vertices replaced by the circular mean over their edge neighbours that are
-    not ``on`` (0 without any): each owned edge once, gathered and summed in canonical order.
+    not ``on`` (0 without any): each owned edge once, gathered and summed in canonical order. A
+    mean without direction (`ON_AXIS_RESULTANT`) takes the neighbour of lowest canonical id.
     Collective."""
     mesh = V.mesh
     mesh.topology.create_entities(1)
@@ -407,8 +412,15 @@ def _on_axis_means(V: dolfinx.fem.FunctionSpace, phi: np.ndarray, on: np.ndarray
     allrows = allrows[np.lexsort((allrows[:, 1], allrows[:, 0]))]
     mean: dict[int, float] = {}
     for v in np.unique(allrows[:, 0]):
-        p = allrows[allrows[:, 0] == v, 2]
-        mean[int(v)] = math.atan2(math.fsum(np.sin(p)), math.fsum(np.cos(p)))
+        rows_v = allrows[allrows[:, 0] == v]
+        p = rows_v[:, 2]
+        s, c = math.fsum(np.sin(p)), math.fsum(np.cos(p))
+        if math.hypot(s, c) < ON_AXIS_RESULTANT * len(p):
+            # neighbours all around the axis (a structured hexahedral apex): the mean has no
+            # direction and would be round-off; the neighbour with the lowest canonical id
+            mean[int(v)] = float(rows_v[np.argmin(rows_v[:, 1]), 2])
+        else:
+            mean[int(v)] = math.atan2(s, c)
     out = phi.copy()
     for dof in np.flatnonzero(on):
         out[dof] = mean.get(int(canon[dof]), 0.0)
