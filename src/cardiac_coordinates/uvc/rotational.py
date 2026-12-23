@@ -89,14 +89,16 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+import basix
 import dolfinx
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ..cells import is_hex
 from ..parallel import Submesh, canonical_ids, dof_coordinates, gather, mean_edge_length, nearest
 from ..solvers import laplace as _laplace
-from ..surfaces import vertex_to_dof
+from ..surfaces import facet_dofs, vertex_to_dof
 from .apicobasal import APEX_VERTEX_TOL, _apex_vertices, _global_by_canon
 from .inputs import UVCBoundaries
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
@@ -174,10 +176,44 @@ def _flags(n: int, ids: np.ndarray) -> np.ndarray:
     return out
 
 
+# hexahedron faces (basix, tensor order a, b, c, d) in cyclic order a, b, d, c
+_HEX_FACES_CYCLIC = np.array(basix.topology(basix.CellType.hexahedron)[2])[:, [0, 1, 3, 2]]
+
+
+def _canonical_quads(cyclic: np.ndarray) -> np.ndarray:
+    """Quads (m, 4) given in cyclic order, in canonical cyclic form: rotated so that the smallest
+    id comes first, and turned so that the smaller of its two neighbours comes second. Rows sorted.
+    (A sorted row would lose which pairs are edges.)"""
+    q = np.asarray(cyclic, dtype=np.int64)
+    if q.size == 0:
+        return q.reshape(0, 4)
+    first = q.argmin(axis=1)
+    q = np.take_along_axis(q, (first[:, None] + np.arange(4)) % 4, axis=1)
+    turn = q[:, 1] > q[:, 3]
+    q[turn] = q[turn][:, [0, 3, 2, 1]]
+    return q[np.lexsort(q.T[::-1])]
+
+
 def _single_faces(cells: np.ndarray, k: int) -> np.ndarray:
-    """The sub-simplices with ``k`` points of exactly one of ``cells`` (rows sorted), sorted:
-    the boundary edges of triangles (``vtkFeatureEdges`` boundary edges) or the boundary faces
-    of tetrahedra (``vtkDataSetSurfaceFilter``)."""
+    """The faces with ``k`` points (``k`` 2: edges, 3: faces) of exactly one of ``cells``, sorted:
+    the boundary edges of triangles or quads (``vtkFeatureEdges`` boundary edges) or the boundary
+    faces of tetrahedra or hexahedra (``vtkDataSetSurfaceFilter``). Simplices: sub-simplices with
+    sorted rows. Quads (canonical cyclic form, `_canonical_quads`): their 4 sides, sorted pairs.
+    Hexahedra (vertices in reference order): their quad faces, in canonical cyclic form."""
+    width = cells.shape[1] if cells.ndim == 2 else k + 1
+    if width == 8 and k == 3:  # hexahedra -> quads
+        if cells.size == 0:
+            return np.empty((0, 4), dtype=np.int64)
+        quads = _canonical_quads(np.asarray(cells)[:, _HEX_FACES_CYCLIC].reshape(-1, 4))
+        faces, counts = np.unique(quads, axis=0, return_counts=True)
+        return faces[counts == 1]
+    if width == 4 and k == 2:  # quads -> edges
+        if cells.size == 0:
+            return np.empty((0, 2), dtype=np.int64)
+        c = np.asarray(cells)
+        sides = np.sort(np.concatenate([c[:, [j, (j + 1) % 4]] for j in range(4)]), axis=1)
+        faces, counts = np.unique(sides, axis=0, return_counts=True)
+        return faces[counts == 1]
     if cells.size == 0:
         return np.empty((0, k), dtype=np.int64)
     cells = np.sort(cells, axis=1)
@@ -282,7 +318,8 @@ def _pca_split(
 
 def _lv_surface(lv: Submesh, canon_lv: np.ndarray) -> np.ndarray:
     """The boundary triangles of the LV submesh (``o.lv.sur``), gathered: rows of canonical ids,
-    sorted rows, sorted. Collective."""
+    sorted rows, sorted. Collective. On hexahedra its quads, in canonical cyclic form
+    (`_canonical_quads`)."""
     mesh = lv.mesh
     tdim = mesh.topology.dim
     fdim = tdim - 1
@@ -290,6 +327,10 @@ def _lv_surface(lv: Submesh, canon_lv: np.ndarray) -> np.ndarray:
     mesh.topology.create_connectivity(fdim, 0)
     facets = dolfinx.mesh.exterior_facet_indices(mesh.topology)
     facets = facets[facets < mesh.topology.index_map(fdim).size_local]
+    if is_hex(mesh):
+        dofs = facet_dofs(lv.V, facets)[:, [0, 1, 3, 2]]  # tensor order -> cyclic
+        keys = gather(mesh.comm, canon_lv[dofs].reshape(-1, 4).astype(np.int64))
+        return _canonical_quads(keys)
     f2v = mesh.topology.connectivity(fdim, 0).array.reshape(-1, 3)
     dofs = vertex_to_dof(lv.V)[f2v[facets]]
     keys = gather(mesh.comm, np.sort(canon_lv[dofs], axis=1).reshape(-1, 3).astype(np.int64))
@@ -298,13 +339,18 @@ def _lv_surface(lv: Submesh, canon_lv: np.ndarray) -> np.ndarray:
 
 def _sign_change_cells(lv: Submesh, canon_lv: np.ndarray, values: np.ndarray) -> np.ndarray:
     """The LV cells whose points are not all on one side of zero (``< 0`` against ``>= 0``, as
-    ``@uvc``), gathered: rows of canonical ids, sorted. Collective."""
+    ``@uvc``), gathered: rows of canonical ids, sorted. Collective. Tetrahedra: sorted rows;
+    hexahedra: the reference vertex order (their faces need it, `_single_faces`)."""
     tdim = lv.mesh.topology.dim
     n_owned = lv.mesh.topology.index_map(tdim).size_local
     cd = lv.V.dofmap.list[:n_owned]
     neg = np.asarray(values)[cd] < 0
     change = neg.any(axis=1) & ~neg.all(axis=1)
-    keys = gather(lv.mesh.comm, np.sort(canon_lv[cd[change]], axis=1).reshape(-1, 4))
+    w = cd.shape[1]
+    rows = canon_lv[cd[change]]
+    if w == 4:
+        rows = np.sort(rows, axis=1)
+    keys = gather(lv.mesh.comm, rows.reshape(-1, w))
     return keys[np.lexsort(keys.T[::-1])].astype(np.int64)
 
 
