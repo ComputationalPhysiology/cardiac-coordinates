@@ -71,6 +71,7 @@ from .rotational import Rotational
 from .solvers import SolveError, retry_petsc_options, solve_with_retry
 from .transmural import Transmural
 from .transventricular import boundary_dofs
+from .virtual import virtual_tets
 
 if linalg.HAS_PETSC:
     from petsc4py import PETSc
@@ -174,17 +175,18 @@ def _contour_surfaces(V, tm, values_global, ids):
     order and each is interpolated from the same end), and the points are computed from the exact
     coordinates. ``values_global`` is indexed by canonical id (`_global_values`).
     """
-    mesh = V.mesh
-    comm = mesh.comm
-    n_cells = mesh.topology.index_map(mesh.topology.dim).size_local
-    x = dof_coordinates(V)
-    tets = V.dofmap.list[:n_cells]
+    comm = V.mesh.comm
+    # tetrahedra as they are; hexahedra as their 24 virtual tets (`virtual`), the fields extended
+    # to the face and cell centres by corner means
+    vt = virtual_tets(V, ids)
+    values = vt.extend(tm.x.array[: num_dofs(V)])
+    vg = vt.extend_global(values_global)
     out = []
     for level in tm_values():
-        piece = isosurface(x, tets, tm.x.array[: num_dofs(V)], float(level), keys=ids)
+        piece = isosurface(vt.points, vt.tets, values, float(level), keys=vt.keys)
         cs = merge(comm.allgather(piece))
         t = cs.t[:, None]
-        fields = (1 - t) * values_global[cs.edges[:, 0]] + t * values_global[cs.edges[:, 1]]
+        fields = (1 - t) * vg[cs.edges[:, 0]] + t * vg[cs.edges[:, 1]]
         out.append((cs.points, _canonical_triangles(cs.triangles), fields))
     return out
 

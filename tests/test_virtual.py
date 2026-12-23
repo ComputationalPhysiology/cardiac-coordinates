@@ -6,6 +6,7 @@ import dolfinx
 import numpy as np
 import pytest
 import ufl
+from scipy.spatial import cKDTree
 
 from cardiac_coordinates.parallel import canonical_ids, gather
 from cardiac_coordinates.virtual import virtual_tets
@@ -150,3 +151,72 @@ def test_virtual_identity_on_tets():
     assert vt.extend(v) is v
     g = np.arange(V.dofmap.index_map.size_global, dtype=float)
     assert vt.extend_global(g) is g
+
+
+# --- isosurfaces on the virtual tets -------------------------------------------------------------
+
+
+def _field(V, f):
+    """A P1/Q1 function with the values ``f(x)`` at the exact dof coordinates."""
+    from cardiac_coordinates.parallel import dof_coordinates
+
+    u = dolfinx.fem.Function(V)
+    u.x.array[:] = f(dof_coordinates(V).T)
+    return u
+
+
+def _tm(x):
+    return np.clip((x[0] + 0.5 * x[1] + 0.3 * x[2]) / 1.8 + 0.04 * np.sin(5 * x[1] * x[2]), 0, 1)
+
+
+def _surfaces(V, u, xfield):
+    from cardiac_coordinates.apicobasal import _contour_surfaces, _global_values
+
+    ids = canonical_ids(V)
+    return _contour_surfaces(V, u, _global_values(V, ids, u, xfield), ids)
+
+
+def test_hex_isosurface_matches_split_mesh():
+    from hexsplit import split_hexahedra
+
+    from cardiac_coordinates.axes import triangle_areas
+
+    mesh = _cube(comm=MPI.COMM_SELF, n=4, perturb=True)
+    V = _space(mesh)
+    u = _field(V, _tm)
+    xh = _field(V, lambda x: x[0] - 2 * x[2])
+    ffun = dolfinx.mesh.meshtags(mesh, 2, np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32))
+    tet, _, _ = split_hexahedra(mesh, ffun)
+    Vt = _space(tet)
+    ncell = tet.topology.index_map(3).size_local
+    data = dolfinx.fem.create_interpolation_data(Vt, V, np.arange(ncell, dtype=np.int32))
+    w, xt = dolfinx.fem.Function(Vt), dolfinx.fem.Function(Vt)
+    w.interpolate_nonmatching(u, np.arange(ncell, dtype=np.int32), data)
+    xt.interpolate_nonmatching(xh, np.arange(ncell, dtype=np.int32), data)
+    hex_s, tet_s = _surfaces(V, u, xh), _surfaces(Vt, w, xt)
+    assert len(hex_s) == len(tet_s)
+    nonempty = 0
+    for (ph, th, fh), (pt, tt, ft) in zip(hex_s, tet_s):
+        assert len(ph) == len(pt) and len(th) == len(tt)
+        nonempty += len(th) > 0
+        if len(ph) == 0:
+            continue
+        # match the points by position (sorting would pair rows that differ in the last bits)
+        d, i = cKDTree(pt).query(ph)
+        assert d.max() < 1e-12 and len(np.unique(i)) == len(i)
+        assert np.allclose(fh, ft[i], rtol=0, atol=1e-12)
+        assert np.isclose(triangle_areas(ph, th).sum(), triangle_areas(pt, tt).sum(), rtol=1e-9)
+    assert nonempty >= 5
+
+
+@pytest.mark.mpi
+def test_hex_isosurface_partition_independent(hex_biv, hex_biv_serial):
+    def run(mesh):
+        V = _space(mesh)
+        lo = mesh.comm.allreduce(float(mesh.geometry.x[:, 0].min()), op=MPI.MIN)
+        hi = mesh.comm.allreduce(float(mesh.geometry.x[:, 0].max()), op=MPI.MAX)
+        u = _field(V, lambda x: (x[0] - lo) / (hi - lo))
+        return _surfaces(V, u, _field(V, lambda x: x[1]))
+
+    for (p, t, f), (ps, ts, fs) in zip(run(hex_biv[0]), run(hex_biv_serial[0])):
+        assert np.array_equal(p, ps) and np.array_equal(t, ts) and np.array_equal(f, fs)
