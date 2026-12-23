@@ -1,0 +1,152 @@
+"""The virtual 24-tet split of hexahedral meshes (`cardiac_coordinates.virtual`)."""
+
+from mpi4py import MPI
+
+import dolfinx
+import numpy as np
+import pytest
+import ufl
+
+from cardiac_coordinates.parallel import canonical_ids, gather
+from cardiac_coordinates.virtual import virtual_tets
+
+
+def _cube(comm=MPI.COMM_WORLD, n=3, cell=dolfinx.mesh.CellType.hexahedron, perturb=False):
+    mesh = dolfinx.mesh.create_unit_cube(comm, n, n, n, cell)
+    if perturb:
+        x = mesh.geometry.x
+        inner = np.all((x > 1e-12) & (x < 1 - 1e-12), axis=1)
+        # a function of the coordinates only, so every partition perturbs alike
+        d = 0.08 / n * np.sin(7.0 * x[:, [1, 2, 0]] + 3.0 * x[:, [2, 0, 1]] + 1.0)
+        x[inner] += d[inner]
+    return mesh
+
+
+def _space(mesh):
+    return dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+
+
+def _vt(mesh):
+    V = _space(mesh)
+    return V, virtual_tets(V, canonical_ids(V))
+
+
+def _volumes(points, tets):
+    X = points[tets]
+    return (
+        np.abs(
+            np.einsum("ij,ij->i", X[:, 1] - X[:, 0], np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 0]))
+        )
+        / 6.0
+    )
+
+
+def test_virtual_volume():
+    mesh = _cube()
+    V, vt = _vt(mesh)
+    n_cells = mesh.topology.index_map(3).size_local
+    assert vt.tets.shape == (24 * n_cells, 4)
+    per_cell = np.bincount(vt.cell, weights=_volumes(vt.points, vt.tets), minlength=n_cells)
+    W = dolfinx.fem.functionspace(mesh, ("DG", 0))
+    vol = dolfinx.fem.assemble_vector(dolfinx.fem.form(ufl.TestFunction(W) * ufl.dx)).array
+    assert np.allclose(per_cell, vol[:n_cells], rtol=1e-12)
+
+    mesh = _cube(perturb=True)
+    V, vt = _vt(mesh)
+    total = mesh.comm.allreduce(float(_volumes(vt.points, vt.tets).sum()), op=MPI.SUM)
+    exact = mesh.comm.allreduce(
+        dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ufl.dx(domain=mesh))), op=MPI.SUM
+    )
+    assert np.isclose(total, exact, rtol=1e-2)
+
+
+def test_virtual_conforming():
+    mesh = _cube(comm=MPI.COMM_SELF, perturb=True)
+    _, vt = _vt(mesh)
+    k = vt.keys[vt.tets]
+    tris = np.sort(np.concatenate([np.delete(k, j, axis=1) for j in range(4)]), axis=1)
+    _, counts = np.unique(tris, axis=0, return_counts=True)
+    assert set(counts.tolist()) <= {1, 2}
+    mesh.topology.create_connectivity(2, 3)
+    n_ext = len(dolfinx.mesh.exterior_facet_indices(mesh.topology))
+    assert (counts == 1).sum() == 4 * n_ext  # each boundary quad: 4 triangles (edge + centre)
+
+
+def test_virtual_extend_q1_exact():
+    mesh = _cube(comm=MPI.COMM_SELF, perturb=True)
+    V, vt = _vt(mesh)
+    u = dolfinx.fem.Function(V)
+    u.interpolate(lambda x: x[0] * x[1] * x[2] + x[0])
+    ext = vt.extend(u.x.array)
+    n = len(u.x.array)
+    assert np.array_equal(ext[:n], u.x.array)
+    # every virtual point is a corner of a virtual tet of its cell: evaluate u there
+    pts = np.arange(n, len(vt.points))
+    tet_of = np.full(len(vt.points), -1)
+    tet_of[vt.tets.ravel()] = np.repeat(np.arange(len(vt.tets)), 4)
+    cells = vt.cell[tet_of[pts]].astype(np.int32)
+    vals = u.eval(vt.points[pts], cells).ravel()
+    assert np.allclose(ext[pts], vals, rtol=0, atol=1e-12)
+
+
+def _gathered(mesh):
+    _, vt = _vt(mesh)
+    keys = gather(mesh.comm, vt.keys.astype(np.int64))
+    pts = gather(mesh.comm, vt.points).reshape(-1, 3)
+    keys, first = np.unique(keys, return_index=True)
+    return keys, pts[first]
+
+
+@pytest.mark.mpi
+def test_virtual_keys_partition_independent():
+    k, p = _gathered(_cube(perturb=True))
+    ks, ps = _gathered(_cube(comm=MPI.COMM_SELF, perturb=True))
+    assert np.array_equal(k, ks)
+    assert np.array_equal(p, ps)
+
+
+@pytest.mark.mpi
+def test_virtual_shared_points_identical():
+    """A key seen on several ranks has bit-identical coordinates and extended values on each."""
+    mesh = _cube(perturb=True)
+    V, vt = _vt(mesh)
+    u = dolfinx.fem.Function(V)
+    u.interpolate(lambda x: np.sin(3 * x[0]) + x[1] * x[2])
+    u.x.scatter_forward()
+    ext = vt.extend(u.x.array)
+    keys = gather(mesh.comm, vt.keys.astype(np.int64))
+    rows = gather(mesh.comm, np.column_stack([vt.points, ext])).reshape(-1, 4)
+    order = np.argsort(keys, kind="stable")
+    keys, rows = keys[order], rows[order]
+    same = keys[1:] == keys[:-1]
+    assert np.array_equal(rows[1:][same], rows[:-1][same])
+
+
+def test_virtual_extend_global_matches_local():
+    mesh = _cube(perturb=True)
+    V = _space(mesh)
+    canon = canonical_ids(V)
+    vt = virtual_tets(V, canon)
+    u = dolfinx.fem.Function(V)
+    u.interpolate(lambda x: np.cos(2 * x[2]) + x[0] * x[1])
+    u.x.scatter_forward()
+    n = V.dofmap.index_map.size_local
+    glob = np.empty(V.dofmap.index_map.size_global)
+    glob[gather(mesh.comm, canon[:n])] = gather(mesh.comm, u.x.array[:n])
+    eg = vt.extend_global(glob)
+    assert np.array_equal(eg[vt.keys], vt.extend(u.x.array))
+
+
+def test_virtual_identity_on_tets():
+    mesh = _cube(cell=dolfinx.mesh.CellType.tetrahedron)
+    V = _space(mesh)
+    canon = canonical_ids(V)
+    vt = virtual_tets(V, canon)
+    n_cells = mesh.topology.index_map(3).size_local
+    assert np.array_equal(vt.tets, V.dofmap.list[:n_cells])
+    assert np.array_equal(vt.keys, canon)
+    assert np.array_equal(vt.cell, np.arange(n_cells))
+    v = np.arange(len(canon), dtype=float)
+    assert vt.extend(v) is v
+    g = np.arange(V.dofmap.index_map.size_global, dtype=float)
+    assert vt.extend_global(g) is g
