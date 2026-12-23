@@ -220,3 +220,64 @@ def test_hex_isosurface_partition_independent(hex_biv, hex_biv_serial):
 
     for (p, t, f), (ps, ts, fs) in zip(run(hex_biv[0]), run(hex_biv_serial[0])):
         assert np.array_equal(p, ps) and np.array_equal(t, ts) and np.array_equal(f, fs)
+
+
+# --- point location and barycentric interpolation -------------------------------------------------
+
+
+def _linear(x):
+    return 2.0 * x[0] - x[1] + 3.0 * x[2] + 1.0
+
+
+def test_locate_linear_exact():
+    from cardiac_coordinates.apicobasal import _locate
+    from cardiac_coordinates.parallel import dof_coordinates
+
+    mesh = _cube(perturb=True)
+    V = _space(mesh)
+    rng = np.random.default_rng(3)
+    points = 0.05 + 0.9 * rng.random((200, 3))
+    mine, cell_dofs, w = _locate(V, points)
+    assert cell_dofs.shape == w.shape == (len(mine), 8)
+    assert np.allclose(w.sum(axis=1), 1.0, rtol=0, atol=1e-13)
+    f = _linear(dof_coordinates(V).T)
+    assert np.allclose((w * f[cell_dofs]).sum(axis=1), _linear(points[mine].T), atol=1e-12)
+    allmine = np.sort(gather(mesh.comm, mine))
+    assert np.array_equal(allmine, np.arange(len(points)))
+    # a point outside the mesh extrapolates linearly too
+    out = np.array([[1.02, 0.5, 0.5], [-0.03, 0.2, 0.9]])
+    mine, cell_dofs, w = _locate(V, out)
+    assert np.allclose((w * f[cell_dofs]).sum(axis=1), _linear(out[mine].T), atol=1e-12)
+
+
+@pytest.mark.mpi
+def test_locate_on_shared_face():
+    from cardiac_coordinates.apicobasal import _locate
+    from cardiac_coordinates.parallel import dof_coordinates
+
+    mesh = _cube(n=2)
+    V = _space(mesh)
+    points = np.array([[0.5, 0.3, 0.7], [0.5, 0.5, 0.5], [0.2, 0.5, 0.8]])
+    mine, cell_dofs, w = _locate(V, points)
+    x = dof_coordinates(V)
+    cen = gather(mesh.comm, x[cell_dofs].mean(axis=1)).reshape(-1, 3)
+    ids = gather(mesh.comm, mine)
+    cen = cen[np.argsort(ids)]
+    # the cell with the smallest centroid (x, then y, then z) among those containing the point
+    assert np.allclose(cen, [[0.25, 0.25, 0.75], [0.25, 0.25, 0.25], [0.25, 0.25, 0.75]])
+
+
+def test_bary_values_hex():
+    from cardiac_coordinates.cobivecox import _bary_values
+    from cardiac_coordinates.parallel import dof_coordinates, submesh
+
+    mesh = _cube(perturb=True)
+    n_cells = mesh.topology.index_map(3).size_local
+    mid = dolfinx.mesh.compute_midpoints(mesh, 3, np.arange(n_cells, dtype=np.int32))
+    sm = submesh(mesh, np.flatnonzero(mid[:, 0] < 0.5).astype(np.int32))
+    f = _linear(dof_coordinates(sm.V).T)
+    rng = np.random.default_rng(5)
+    pts = rng.random((150, 3)) * [0.45, 1.0, 1.0]  # inside the submesh
+    pts = np.concatenate([pts, [[0.6, 0.5, 0.5]]])  # outside: extrapolated
+    vals = _bary_values(sm, pts, [f])
+    assert np.allclose(vals[:, 0], _linear(pts.T), atol=1e-12)
