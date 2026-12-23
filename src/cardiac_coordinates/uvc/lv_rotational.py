@@ -54,7 +54,7 @@ import dolfinx
 import numpy as np
 
 from ..parallel import canonical_ids, dof_coordinates, exact_sum, gather, mean_edge_length
-from ..surfaces import vertex_to_dof
+from ..surfaces import facet_dofs, triangulate, vertex_to_dof
 from .inputs import LVBoundaries
 from .split import _owned_facets
 
@@ -114,14 +114,11 @@ class Anchor:
 def _facet_geometry(
     V: dolfinx.fem.FunctionSpace, facets: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For owned triangle ``facets``: their P1 dofs (m, 3), exact vertex coordinates (m, 3, 3)
-    and areas (m,). Local."""
-    mesh = V.mesh
-    fdim = mesh.topology.dim - 1
-    mesh.topology.create_connectivity(fdim, 0)
-    f2v = mesh.topology.connectivity(fdim, 0).array.reshape(-1, 3)
-    dofs = vertex_to_dof(V)[f2v[np.asarray(facets, dtype=np.int32)]].reshape(-1, 3)
-    x = dof_coordinates(V)[dofs]
+    """For owned ``facets``, as triangles (a quad is two, `surfaces.triangulate`): their P1 dofs
+    (m, 3), exact vertex coordinates (m, 3, 3) and areas (m,). Local."""
+    xd = dof_coordinates(V)
+    dofs = triangulate(facet_dofs(V, facets), xd)
+    x = xd[dofs]
     area = 0.5 * np.linalg.norm(np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0]), axis=1)
     return dofs, x, area
 

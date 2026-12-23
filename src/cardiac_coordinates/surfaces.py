@@ -1,4 +1,8 @@
-"""Boundary surfaces as triangle meshes gathered on every rank."""
+"""Boundary surfaces as triangle meshes gathered on every rank.
+
+On hexahedral meshes each quad facet is split into two triangles (`triangulate`) along the
+diagonal through its vertex with the smallest exact coordinates (x, then y, then z), so every
+rank and partition splits a quad alike."""
 
 from __future__ import annotations
 
@@ -10,7 +14,14 @@ import numpy as np
 
 from .parallel import dof_coordinates, gather, global_dofs
 
-__all__ = ["Surface", "boundary_surface", "facets_surface", "vertex_to_dof"]
+__all__ = [
+    "Surface",
+    "boundary_surface",
+    "facet_dofs",
+    "facets_surface",
+    "triangulate",
+    "vertex_to_dof",
+]
 
 
 @dataclass(frozen=True)
@@ -40,6 +51,34 @@ def vertex_to_dof(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
     return out
 
 
+def facet_dofs(V: dolfinx.fem.FunctionSpace, facets: np.ndarray) -> np.ndarray:
+    """(m, k) local P1 dofs of the given local ``facets`` in their reference vertex order: k = 3
+    (triangles) or 4 (quads, tensor order a, b, c, d: the cyclic order is a, b, d, c)."""
+    mesh = V.mesh
+    fdim = mesh.topology.dim - 1
+    mesh.topology.create_connectivity(fdim, 0)
+    k = 4 if mesh.topology.cell_type == dolfinx.mesh.CellType.hexahedron else 3
+    f2v = mesh.topology.connectivity(fdim, 0).array.reshape(-1, k)
+    return vertex_to_dof(V)[f2v[np.asarray(facets, dtype=np.int32)]].reshape(-1, k)
+
+
+def triangulate(rows: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Triangles (m', 3) of the facets ``rows`` (m, 3) or (m, 4) of point indices; ``x`` are the
+    points' exact coordinates. Triangles pass through. A quad (tensor order a, b, c, d) gives
+    two triangles along the diagonal through its point with the smallest coordinates (x, then y,
+    then z): a-d, as (a, b, d), (a, d, c), or b-c, as (a, b, c), (b, d, c)."""
+    rows = np.asarray(rows)
+    if rows.shape[1] == 3:
+        return rows
+    X = np.asarray(x)[rows]  # (m, 4, 3)
+    first = np.lexsort((X[:, :, 2], X[:, :, 1], X[:, :, 0]), axis=-1)[:, 0]
+    ad = (first == 0) | (first == 3)
+    a, b, c, d = rows.T
+    t1 = np.where(ad[:, None], np.stack([a, b, d], 1), np.stack([a, b, c], 1))
+    t2 = np.where(ad[:, None], np.stack([a, d, c], 1), np.stack([b, d, c], 1))
+    return np.stack([t1, t2], axis=1).reshape(-1, 3)
+
+
 def boundary_surface(
     V: dolfinx.fem.FunctionSpace, ffun: dolfinx.mesh.MeshTags, tags: Sequence[int]
 ) -> Surface:
@@ -59,19 +98,11 @@ def facets_surface(V: dolfinx.fem.FunctionSpace, facets: np.ndarray) -> Surface:
     repeat.
     """
     mesh = V.mesh
-    fdim = mesh.topology.dim - 1
-    mesh.topology.create_connectivity(fdim, 0)
-    facets = np.asarray(facets, dtype=np.int32)
-    f2v = mesh.topology.connectivity(fdim, 0)
-    if facets.size:
-        verts = np.vstack([f2v.links(f) for f in facets])
-    else:
-        verts = np.empty((0, 3), dtype=np.int32)
-    dofs = vertex_to_dof(V)[verts]
+    dofs = facet_dofs(V, facets)
     g = global_dofs(V)
     x = dof_coordinates(V)
 
-    tri_global = gather(mesh.comm, g[dofs].reshape(-1, 3).astype(np.int64))
+    tri_global = gather(mesh.comm, g[triangulate(dofs, x)].reshape(-1, 3).astype(np.int64))
     local = np.unique(dofs)
     pts_global = gather(mesh.comm, g[local].astype(np.int64))
     pts = gather(mesh.comm, x[local].reshape(-1, 3))

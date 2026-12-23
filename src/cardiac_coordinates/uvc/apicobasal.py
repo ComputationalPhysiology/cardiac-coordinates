@@ -71,7 +71,7 @@ from ..parallel import (
     num_dofs,
 )
 from ..solvers import laplace as _laplace
-from ..surfaces import vertex_to_dof
+from ..surfaces import facet_dofs, triangulate
 from . import geodesic
 from .inputs import LVBoundaries, UVCBoundaries, cobiveco_tags
 from .split import Split, _dirichlet_dofs, _facet_mask, _owned_facets
@@ -232,12 +232,7 @@ def _surface(V: dolfinx.fem.FunctionSpace, canon: np.ndarray) -> _Surface:
     mesh.topology.create_connectivity(fdim, 0)
     facets = dolfinx.mesh.exterior_facet_indices(mesh.topology)
     facets = facets[facets < mesh.topology.index_map(fdim).size_local]
-    f2v = mesh.topology.connectivity(fdim, 0)
-    v2d = vertex_to_dof(V)
-    if facets.size:
-        dofs = v2d[np.vstack([f2v.links(f) for f in facets])]
-    else:
-        dofs = np.empty((0, 3), dtype=np.int32)
+    dofs = triangulate(facet_dofs(V, facets), dof_coordinates(V))
     keys = gather(mesh.comm, np.sort(canon[dofs], axis=1).reshape(-1, 3))
     keys = keys[np.lexsort(keys.T[::-1])]
     local = np.unique(dofs)

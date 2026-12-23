@@ -55,3 +55,57 @@ def test_compute_rejects_prism():
     for fn in (cardiac_coordinates.compute, uvc.compute):
         with pytest.raises(ValueError, match="prism"):
             fn(mesh, ffun, {"LV_ENDO": [1], "RV_ENDO": [2], "EPI": [3], "BASE": [4]})
+
+
+# --- quad facets as triangles (Rule 2) ------------------------------------------------------------
+
+
+def test_triangulate_diagonal():
+    from cardiac_coordinates.surfaces import triangulate
+
+    # a quad in tensor order (a, b, c, d) = dofs (0, 1, 2, 3); cyclic a, b, d, c
+    x = np.array([[1.0, 0, 0], [0.0, 0, 0], [1.0, 1, 0], [0.0, 1, 0]])  # smallest at b (dof 1)
+    tri = triangulate(np.array([[0, 1, 2, 3]]), x)
+    assert sorted(map(sorted, tri.tolist())) == [[0, 1, 2], [1, 2, 3]]  # diagonal b-c
+    x = np.array([[0.0, 0, 0], [1.0, 0, 0], [0.0, 1, 0], [1.0, 1, 0]])  # smallest at a
+    tri = triangulate(np.array([[0, 1, 2, 3]]), x)
+    assert sorted(map(sorted, tri.tolist())) == [[0, 1, 3], [0, 2, 3]]  # diagonal a-d
+    tets = np.array([[4, 5, 6]])
+    assert np.array_equal(triangulate(tets, np.zeros((7, 3))), tets)
+
+
+def _epi(markers):
+    return int(markers["EPI"][0])
+
+
+def test_hex_boundary_surface_area(hex_biv):
+    from cardiac_coordinates.axes import triangle_areas
+    from cardiac_coordinates.surfaces import boundary_surface
+
+    mesh, ffun, markers = hex_biv
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    surf = boundary_surface(V, ffun, [_epi(markers)])
+    n_owned = mesh.topology.index_map(2).size_local
+    quads = ffun.find(_epi(markers))
+    nq = mesh.comm.allreduce(int((quads < n_owned).sum()), op=MPI.SUM)
+    assert surf.triangles.shape == (2 * nq, 3)
+    ds = ufl.Measure("ds", domain=mesh, subdomain_data=ffun)
+    exact = mesh.comm.allreduce(
+        dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ds(_epi(markers)))), op=MPI.SUM
+    )
+    assert np.isclose(triangle_areas(surf.points, surf.triangles).sum(), exact, rtol=1e-3)
+
+
+@pytest.mark.mpi
+def test_hex_surface_partition_independent(hex_biv, hex_biv_serial):
+    from cardiac_coordinates.surfaces import boundary_surface
+
+    def canonical(mesh, ffun, markers):
+        V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+        s = boundary_surface(V, ffun, [_epi(markers)])
+        # triangles by their exact corner coordinates (partition-independent), sorted
+        t = s.points[s.triangles]
+        t = np.sort(t.view([("", t.dtype)] * 3).reshape(t.shape[:2]), axis=1)
+        return np.sort(t.reshape(len(t), -1), axis=0)
+
+    assert np.array_equal(canonical(*hex_biv), canonical(*hex_biv_serial))
