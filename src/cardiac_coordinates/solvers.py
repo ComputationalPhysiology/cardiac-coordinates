@@ -287,10 +287,14 @@ def _trajectory_forms(
     mesh = V.mesh
     W = dolfinx.fem.functionspace(mesh, ("DG", 0))
     w = dolfinx.fem.Function(W)
-    if mesh.geometry.cmaps[0].degree == 1:
+    if (
+        mesh.geometry.cmaps[0].degree == 1
+        and mesh.topology.cell_type == dolfinx.mesh.CellType.tetrahedron
+    ):
         w.interpolate(dolfinx.fem.Expression(ufl.CellVolume(mesh), W.element.interpolation_points))
     else:
-        # curved cells: ufl.CellVolume is the affine (vertex) volume, with a warning; integrate
+        # curved cells: ufl.CellVolume is the affine (vertex) volume, with a warning; hexahedra:
+        # UFL has no CellVolume for non-affine cells; integrate
         vol = dolfinx.fem.assemble_vector(dolfinx.fem.form(ufl.TestFunction(W) * ufl.dx))
         w.x.array[:] = vol.array
         w.x.scatter_forward()  # ghost cells are not integrated locally

@@ -57,6 +57,7 @@ import dolfinx
 import numpy as np
 
 from ..bridges import VENTRICLE_VALVES, BridgePathError
+from ..cells import check_supported
 from ..parallel import canonical_ids, dof_coordinates, gather, owned_to_ghosts
 from .apicobasal import apex_point, lv_apex_point, z, z_lv
 from .bridges import (
@@ -269,8 +270,9 @@ def compute(
     Parameters
     ----------
     mesh
-        Tetrahedral mesh, of any geometry degree; any unit (tolerances are relative to the mean
-        edge length). The coordinates are P1 on its vertices.
+        Tetrahedral or hexahedral mesh, of any geometry degree; any unit (tolerances are
+        relative to the mean edge length). The coordinates are P1 (Q1 on hexahedra) on its
+        vertices.
     ffun
         Facet tags of the boundary surfaces.
     markers
@@ -363,6 +365,7 @@ def compute(
     """
     from .. import __version__
 
+    check_supported(mesh)
     if is_lv_only(markers, names):
         return _compute_lv(
             mesh,

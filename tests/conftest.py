@@ -513,7 +513,7 @@ def _xdist_lock(path):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
+def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv", cell_type=None):
     """The UKB mean shape (ED) meshed at ``char_length`` mm with cardiac-geometriesx and ukb-atlas,
     generated once and cached in the pytest cache (folder ``ukb_mean_ed_<char_length>``, or
     ``ukb_<geometry>_ed_<char_length>`` for another ``geometry`` such as ``"lv"``):
@@ -533,6 +533,8 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
     if comm.rank == 0:
         try:
             name = "mean" if geometry == "biv" else geometry
+            if cell_type is not None:
+                name = f"{name}_{cell_type}"
             outdir = str(request.config.cache.mkdir(f"ukb_{name}_ed_{char_length:g}"))
         except Exception:
             outdir = str(tmp_path_factory.mktemp("ukb_mean"))
@@ -542,6 +544,8 @@ def _ukb_mean_geometry(request, tmp_path_factory, char_length, geometry="biv"):
     )
     if geometry != "biv":
         kwargs["geometry"] = geometry
+    if cell_type is not None:
+        kwargs["cell_type"] = cell_type
     with _xdist_lock(outdir.rstrip(os.sep) + ".lock"):
         # rank 0 decides for all: ranks that disagree (one reading the cached mesh, one meshing
         # anew, as when another session is still writing it) wait in different collectives forever
@@ -798,3 +802,90 @@ def _geo1_uvc_inputs(comm, folder):
 def geo1_uvc(_geo1_folder_path):
     """geo1 for the ``@uvc`` comparison, see `_geo1_uvc_inputs`."""
     return _geo1_uvc_inputs(MPI.COMM_WORLD, _geo1_folder_path)
+
+
+# --- hexahedral meshes (cardiac-geometriesx >= 0.27, cell_type="hexahedron") --------------------
+
+
+def _hex_geo(tmp_path_factory, name, make):
+    comm = MPI.COMM_WORLD
+    outdir = comm.bcast(tmp_path_factory.mktemp(name) if comm.rank == 0 else None, root=0)
+    return make(outdir, comm), outdir
+
+
+def _serial(outdir, markers):
+    Geometry = import_or_skip("cardiac_geometries.geometry").Geometry
+    geo = Geometry.from_file(MPI.COMM_SELF, geometry_file(outdir))
+    return geo.mesh, geo.ffun, markers(geo)
+
+
+@pytest.fixture(scope="session")
+def _hex_biv_geo(tmp_path_factory):
+    cg = import_or_skip("cardiac_geometries.mesh")
+    return _hex_geo(
+        tmp_path_factory,
+        "hex_biv",
+        lambda d, comm: cg.biv_ellipsoid(
+            d, char_length=0.25, cell_type="hexahedron", create_fibers=False, comm=comm
+        ),
+    )
+
+
+@pytest.fixture(scope="session")
+def hex_biv(_hex_biv_geo):
+    """Hexahedral BiV ellipsoid (char_length 0.25): (mesh, ffun, markers) with LV_ENDO, RV_ENDO,
+    EPI, BASE."""
+    geo, _ = _hex_biv_geo
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def hex_biv_serial(_hex_biv_geo):
+    """The same mesh as `hex_biv`, whole on every rank (MPI.COMM_SELF)."""
+    return _serial(_hex_biv_geo[1], _facet_markers)
+
+
+@pytest.fixture(scope="session")
+def _hex_lv_geo(tmp_path_factory):
+    cg = import_or_skip("cardiac_geometries.mesh")
+    return _hex_geo(
+        tmp_path_factory,
+        "hex_lv",
+        lambda d, comm: cg.lv_ellipsoid(
+            d, psize_ref=3, cell_type="hexahedron", create_fibers=False, comm=comm
+        ),
+    )
+
+
+@pytest.fixture(scope="session")
+def hex_lv(_hex_lv_geo):
+    """Hexahedral LV ellipsoid (psize_ref 3): (mesh, ffun, markers) with ENDO, EPI, BASE."""
+    geo, _ = _hex_lv_geo
+    return geo.mesh, geo.ffun, _facet_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def hex_lv_serial(_hex_lv_geo):
+    return _serial(_hex_lv_geo[1], _facet_markers)
+
+
+def _ukb_markers(geo):
+    return {k: [int(v[0])] for k, v in geo.markers.items() if v[1] == 2}
+
+
+@pytest.fixture(scope="session")
+def _hex_ukb_geo(request, tmp_path_factory):
+    return _ukb_mean_geometry(request, tmp_path_factory, 5.0, cell_type="hexahedron")
+
+
+@pytest.fixture(scope="session")
+def hex_ukb(_hex_ukb_geo):
+    """The UKB mean shape (ED) with valves, hexahedral: (mesh, ffun, markers), markers
+    ``name -> [tag]``."""
+    geo, _ = _hex_ukb_geo
+    return geo.mesh, geo.ffun, _ukb_markers(geo)
+
+
+@pytest.fixture(scope="session")
+def hex_ukb_serial(_hex_ukb_geo):
+    return _serial(_hex_ukb_geo[1], _ukb_markers)
