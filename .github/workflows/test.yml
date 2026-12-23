@@ -18,6 +18,7 @@ jobs:
       matrix:
         container: [
           "ghcr.io/fenics/dolfinx/dolfinx:stable",
+          "ghcr.io/fenics/dolfinx/dolfinx:v0.11.0",
           "ghcr.io/fenics/dolfinx/dolfinx:nightly",
         ]
     steps:
@@ -29,7 +30,7 @@ jobs:
           HDF5_MPI=ON HDF5_PKGCONFIG_NAME="hdf5" python3 -m pip install h5py --no-build-isolation --no-binary=h5py
 
       - name: Install scifem
-        if: ${{ matrix.container == 'ghcr.io/fenics/dolfinx/dolfinx:stable' }}
+        if: ${{ matrix.container != 'ghcr.io/fenics/dolfinx/dolfinx:nightly' }}
         run: |
           python3 -m pip install --no-build-isolation scifem
 
