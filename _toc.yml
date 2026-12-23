@@ -19,6 +19,7 @@ parts:
     - file: docs/differences.md
     - file: docs/uvc.md
     - file: docs/regions.md
+    - file: docs/hexahedral.md
     - file: docs/reference.md
 
   - caption: API documentation

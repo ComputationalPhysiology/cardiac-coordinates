@@ -73,8 +73,9 @@ Where the paper and `@uvc` differ, and where this code differs from both, is lis
 
 ## Inputs
 
-`compute(mesh, ffun, markers, ...)` takes a tetrahedral mesh (P1 or higher geometry degree; the
-coordinates are P1 on the vertices; any unit, as tolerances are relative to the mean edge length),
+`compute(mesh, ffun, markers, ...)` takes a tetrahedral or hexahedral mesh
+([Hexahedral meshes](hexahedral.md); P1 or higher geometry degree; the coordinates are P1, Q1 on
+hexahedra, on the vertices; any unit, as tolerances are relative to the mean edge length),
 its facet tags and the markers `name -> (tag, dim)`:
 
 - `LV_ENDO`, `RV_ENDO` and `EPI` are required.

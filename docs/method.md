@@ -29,8 +29,9 @@ valve) and `ab` reaches 1.5; there is no separate field. `bridge` is this packag
 
 ## Variants and inputs
 
-The input is a tetrahedral dolfinx mesh with facet tags. The surfaces are `LV_ENDO`, `RV_ENDO`,
-`EPI` and `BASE` for **Cobiveco** (a flat base), and additionally the four valves `MV`, `AV`, `TV`
+The input is a tetrahedral or hexahedral ([Hexahedral meshes](hexahedral.md)) dolfinx mesh with
+facet tags. The surfaces are `LV_ENDO`, `RV_ENDO`, `EPI` and `BASE` for **Cobiveco** (a flat
+base), and additionally the four valves `MV`, `AV`, `TV`
 and `PV` for **CobivecoX**. CobivecoX runs when all four valves are marked; the variant can also be
 forced. For CobivecoX, `BASE` is the epicardial rim between the valves (the authors'
 `epi_base`) and is optional: meshes from the UK Biobank atlas have none, and `EPI` then covers the

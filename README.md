@@ -5,7 +5,7 @@ MATLAB code for Cobiveco (Schuler et al. 2021) and its extension to hearts with 
 CobivecoX (Pankewitz et al. 2024). It works on the input mesh as it is, without remeshing, and
 runs in parallel with MPI.
 
-From a tetrahedral mesh with tagged boundary surfaces, `compute` returns:
+From a tetrahedral or hexahedral mesh with tagged boundary surfaces, `compute` returns:
 
 - the coordinates `tv` (transventricular, 0 LV, 1 RV), `tm` (transmural), `ab` (apicobasal),
   `rt` (rotational), `rtSin` and `rtCos`, plus `bridge` for CobivecoX. These are P1 functions with
@@ -96,7 +96,7 @@ surface). The output opens in ParaView. See `cardiac-coordinates --help`.
 
 The documentation is at <https://computationalphysiology.github.io/cardiac-coordinates>. It covers
 the method, the differences from the authors' code and papers, the Universal Ventricular
-Coordinates, the regions, the comparison with the authors' results on their ten CobivecoX patients,
+Coordinates, the regions, hexahedral meshes, the comparison with the authors' results on their ten CobivecoX patients,
 and five demos: a flat-base BiV ellipsoid, a CobivecoX patient, the UK Biobank mean shape, UVC on
 the UK Biobank mean shape and LV-only UVC.
 
