@@ -23,6 +23,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from .axes import HeartAxes
+from .cells import is_hex
 from .markers import Boundaries
 from .parallel import (
     Submesh,
@@ -93,9 +94,7 @@ def _base_heavy_cells(V: dolfinx.fem.FunctionSpace, base: np.ndarray) -> np.ndar
     """Per local cell: more of its vertices in ``base`` (local dofs, owned and ghost) than a
     facet has: a hexahedron with two or three faces on the base (where the CobivecoX cut faces
     step around its corner), a tetrahedron with all four vertices there."""
-    mesh = V.mesh
-    facet = dolfinx.mesh.cell_entity_type(mesh.topology.cell_type, mesh.topology.dim - 1, 0)
-    per_facet = dolfinx.mesh.cell_num_vertices(facet)
+    per_facet = 4 if is_hex(V.mesh) else 3  # tetrahedra or hexahedra (cells.check_supported)
     on = np.zeros(num_dofs(V), dtype=bool)
     on[np.asarray(base, dtype=np.int32)] = True
     return on[V.dofmap.list].sum(axis=1) > per_facet
