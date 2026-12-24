@@ -9,7 +9,10 @@ jobs:
   reference:
     name: Compare with CobivecoX reference data
     runs-on: ubuntu-24.04
-    container: ghcr.io/fenics/dolfinx/dolfinx:stable
+    # pinned: the @uvc asset (test-data-v2) has no `points`, only `points_sha256` of the vertex
+    # order of DOLFINx 0.11 (it changed in 0.12); unpin once the asset is repacked with `points`
+    # (scripts/uvc_reference/README.md)
+    container: ghcr.io/fenics/dolfinx/dolfinx:v0.11.0
     env:
       DEB_PYTHON_INSTALL_LAYOUT: deb_system
 
