@@ -43,10 +43,10 @@ test = [
     "pytest",
     "pytest-cov",
     "pytest-xdist",
-    "cardiac-geometriesx>=0.23.1",
+    "cardiac-geometriesx>=0.27.0",
     "fenicsx-ldrb>=0.5.0",
     "pyvista",
-    "ukb-atlas>=2.2.1",
+    "ukb-atlas>=2.4.0",
     "pre-commit",
 ]
 docs = [
@@ -54,9 +54,9 @@ docs = [
     "jupytext",
     "jupyter",
     "pyvista[all]>=0.49.0",
-    "cardiac-geometriesx>=0.23.1",
+    "cardiac-geometriesx>=0.27.0",
     "fenicsx-ldrb>=0.5.0",
-    "ukb-atlas>=2.2.1",
+    "ukb-atlas>=2.4.0",
 ]
 dev = [
     "bump-my-version",

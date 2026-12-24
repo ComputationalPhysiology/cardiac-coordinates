@@ -21,15 +21,16 @@ def _setup(fixture, names={"lv_endo": "ENDO"}):
 
 def _facet_points(V, ffun, tag):
     """Coordinates of the vertices of the facets tagged ``tag``, gathered (every rank)."""
+    import dolfinx
+
     mesh = V.mesh
     fdim = mesh.topology.dim - 1
-    mesh.topology.create_connectivity(fdim, 0)
+    mesh.topology.create_connectivity(fdim, mesh.topology.dim)
     facets = ffun.find(tag)
     facets = facets[facets < mesh.topology.index_map(fdim).size_local]
-    verts = np.unique(
-        np.concatenate([mesh.topology.connectivity(fdim, 0).links(f) for f in facets])
-    )
-    return np.unique(gather(mesh.comm, mesh.geometry.x[verts]), axis=0)
+    # geometry nodes, not topology vertices: the two numberings differ in parallel
+    nodes = np.unique(dolfinx.mesh.entities_to_geometry(mesh, fdim, facets))
+    return np.unique(gather(mesh.comm, mesh.geometry.x[nodes]), axis=0)
 
 
 @pytest.mark.mpi

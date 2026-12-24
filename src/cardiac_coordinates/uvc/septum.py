@@ -42,6 +42,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import breadth_first_order
 from scipy.spatial import cKDTree
 
+from ..cells import is_hex
 from ..parallel import TIE_RTOL, canonical_ids, dof_coordinates, gather, nearest
 from ..surfaces import vertex_to_dof
 from .inputs import UVCBoundaries, cobiveco_tags
@@ -65,10 +66,11 @@ MAX_AREA_FRACTION = 0.70
 class _Surface:
     """Owned facets of some tags, and the same facets gathered in canonical order.
 
-    ``local``: this rank's owned facets (local indices); ``keys`` (m, 3): canonical vertex ids of
-    every facet of all ranks, each row sorted, the rows sorted; ``points`` (m, 3, 3): the vertex
-    coordinates in the order of ``keys``; ``inside`` (m, 3): the facet's cell vertex opposite to
-    it; ``mine``: the row of ``keys`` of each of ``local``.
+    ``local``: this rank's owned facets (local indices); ``keys`` (m, k): canonical vertex ids of
+    every facet of all ranks, each row sorted (k = 3) or a quad in canonical cyclic form (k = 4,
+    hexahedra), the rows sorted; ``points`` (m, k, 3): the vertex coordinates in the order of
+    ``keys``; ``inside`` (m, 3): the facet's cell vertex opposite to it (hexahedra: the mean of the
+    opposite face); ``mine``: the row of ``keys`` of each of ``local``.
     """
 
     local: np.ndarray
@@ -99,20 +101,32 @@ def _gather_surface(
     v2d = vertex_to_dof(V)
     x = dof_coordinates(V)
     n = facets.size
-    keys = np.empty((n, 3), dtype=np.int64)
-    pts = np.empty((n, 3, 3))
+    k = 4 if is_hex(mesh) else 3
+    keys = np.empty((n, k), dtype=np.int64)
+    pts = np.empty((n, k, 3))
     inside = np.empty((n, 3))
     for i, f in enumerate(facets):
         dofs = v2d[f2v.links(f)]
-        o = np.argsort(canon[dofs])
+        if k == 3:
+            o = np.argsort(canon[dofs])
+        else:  # a quad (tensor order) in canonical cyclic form: smallest id first, then the
+            # smaller of its two neighbours (`rotational._canonical_quads`)
+            cyc = dofs[[0, 1, 3, 2]]
+            r = int(np.argmin(canon[cyc]))
+            o4 = (r + np.arange(4)) % 4
+            if canon[cyc[o4[1]]] > canon[cyc[o4[3]]]:
+                o4 = o4[[0, 3, 2, 1]]
+            o = np.array([0, 1, 3, 2])[o4]
         keys[i] = canon[dofs][o]
         pts[i] = x[dofs][o]
         cell = f2c.links(f)[0]  # a boundary facet has one cell
         opp = np.setdiff1d(v2d[c2v.links(cell)], dofs)
-        inside[i] = x[opp[0]]
+        # tetrahedra: the opposite vertex; hexahedra: the mean of the opposite face (sorted ids)
+        opp = opp[np.argsort(canon[opp])]
+        inside[i] = x[opp].sum(axis=0) / len(opp) if k == 4 else x[opp[0]]
     comm = mesh.comm
-    all_keys = gather(comm, keys.reshape(-1, 3))
-    all_pts = gather(comm, pts.reshape(-1, 3, 3))
+    all_keys = gather(comm, keys.reshape(-1, k))
+    all_pts = gather(comm, pts.reshape(-1, k, 3))
     all_inside = gather(comm, inside.reshape(-1, 3))
     offset = int(np.sum(comm.allgather(n)[: comm.rank]))
     order = np.lexsort(all_keys.T[::-1])
@@ -128,9 +142,13 @@ def _gather_surface(
 
 
 def _normals_areas(s: _Surface) -> tuple[np.ndarray, np.ndarray]:
-    """Unit normals pointing out of the tissue (away from the opposite cell vertex), and areas."""
+    """Unit normals pointing out of the tissue (away from the opposite cell vertex), and areas.
+    A quad (cyclic order) has the vector area of its diagonals, half their cross product."""
     p = s.points
-    c = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    if p.shape[1] == 4:
+        c = np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1])
+    else:
+        c = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
     norm = np.linalg.norm(c, axis=1)
     sign = np.where(np.einsum("ij,ij->i", c, p[:, 0] - s.inside) < 0.0, -1.0, 1.0)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -140,9 +158,12 @@ def _normals_areas(s: _Surface) -> tuple[np.ndarray, np.ndarray]:
 
 def _edge_neighbours(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Pairs (i, j), i < j, of facets that share an edge (all pairs at a non-manifold edge)."""
-    m = keys.shape[0]
-    edges = np.concatenate([keys[:, [0, 1]], keys[:, [0, 2]], keys[:, [1, 2]]])
-    owner = np.tile(np.arange(m), 3)
+    m, k = keys.shape
+    if k == 4:  # quads in cyclic order: their sides
+        edges = np.sort(np.concatenate([keys[:, [j, (j + 1) % 4]] for j in range(4)]), axis=1)
+    else:
+        edges = np.concatenate([keys[:, [0, 1]], keys[:, [0, 2]], keys[:, [1, 2]]])
+    owner = np.tile(np.arange(m), k)
     o = np.lexsort((owner, edges[:, 1], edges[:, 0]))
     edges, owner = edges[o], owner[o]
     same = np.all(edges[1:] == edges[:-1], axis=1)

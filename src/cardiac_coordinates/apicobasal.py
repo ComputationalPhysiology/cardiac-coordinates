@@ -49,13 +49,13 @@ import dolfinx
 import numpy as np
 import scipy.sparse
 import ufl
-from scipy.interpolate import make_smoothing_spline
 from scipy.linalg import solve_banded
 from scipy.optimize import brentq
 from scipy.spatial import cKDTree
 
 from . import linalg
 from .axes import HeartAxes
+from .cells import is_hex
 from .contours import connected_components, isolines, isosurface, merge
 from .markers import Boundaries
 from .parallel import (
@@ -71,6 +71,7 @@ from .rotational import Rotational
 from .solvers import SolveError, retry_petsc_options, solve_with_retry
 from .transmural import Transmural
 from .transventricular import boundary_dofs
+from .virtual import VirtualTets, virtual_tets
 
 if linalg.HAS_PETSC:
     from petsc4py import PETSc
@@ -112,6 +113,9 @@ SECANT_MAXIT = 300  #: secant.m default
 BARY_TOL = 1e-10  #: a point is in a cell when all its barycentric coordinates are >= -BARY_TOL
 _counter = itertools.count()
 TIE_TOL = 1e-6  #: abLaplace values closer than this are sorted by coordinates (see `_order`)
+LOOP_MIN_RANGE = (
+    0.05  #: a closed contour line spanning less abLaplace stays whole (see `_loop_branches`)
+)
 
 
 def tm_values() -> np.ndarray:
@@ -174,17 +178,18 @@ def _contour_surfaces(V, tm, values_global, ids):
     order and each is interpolated from the same end), and the points are computed from the exact
     coordinates. ``values_global`` is indexed by canonical id (`_global_values`).
     """
-    mesh = V.mesh
-    comm = mesh.comm
-    n_cells = mesh.topology.index_map(mesh.topology.dim).size_local
-    x = dof_coordinates(V)
-    tets = V.dofmap.list[:n_cells]
+    comm = V.mesh.comm
+    # tetrahedra as they are; hexahedra as their 24 virtual tets (`virtual`), the fields extended
+    # to the face and cell centres by corner means
+    vt = virtual_tets(V, ids)
+    values = vt.extend(tm.x.array[: num_dofs(V)])
+    vg = vt.extend_global(values_global)
     out = []
     for level in tm_values():
-        piece = isosurface(x, tets, tm.x.array[: num_dofs(V)], float(level), keys=ids)
+        piece = isosurface(vt.points, vt.tets, values, float(level), keys=vt.keys)
         cs = merge(comm.allgather(piece))
         t = cs.t[:, None]
-        fields = (1 - t) * values_global[cs.edges[:, 0]] + t * values_global[cs.edges[:, 1]]
+        fields = (1 - t) * vg[cs.edges[:, 0]] + t * vg[cs.edges[:, 1]]
         out.append((cs.points, _canonical_triangles(cs.triangles), fields))
     return out
 
@@ -208,6 +213,47 @@ def _runs(keep: np.ndarray, closed: bool) -> list[np.ndarray]:
         if len(part) >= 2:
             runs.append(idx[part])
     return runs
+
+
+def _loop_branches(ab_laplace: np.ndarray, whole: bool) -> list[np.ndarray]:
+    """Indices of the branches of a closed contour line between its lowest and highest abLaplace
+    (each with at least two points). ``whole``: the loop itself (cyclic, cut at both); otherwise a
+    run of a loop already cut at the apex, cut at its highest point.
+
+    Not in MATLAB. A loop that turns below the base (an rtSin or rtCos value near its extremum
+    there) would otherwise become one line whose points, sorted by abLaplace, alternate between
+    the two branches; its smoothing spline through near-coincident knots is ill-posed. A line
+    spanning at most `LOOP_MIN_RANGE` of abLaplace (a fragment, e.g. along the base) stays whole:
+    there the highest and lowest points are a matter of round-off, that is of the partition.
+    """
+    v = np.asarray(ab_laplace, dtype=float)
+    n = len(v)
+    idx = np.arange(n)
+    if np.ptp(v) <= LOOP_MIN_RANGE:  # a fragment (e.g. on the base): no branches
+        return [idx]
+    if whole:
+        idx = np.roll(idx, -_extremum(-v, cyclic=True))
+        k = _extremum(v[idx], cyclic=False)
+        parts = [idx[: k + 1], np.append(idx[k:], idx[0])]
+    else:
+        k = _extremum(v, cyclic=False)
+        parts = [idx[: k + 1], idx[k:]]
+    return [p for p in parts if len(p) >= 2]
+
+
+def _extremum(v: np.ndarray, cyclic: bool) -> int:
+    """Index of the maximum of ``v``, as the middle of the stretch of consecutive points around it
+    within `TIE_TOL` of it (wrapping around when ``cyclic``): a loop along the base has abLaplace
+    1 up to round-off over many points, and the highest of them depends on the partition."""
+    n = len(v)
+    k = int(np.argmax(v))
+    near = v >= v[k] - TIE_TOL
+    lo = hi = 0  # the stretch is k - lo .. k + hi
+    while lo < n - 1 and (cyclic or k - lo - 1 >= 0) and near[(k - lo - 1) % n]:
+        lo += 1
+    while lo + hi < n - 1 and (cyclic or k + hi + 1 < n) and near[(k + hi + 1) % n]:
+        hi += 1
+    return int((k + (hi - lo) // 2) % n)
 
 
 def _order(values: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -265,7 +311,11 @@ def contour_curves(
                     dist = np.linalg.norm(line[:, :3] - apex_points[reg], axis=1)
                     keep = dist > APEX_RADIUS * h
                     for run in _runs(keep, closed):
-                        pieces.append((line[run, :3], line[run, 3], reg))
+                        if not closed:
+                            pieces.append((line[run, :3], line[run, 3], reg))
+                            continue
+                        for part in _loop_branches(line[run, 3], whole=len(run) == len(line)):
+                            pieces.append((line[run[part], :3], line[run[part], 3], reg))
     apex_arr = np.asarray(apex_points).reshape(-1, 3)
     if not pieces:
         raise ValueError("no apicobasal contour lines (tm isosurfaces or rtSin/rtCos lines empty)")
@@ -299,8 +349,8 @@ def smooth_curve(
     base end) and the curve length. As MATLAB: points closer than ``DUPLICATE_TOL * h`` to the
     next one are removed, the apex has weight 100, and the spline error
     ``sum w |P - s(d)|^2`` equals ``numel(d) * spline_misfit^2`` (``spaps`` tolerance). The
-    smoothing parameter of `scipy.interpolate.make_smoothing_spline` is found by root finding;
-    lengths are normalised by the curve length first, so the result is scale-free.
+    smoothing parameter of the cubic smoothing spline (`_smoothing_spline`) is found by root
+    finding; lengths are normalised by the curve length first, so the result is scale-free.
     """
     P = np.vstack([np.reshape(apex, (1, 3)), points])
     d = np.linalg.norm(np.diff(P, axis=0), axis=1)
@@ -314,7 +364,7 @@ def smooth_curve(
     x = d / scale
     y = (P - P[0]) / scale
     s_eval = np.linspace(0.0, 1.0, NUM_CL_POINTS)
-    if len(x) < 5:  # make_smoothing_spline needs five points; interpolate linearly
+    if len(x) < 5:  # too few points for a smoothing spline: linear
         Q = np.column_stack([np.interp(s_eval, x, y[:, k]) for k in range(3)])
     else:
         w = np.ones(len(x))
@@ -326,15 +376,12 @@ def smooth_curve(
     return Q, dd / dd[-1], float(dd[-1])
 
 
-def spline_error(x: np.ndarray, y: np.ndarray, w: np.ndarray, lam: float) -> float:
-    """``sum w |y - s(x)|^2`` of the cubic smoothing spline ``s`` minimising
-    ``sum w |y - s(x)|^2 + lam * int |s''|^2`` (the objective of `make_smoothing_spline`).
-
-    Reinsch's algorithm (Green and Silverman 1994, sec. 2.3.3): with the second derivatives
-    ``gamma`` at the interior knots, ``(R + lam Q' W^-1 Q) gamma = Q' y`` (a banded system) and
-    ``y - s(x) = lam W^-1 Q gamma``. Used for the root finding on ``lam``; `make_smoothing_spline`
-    builds the final spline.
-    """
+def _reinsch(
+    x: np.ndarray, y: np.ndarray, w: np.ndarray, lam: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Second derivatives ``gamma`` at the interior knots and ``W^-1 Q gamma`` of the cubic
+    smoothing spline (Reinsch's algorithm, Green and Silverman 1994, sec. 2.3.3):
+    ``(R + lam Q' W^-1 Q) gamma = Q' y`` (a banded system); ``y - s(x) = lam W^-1 Q gamma``."""
     hh = np.diff(x)
     a, c = 1.0 / hh[:-1], 1.0 / hh[1:]  # column j of Q: a at row j, -(a+c) at j+1, c at j+2
     b = -(a + c)
@@ -355,18 +402,59 @@ def spline_error(x: np.ndarray, y: np.ndarray, w: np.ndarray, lam: float) -> flo
     qg[:-2] += a[:, None] * gamma
     qg[1:-1] += b[:, None] * gamma
     qg[2:] += c[:, None] * gamma
-    return float(lam * lam * np.sum(wi[:, None] * qg * qg))
+    return gamma, wi[:, None] * qg
+
+
+def spline_error(x: np.ndarray, y: np.ndarray, w: np.ndarray, lam: float) -> float:
+    """``sum w |y - s(x)|^2`` of the cubic smoothing spline ``s`` minimising
+    ``sum w |y - s(x)|^2 + lam * int |s''|^2`` (the objective of `make_smoothing_spline`), from
+    `_reinsch`. Used for the root finding on ``lam``."""
+    _, r = _reinsch(x, y, w, lam)
+    return float(lam * lam * np.sum(w[:, None] * r * r))
+
+
+def _smoothing_spline(x: np.ndarray, y: np.ndarray, w: np.ndarray, lam: float):
+    """The cubic smoothing spline of `spline_error` as a callable on [x[0], x[-1]]: the natural
+    cubic spline through the fitted values ``y - lam W^-1 Q gamma`` with second derivatives
+    ``gamma`` (0 at the ends). The same minimiser as `make_smoothing_spline`, which loses
+    accuracy when knots cluster (down to 1e-6 apart on the contour lines of hexahedral meshes):
+    there its result depends on round-off in the data, that is on the partition."""
+    gamma, r = _reinsch(x, y, w, lam)
+    g = y - lam * r
+    G = np.vstack([np.zeros((1, y.shape[1])), gamma, np.zeros((1, y.shape[1]))])
+
+    def evaluate(s):
+        s = np.asarray(s, dtype=float)
+        j = np.clip(np.searchsorted(x, s, side="right") - 1, 0, len(x) - 2)
+        h = x[j + 1] - x[j]
+        t = ((s - x[j]) / h)[:, None]
+        # Green and Silverman (2.4), in the local coordinate t of the interval
+        return (
+            (1 - t) * g[j]
+            + t * g[j + 1]
+            - (t * (1 - t) * (h * h / 6.0)[:, None]) * ((2 - t) * G[j] + (1 + t) * G[j + 1])
+        )
+
+    return evaluate
 
 
 def _spaps(x: np.ndarray, y: np.ndarray, w: np.ndarray, tol: float):
     """Cubic smoothing spline with error ``sum w |y - s(x)|^2 = tol`` (``spaps``), or the
-    limiting straight line when even that has a smaller error."""
+    limiting straight line when even that has a smaller error.
+
+    The line is the weighted least-squares fit, computed directly: the spline at a large lam is
+    ill-conditioned when the knots cluster (an apex point and a tight group of points far from
+    it), and its result there depends on round-off in the data (the partition)."""
+    sw = np.sqrt(w)[:, None]
+    coef = np.linalg.lstsq(np.vander(x, 2) * sw, y * sw, rcond=None)[0]
+    if tol > 0 and float(np.sum(w[:, None] * (y - np.vander(x, 2) @ coef) ** 2)) <= tol:
+        return lambda s: np.vander(np.asarray(s, dtype=float), 2) @ coef
 
     def f(log_lam):
         return np.log(max(spline_error(x, y, w, 10.0**log_lam), 1e-300) / tol)
 
     def spline(log_lam):
-        return make_smoothing_spline(x, y, w=w, lam=10.0**log_lam)
+        return _smoothing_spline(x, y, w, 10.0**log_lam)
 
     lo, hi = -14.0, 8.0
     if tol <= 0:
@@ -444,12 +532,15 @@ def secant(
 
 
 def _sorted_cells(x: np.ndarray, cell_dofs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Partition-independent form of tetrahedra: their (k, 4) dofs sorted by the coordinates
-    ``x`` (x, then y, then z) and their (k, 3) centroids, summed in that order."""
-    X = x[cell_dofs]  # (k, 4, 3)
+    """Partition-independent form of cells: their (k, w) dofs sorted by the coordinates ``x`` (x,
+    then y, then z) and their (k, 3) centroids, summed in that order (pairwise)."""
+    X = x[cell_dofs]  # (k, w, 3), w = 4 (tetrahedra) or 8 (hexahedra)
     o = np.lexsort((X[:, :, 2], X[:, :, 1], X[:, :, 0]), axis=-1)
     Xs = np.take_along_axis(X, o[:, :, None], axis=1)
-    mid = ((Xs[:, 0] + Xs[:, 1]) + (Xs[:, 2] + Xs[:, 3])) / 4.0
+    mid = (Xs[:, 0] + Xs[:, 1]) + (Xs[:, 2] + Xs[:, 3])
+    if X.shape[1] == 8:
+        mid = mid + ((Xs[:, 4] + Xs[:, 5]) + (Xs[:, 6] + Xs[:, 7]))
+    mid = mid / float(X.shape[1])
     return np.take_along_axis(cell_dofs, o, axis=1), mid
 
 
@@ -499,6 +590,8 @@ def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
     owned = np.arange(n_cells, dtype=np.int32)
     npts = len(points)
     x = dof_coordinates(V)
+    width = V.dofmap.list.shape[1]
+    vt = virtual_tets(V, canonical_ids(V)) if is_hex(mesh) else None  # collective
     cell = np.full(npts, -1, dtype=np.int64)
     dist = np.full(npts, np.inf)  # 0 for a containing cell, else the distance to the centroid
     centre = np.full((npts, 3), np.inf)
@@ -510,7 +603,10 @@ def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
         cand = dolfinx.geometry.compute_collisions_points(tree, points)
         pid = np.repeat(np.arange(npts), np.diff(cand.offsets))
         cid = cand.array.astype(np.int32)
-        inside = _barycentric(x, cds[cid], points[pid]).min(axis=1) >= -BARY_TOL
+        if vt is None:
+            inside = _barycentric(x, cds[cid], points[pid]).min(axis=1) >= -BARY_TOL
+        else:  # in one of the hexahedron's virtual tets
+            inside = _hex_weights(vt, cid, points[pid], cds[cid])[0] >= -BARY_TOL
         pid, cid = pid[inside], cid[inside]
         c = mid[cid]
         srt = np.lexsort((c[:, 2], c[:, 1], c[:, 0], pid))  # per point the smallest centroid
@@ -532,7 +628,9 @@ def _locate(V: dolfinx.fem.FunctionSpace, points: np.ndarray):
     comm.Allreduce(rank_of, owner, op=MPI.MIN)  # coincident cells (not in a conforming mesh)
 
     mine = np.flatnonzero(owner == comm.rank)
-    cell_dofs = cds[cell[mine]] if n_cells else np.zeros((0, 4), dtype=np.int32)
+    cell_dofs = cds[cell[mine]] if n_cells else np.zeros((0, width), dtype=np.int32)
+    if vt is not None:
+        return mine, cell_dofs, _hex_weights(vt, cell[mine], points[mine], cell_dofs)[1]
     return mine, cell_dofs, _barycentric(x, cell_dofs, points[mine])
 
 
@@ -552,6 +650,55 @@ def solve_3x3(T: np.ndarray, b: np.ndarray) -> np.ndarray:
     return out
 
 
+def _hex_weights(
+    vt: VirtualTets,
+    cells: np.ndarray,
+    points: np.ndarray,
+    cell_dofs: np.ndarray,
+    tol: float = BARY_TOL,
+    chunk: int = 4096,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Points in the virtual tets of hexahedra: for each (cell, point) pair, the score (the
+    largest, over the cell's 24 virtual tets, of the smallest barycentric coordinate: >= -tol
+    means inside) and the (q, 8) weights at ``cell_dofs`` (the cell's dofs, in any order).
+
+    The weights come from the virtual tet with the best score when the point is inside, else
+    from the virtual tet whose centroid is nearest (extrapolating); a centre's weight is split
+    equally over its corners (its value is their mean). Each tet's vertices are taken in the
+    order of their keys, so the result does not depend on the partition."""
+    cells = np.asarray(cells, dtype=np.int64)
+    q = len(cells)
+    score = np.empty(q)
+    weights = np.zeros((q, 8))
+    for s in range(0, q, chunk):
+        c, p, cd = cells[s : s + chunk], points[s : s + chunk], cell_dofs[s : s + chunk]
+        m = len(c)
+        r = np.arange(m)
+        tv = vt.tets[c[:, None] * 24 + np.arange(24)]  # (m, 24, 4): vt.cell is repeat(.., 24)
+        tv = np.take_along_axis(tv, np.argsort(vt.keys[tv], axis=-1), axis=-1)
+        X = vt.points[tv]  # (m, 24, 4, 3)
+        T = np.swapaxes(X[:, :, 1:] - X[:, :, :1], -1, -2)
+        lam = solve_3x3(T, (p[:, None, :] - X[:, :, 0])[..., None])[..., 0]
+        bary = np.concatenate([1.0 - lam.sum(axis=-1, keepdims=True), lam], axis=-1)
+        low = bary.min(axis=-1)  # (m, 24)
+        best = low.argmax(axis=1)
+        score[s : s + m] = low[r, best]
+        cen = X.mean(axis=2)
+        near = ((cen - p[:, None]) ** 2).sum(axis=-1).argmin(axis=1)
+        pick = np.where(low[r, best] >= -tol, best, near)
+        b, v = bary[r, pick], tv[r, pick]  # (m, 4) weights at points
+        # each tet point as dofs (m, 4, 8): a vertex itself, a centre its corners
+        virt = v >= vt.n_dofs
+        E = np.full((m, 4, 8), -1, dtype=np.int64)
+        E[:, :, 0] = np.where(virt, -1, v)
+        E[virt] = vt.corners[v[virt] - vt.n_dofs]
+        cnt = (E >= 0).sum(axis=-1)
+        bw = np.where(E >= 0, (b / cnt)[..., None], 0.0)
+        match = E[:, :, :, None] == np.asarray(cd)[:, None, None, :]
+        weights[s : s + m] = np.einsum("mke,mkej->mj", bw, match)
+    return score, weights
+
+
 def _barycentric(x: np.ndarray, cell_dofs: np.ndarray, points: np.ndarray) -> np.ndarray:
     """(k, 4) barycentric coordinates of ``points`` in the tetrahedra ``x[cell_dofs]``."""
     X = x[cell_dofs]  # (k, 4, 3)
@@ -565,8 +712,9 @@ def _point_matrix(V, cell_dofs, bary, n_rows_local):
     barycentric coordinates ``bary[i]`` at the local dofs ``cell_dofs[i]``."""
     comm = V.mesh.comm
     im = V.dofmap.index_map
+    w = V.dofmap.list.shape[1]
     cols = global_dofs(V)[cell_dofs].astype(PETSc.IntType)
-    indptr = np.arange(0, 4 * n_rows_local + 1, 4, dtype=PETSc.IntType)
+    indptr = np.arange(0, w * n_rows_local + 1, w, dtype=PETSc.IntType)
     M = PETSc.Mat().createAIJ(
         size=((n_rows_local, PETSc.DETERMINE), (im.size_local, im.size_global)),
         csr=(indptr, cols.ravel(), bary.ravel().astype(PETSc.ScalarType)),
@@ -779,8 +927,9 @@ def _extrapolate_scipy(
     n = im.size_local
     gdofs = global_dofs(V)
     mine, cell_dofs, bary = _locate(V, points)
+    w = V.dofmap.list.shape[1]
     rows = comm.gather(
-        (np.asarray(mine), gdofs[cell_dofs].reshape(-1, 4), np.asarray(bary).reshape(-1, 4)), root=0
+        (np.asarray(mine), gdofs[cell_dofs].reshape(-1, w), np.asarray(bary).reshape(-1, w)), root=0
     )
     owned_base = base_dofs[base_dofs < n]
     base = linalg.gather_owned(comm, gdofs[owned_base])
@@ -809,7 +958,7 @@ def _extrapolate_scipy(
         pid, cols, bc = pid[order], cols[order], bc[order]
         N = im.size_global
         M = scipy.sparse.csr_matrix(
-            (bc.ravel(), (np.repeat(np.arange(len(pid)), 4), cols.ravel())), shape=(len(pid), N)
+            (bc.ravel(), (np.repeat(np.arange(len(pid)), w), cols.ravel())), shape=(len(pid), N)
         )
         ab_cl = np.asarray(values, dtype=float)[pid]
         B = (Kg @ scipy.sparse.diags(1.0 / mg**2) @ Kg).tocsc()

@@ -53,8 +53,9 @@ from mpi4py import MPI
 import dolfinx
 import numpy as np
 
+from ..cells import is_hex
 from ..parallel import canonical_ids, dof_coordinates, exact_sum, gather, mean_edge_length
-from ..surfaces import vertex_to_dof
+from ..surfaces import facet_dofs, triangulate, vertex_to_dof
 from .inputs import LVBoundaries
 from .split import _owned_facets
 
@@ -65,6 +66,7 @@ __all__ = [
     "MIN_LEVELS",
     "N_LEVELS",
     "ON_AXIS",
+    "ON_AXIS_RESULTANT",
     "Anchor",
     "Centreline",
     "centreline",
@@ -85,6 +87,11 @@ MIN_LEVELS = 3
 MAX_GAP_DEG = 60.0
 #: on the axis or the centreline: within this many mean edge lengths
 ON_AXIS = 1e-6
+#: on hexahedra, an on-axis vertex whose neighbours' unit vectors e^{iφ} sum to less than this
+#: times their number (neighbours all around the axis, a structured apex; the mean would be
+#: round-off) takes the φ of its lowest-id neighbour. A resultant just above it still takes the
+#: mean, which can be ill-conditioned; φ at the apex is not defined either way.
+ON_AXIS_RESULTANT = 1e-6
 #: a ventricle z overshoots 1 by round-off (about 1e-10); a vertex with z above 1 + this is on a
 #: valve bridge
 Z_BRIDGE_TOL = 1e-8
@@ -114,14 +121,11 @@ class Anchor:
 def _facet_geometry(
     V: dolfinx.fem.FunctionSpace, facets: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For owned triangle ``facets``: their P1 dofs (m, 3), exact vertex coordinates (m, 3, 3)
-    and areas (m,). Local."""
-    mesh = V.mesh
-    fdim = mesh.topology.dim - 1
-    mesh.topology.create_connectivity(fdim, 0)
-    f2v = mesh.topology.connectivity(fdim, 0).array.reshape(-1, 3)
-    dofs = vertex_to_dof(V)[f2v[np.asarray(facets, dtype=np.int32)]].reshape(-1, 3)
-    x = dof_coordinates(V)[dofs]
+    """For owned ``facets``, as triangles (a quad is two, `surfaces.triangulate`): their P1 dofs
+    (m, 3), exact vertex coordinates (m, 3, 3) and areas (m,). Local."""
+    xd = dof_coordinates(V)
+    dofs = triangulate(facet_dofs(V, facets), xd)
+    x = xd[dofs]
     area = 0.5 * np.linalg.norm(np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0]), axis=1)
     return dofs, x, area
 
@@ -394,7 +398,9 @@ def _plain_angle(
 
 def _on_axis_means(V: dolfinx.fem.FunctionSpace, phi: np.ndarray, on: np.ndarray) -> np.ndarray:
     """φ at the ``on`` vertices replaced by the circular mean over their edge neighbours that are
-    not ``on`` (0 without any): each owned edge once, gathered and summed in canonical order.
+    not ``on`` (0 without any): each owned edge once, gathered and summed in canonical order. On
+    hexahedra a mean without direction (`ON_AXIS_RESULTANT`) takes the neighbour of lowest
+    canonical id (tetrahedra keep the plain mean, unchanged).
     Collective."""
     mesh = V.mesh
     mesh.topology.create_entities(1)
@@ -409,9 +415,17 @@ def _on_axis_means(V: dolfinx.fem.FunctionSpace, phi: np.ndarray, on: np.ndarray
     allrows = gather(mesh.comm, np.vstack(rows))
     allrows = allrows[np.lexsort((allrows[:, 1], allrows[:, 0]))]
     mean: dict[int, float] = {}
+    hexa = is_hex(mesh)
     for v in np.unique(allrows[:, 0]):
-        p = allrows[allrows[:, 0] == v, 2]
-        mean[int(v)] = math.atan2(math.fsum(np.sin(p)), math.fsum(np.cos(p)))
+        rows_v = allrows[allrows[:, 0] == v]
+        p = rows_v[:, 2]
+        s, c = math.fsum(np.sin(p)), math.fsum(np.cos(p))
+        if hexa and math.hypot(s, c) < ON_AXIS_RESULTANT * len(p):
+            # neighbours all around the axis (a structured hexahedral apex): the mean has no
+            # direction and would be round-off; the neighbour with the lowest canonical id
+            mean[int(v)] = float(rows_v[np.argmin(rows_v[:, 1]), 2])
+        else:
+            mean[int(v)] = math.atan2(s, c)
     out = phi.copy()
     for dof in np.flatnonzero(on):
         out[dof] = mean.get(int(canon[dof]), 0.0)

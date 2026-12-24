@@ -24,6 +24,7 @@ import dolfinx
 import numpy as np
 
 from .axes import HeartAxes
+from .cells import check_supported
 from .markers import Variant
 
 __all__ = ["FIBER_METHODS", "METHODS", "CardiacCoordinates", "Coordinates", "compute"]
@@ -233,8 +234,8 @@ def compute(
     Parameters
     ----------
     mesh
-        Tetrahedral mesh, of any geometry degree; any unit (all tolerances are relative to the
-        mean edge length).
+        Tetrahedral or hexahedral mesh, of any geometry degree; any unit (all tolerances are
+        relative to the mean edge length).
     ffun
         Facet tags of the boundary surfaces.
     markers
@@ -266,6 +267,7 @@ def compute(
         ``variant``, or a fiber method is unknown or needs markers the mesh lacks (``"doste"``
         without CobivecoX valves); checked before any solve.
     """
+    check_supported(mesh)
     return _compute(
         mesh,
         ffun,

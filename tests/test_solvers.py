@@ -156,6 +156,47 @@ def test_normalized_gradient_zero_cells():
 
 
 @pytest.mark.mpi
+def test_normalized_gradient_invalid_cells():
+    """``invalid`` cells take the vector of the nearest valid cell, like cells without a
+    gradient: the abLaplace gradient of a hexahedron with more than one face on the base is set
+    by the one to three vertices just below 1, and its direction by solver noise."""
+    mesh, V = _warped_box(MPI.COMM_SELF)
+    x = V.tabulate_dof_coordinates()
+    u = dolfinx.fem.Function(V)
+    u.x.array[:] = x[:, 0] + 2 * x[:, 1] ** 2
+    n = mesh.topology.index_map(3).size_local
+    mid = dolfinx.mesh.compute_midpoints(mesh, 3, np.arange(n, dtype=np.int32))
+    invalid = mid[:, 2] > 0.8
+    T0 = normalized_gradient(u)
+    T = normalized_gradient(u, invalid=invalid)
+    Q = T.function_space
+    v0 = T0.x.array.reshape(-1, 3)[Q.dofmap.list[:n, 0]]
+    v = T.x.array.reshape(-1, 3)[Q.dofmap.list[:n, 0]]
+    assert np.array_equal(v[~invalid], v0[~invalid])
+    valid = np.flatnonzero(~invalid)
+    for c in np.flatnonzero(invalid):
+        d = np.linalg.norm(mid[valid] - mid[c], axis=1)
+        near = valid[d == d.min()]
+        assert any(np.array_equal(v[c], v0[k]) for k in near)
+
+
+def test_base_heavy_cells():
+    """Cells with more vertices on the base than a facet has: two or three faces of a hexahedron;
+    all four vertices of a tetrahedron (whose gradient is zero anyway)."""
+    from cardiac_coordinates.rotational import _base_heavy_cells
+
+    for ct, nf in ((dolfinx.mesh.CellType.hexahedron, 4), (dolfinx.mesh.CellType.tetrahedron, 3)):
+        mesh = dolfinx.mesh.create_box(MPI.COMM_SELF, [[0, 0, 0], [1, 1, 1]], [3, 3, 3], ct)
+        V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+        x = V.tabulate_dof_coordinates()
+        base = np.flatnonzero((x[:, 2] > 1 - 1e-9) | (x[:, 0] > 1 - 1e-9)).astype(np.int32)
+        heavy = _base_heavy_cells(V, base)
+        on = np.isin(V.dofmap.list, base).sum(axis=1)
+        assert np.array_equal(heavy, on > nf)
+        if ct == dolfinx.mesh.CellType.hexahedron:
+            assert heavy.sum() == 3  # the cells along the edge x = z = 1
+
+
 def test_normalized_gradient_partition_independent():
     mesh, V = _warped_box(MPI.COMM_WORLD)
     T = normalized_gradient(_split_field(V))

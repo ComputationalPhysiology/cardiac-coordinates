@@ -393,3 +393,48 @@ def test_phi_rv_same_on_any_number_of_ranks(name, request):
     assert np.array_equal(cp[op], cs[os_])
     d = np.abs(gather(V.mesh.comm, vp[:n])[op] - gather(Vs.mesh.comm, vs[:nser])[os_])
     assert d.max() < PHI_TOL, d.max()
+
+
+# --- hexahedra: quads and hex cells (Rule 1: topology on the real cells and faces) ----------------
+
+
+def _grid_hexes():
+    """Two unit hexahedra side by side (x in [0, 2]), vertices i + 3 j + 6 k, in tensor order."""
+
+    def hexa(i0):
+        return [i0 + di + 3 * dj + 6 * dk for dk in (0, 1) for dj in (0, 1) for di in (0, 1)]
+
+    return np.array([hexa(0), hexa(1)])
+
+
+def test_canonical_quad_form():
+    from cardiac_coordinates.uvc.rotational import _canonical_quads
+
+    cyc = np.array([[5, 2, 9, 7]])
+    rows = [np.roll(cyc, k, axis=1) for k in range(4)]
+    rows += [r[:, ::-1] for r in rows]
+    out = np.concatenate([_canonical_quads(r) for r in rows])
+    assert (out == [[2, 5, 7, 9]]).all()
+
+
+def test_single_faces_quads_no_diagonals():
+    from cardiac_coordinates.uvc.rotational import _canonical_quads, _single_faces
+
+    quads = _canonical_quads(np.array([[0, 1, 4, 3], [1, 2, 5, 4]]))
+    edges = _single_faces(quads, 2)
+    expect = [[0, 1], [0, 3], [1, 2], [2, 5], [3, 4], [4, 5]]
+    assert edges.tolist() == expect
+
+
+def test_single_faces_hex():
+    from cardiac_coordinates.uvc.rotational import _canonical_quads, _single_faces
+
+    faces = _single_faces(_grid_hexes(), 3)
+    assert faces.shape == (10, 4)
+    assert np.array_equal(faces, _canonical_quads(faces))
+    shared = _canonical_quads(np.array([[1, 4, 10, 7]]))
+    assert not (faces == shared).all(axis=1).any()
+    # the boundary of the two cells: every edge of it is in exactly two faces
+    edges = np.sort(np.concatenate([faces[:, [j, (j + 1) % 4]] for j in range(4)]), axis=1)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    assert set(counts.tolist()) == {2}

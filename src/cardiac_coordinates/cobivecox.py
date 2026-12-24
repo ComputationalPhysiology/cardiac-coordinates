@@ -55,13 +55,15 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from .apicobasal import apicobasal_on, solve_3x3
+from .apicobasal import _hex_weights, apicobasal_on, solve_3x3
 from .axes import HeartAxes
 from .bridges import LV_BRIDGE, RV_BRIDGE, Bridges
+from .cells import is_hex
 from .markers import Boundaries
 from .parallel import (
     TIE_RTOL,
     Submesh,
+    canonical_ids,
     dof_coordinates,
     gather,
     global_dofs,
@@ -75,6 +77,7 @@ from .rotational import TRAJECTORY_REGULARIZATION, _to_parent, rotational_on
 from .solvers import laplace, normalized_gradient, trajectory_distance
 from .transmural import Transmural
 from .transventricular import Septum, boundary_dofs
+from .virtual import virtual_tets
 
 __all__ = [
     "SURFACE_CLASSES",
@@ -239,6 +242,7 @@ def _bary_values(sm: Submesh, pts: np.ndarray, values: list[np.ndarray], k: int 
     tdim = mesh.topology.dim
     owned = np.arange(mesh.topology.index_map(tdim).size_local, dtype=np.int32)
     npts, nval = len(pts), len(values)
+    vt = virtual_tets(Vs, canonical_ids(Vs)) if is_hex(mesh) else None  # collective
     dist = np.full(npts, np.inf)
     cen = np.full((npts, 3), np.inf)
     val = np.zeros((npts, nval))
@@ -249,12 +253,19 @@ def _bary_values(sm: Submesh, pts: np.ndarray, values: list[np.ndarray], k: int 
         kk = min(k, owned.size)
         d, idx = cKDTree(mid).query(pts, k=kk)
         d, idx = d.reshape(npts, kk), idx.reshape(npts, kk)
-        cdofs = Vs.dofmap.list[owned[idx]]  # (npts, kk, 4)
-        X = xs[cdofs]
-        T = np.transpose(X[:, :, 1:] - X[:, :, :1], (0, 1, 3, 2))
-        lam = solve_3x3(T, (pts[:, None, :] - X[:, :, 0])[..., None])[..., 0]
-        bary = np.concatenate([1.0 - lam.sum(axis=2, keepdims=True), lam], axis=2)
-        inside = bary.min(axis=2) >= -1e-10
+        cdofs = Vs.dofmap.list[owned[idx]]  # (npts, kk, w)
+        if vt is None:
+            X = xs[cdofs]
+            T = np.transpose(X[:, :, 1:] - X[:, :, :1], (0, 1, 3, 2))
+            lam = solve_3x3(T, (pts[:, None, :] - X[:, :, 0])[..., None])[..., 0]
+            bary = np.concatenate([1.0 - lam.sum(axis=2, keepdims=True), lam], axis=2)
+            inside = bary.min(axis=2) >= -1e-10
+        else:  # hexahedra: the weights of their virtual tets on the corners (`_hex_weights`)
+            score, wts = _hex_weights(
+                vt, owned[idx].ravel(), np.repeat(pts, kk, axis=0), cdofs.reshape(-1, 8), tol=1e-10
+            )
+            bary = wts.reshape(npts, kk, 8)
+            inside = score.reshape(npts, kk) >= -1e-10
         d = np.where(inside, 0.0, d)  # a containing cell wins
         tied = d <= d.min(axis=1, keepdims=True) * (1.0 + TIE_RTOL) + 1e-300
         c = mid[idx]

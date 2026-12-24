@@ -364,6 +364,101 @@ def test_spline_error_matches_scipy():
         assert np.isclose(spline_error(x, y, w, lam), e, rtol=1e-8)
 
 
+def test_smoothing_spline():
+    """The cubic smoothing spline from Reinsch's algorithm: `make_smoothing_spline` where the
+    knots are well spaced, and stable where they cluster, where `make_smoothing_spline` loses
+    accuracy to round-off in the data (and so differed between partitions)."""
+    from scipy.interpolate import make_smoothing_spline
+
+    from cardiac_coordinates.apicobasal import _smoothing_spline
+
+    rng = np.random.default_rng(2)
+    x = np.sort(rng.random(60))
+    x = (x - x[0]) / (x[-1] - x[0])
+    y = rng.random((60, 3))
+    w = np.ones(60)
+    w[0] = 100.0
+    s = np.linspace(0.0, 1.0, 100)
+    for lam in (1e-9, 1e-5, 1e-2):
+        ref = make_smoothing_spline(x, y, w=w, lam=lam)(s)
+        assert np.abs(_smoothing_spline(x, y, w, lam)(s) - ref).max() < 1e-8
+    # a contour line of the hexahedral UKB mesh (knots down to 2.6e-6 apart) as gathered on 1
+    # and on 2 ranks: the inputs differ by 6e-14, make_smoothing_spline's results by 3e-5
+    d = np.load(os.path.join(os.path.dirname(__file__), "data", "hex_ukb_contour_line.npz"))
+    w = np.ones(len(d["x_a"]))
+    w[0] = 100.0
+    a = _smoothing_spline(d["x_a"], d["y_a"], w, 10**-5.05)(s)
+    b = _smoothing_spline(d["x_b"], d["y_b"], w, 10**-5.05)(s)
+    assert np.abs(a - b).max() < 1e-9
+
+
+def test_spaps_straight_line_limit():
+    """A tolerance above the error of the weighted least-squares line gives that line (MATLAB
+    ``spaps``), stable to round-off in the data. An apex point and a tight cluster far from it
+    (contour lines of hex UKB): ``make_smoothing_spline`` at a large lam is ill-conditioned
+    there and collapsed the line to a different near-point on 1 and 2 ranks."""
+    from cardiac_coordinates.apicobasal import _spaps
+
+    rng = np.random.default_rng(3)
+    x = np.concatenate([[0.0], np.sort(0.9988 + 0.0012 * rng.random(7)), [1.0]])
+    y = np.outer(x, [0.6, 0.0, 0.8]) + 1e-4 * rng.standard_normal((9, 3))
+    y[0] = 0.0
+    w = np.ones(9)
+    w[0] = 100.0
+    sw = np.sqrt(w)[:, None]
+    coef = np.linalg.lstsq(np.vander(x, 2) * sw, y * sw, rcond=None)[0]
+    s = np.linspace(0.0, 1.0, 100)
+    line = np.vander(s, 2) @ coef
+    tol = 10.0 * float(np.sum(w[:, None] * (y - np.vander(x, 2) @ coef) ** 2))
+    assert np.abs(_spaps(x, y, w, tol)(s) - line).max() < 1e-10
+    y2 = y * (1 + 1e-13)
+    assert np.abs(_spaps(x, y2, w, tol)(s) - _spaps(x, y, w, tol)(s)).max() < 1e-10
+
+
+def test_loop_branches():
+    """A closed contour loop (e.g. up one side of a ridge and down the other, turning below the
+    base) is cut at its lowest and highest abLaplace into its two branches; sorted by abLaplace,
+    the whole loop would interleave them. A run of a loop already cut at the apex is cut at its
+    highest point."""
+    from cardiac_coordinates.apicobasal import _loop_branches
+
+    up = np.linspace(0.1, 0.9, 9)
+    ab = np.concatenate([up[4:], up[::-1][1:-1], up[:4]])  # a loop starting mid-branch
+    parts = _loop_branches(ab, whole=True)
+    assert len(parts) == 2
+    for p in parts:
+        v = ab[p]
+        assert np.all(np.diff(v) > 0) or np.all(np.diff(v) < 0)
+        assert {round(v.min(), 9), round(v.max(), 9)} == {0.1, 0.9}
+    covered = np.unique(np.concatenate(parts))
+    assert np.array_equal(covered, np.arange(len(ab)))
+    run = np.concatenate([up, up[::-1][1:]])  # up and down again, one run
+    parts = _loop_branches(run, whole=False)
+    assert [len(p) for p in parts] == [9, 9]
+    assert run[parts[0]][-1] == run[parts[1]][0] == 0.9
+
+
+def test_loop_branches_plateau():
+    """Where a loop runs along the base, abLaplace is at its maximum (1, up to round-off) over a
+    stretch of points: the cut is the middle of that stretch, so round-off that changes which
+    point is highest (the partition) does not move it."""
+    from cardiac_coordinates.apicobasal import _loop_branches
+
+    up = np.linspace(0.1, 0.9, 9)
+    rng = np.random.default_rng(0)
+    cuts = set()
+    for _ in range(5):
+        top = 1.0 - 1e-9 * rng.random(11)  # 11 points along the base
+        run = np.concatenate([up, top, up[::-1]])
+        parts = _loop_branches(run, whole=False)
+        cuts.add(int(parts[0][-1]))
+    assert cuts == {len(up) + 5}
+    # a fragment (on the base: flat up to round-off) has no branches: it stays whole
+    flat = 1.0 - 1e-9 * rng.random(7)
+    assert [p.tolist() for p in _loop_branches(flat, whole=True)] == [list(range(7))]
+    assert [p.tolist() for p in _loop_branches(flat, whole=False)] == [list(range(7))]
+
+
 def test_smooth_curve():
     from cardiac_coordinates.apicobasal import NUM_CL_POINTS, smooth_curve
 
