@@ -17,10 +17,12 @@
 
 | Field | Meaning |
 |---|---|
-| `uvc.z` | apicobasal: 0 apex, 1 base (1.25 in a valve bridge) |
+| `uvc.z` | apicobasal: 0 apex, 1 base (up to 1.25 on the valve bridges) |
 | `uvc.rho` | transmural: 0 endocardium, 1 epicardium |
 | `uvc.phi` | rotational, in radians: 0 mid-septum, anterior positive |
-| `uvc.nu` | ventricle: -1 LV, 1 RV |
+| `uvc.phi_sin`, `uvc.phi_cos` | its sine and cosine: interpolate these, since `phi` jumps |
+| `uvc.nu` | ventricle: -1 LV, 1 RV (-1 everywhere on an LV alone) |
+| `uvc.bridge` | with `bridges=...`: 0 ventricles, 1 LV bridge, 2 RV bridge; else None |
 
 It works on a BiV and on an LV alone. On an LV, say where the septum is:
 

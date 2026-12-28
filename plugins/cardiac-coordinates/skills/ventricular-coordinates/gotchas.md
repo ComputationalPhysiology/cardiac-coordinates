@@ -26,8 +26,8 @@ They jump where the circle closes. Use the sine and cosine fields, and recover t
 
 ## RV region numbers differ from the Cobiveco authors'
 
-Tags 18 to 33 follow Zhong et al. and cardiac-geometriesx. The authors' parcellation numbers the RV
-differently. Tags 1 to 17 agree.
+Tags 18 to 32 follow Zhong et al. and cardiac-geometriesx, and 33 is the LV outflow tract. The
+authors' parcellation numbers the RV differently. Tags 1 to 17 agree.
 
 ## Cavities have to be left out
 
