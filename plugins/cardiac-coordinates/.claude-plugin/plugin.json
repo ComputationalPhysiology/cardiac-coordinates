@@ -1,0 +1,19 @@
+{
+  "name": "cardiac-coordinates",
+  "description": "Compute ventricular coordinates (Cobiveco, CobivecoX or UVC) and AHA regions on LV and BiV dolfinx meshes with cardiac-coordinates: it checks the environment and the markers, asks what the coordinates are for, and computes and checks them",
+  "author": {
+    "name": "Henrik Finsberg"
+  },
+  "homepage": "https://github.com/ComputationalPhysiology/cardiac-coordinates",
+  "repository": "https://github.com/ComputationalPhysiology/cardiac-coordinates",
+  "license": "Apache-2.0",
+  "keywords": [
+    "cardiac",
+    "coordinates",
+    "cobiveco",
+    "uvc",
+    "aha",
+    "fenicsx",
+    "dolfinx"
+  ]
+}
