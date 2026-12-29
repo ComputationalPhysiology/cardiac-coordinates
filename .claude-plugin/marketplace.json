@@ -1,0 +1,16 @@
+{
+  "name": "cardiac-coordinates",
+  "owner": {
+    "name": "Henrik Finsberg"
+  },
+  "metadata": {
+    "description": "Agent skill for cardiac-coordinates"
+  },
+  "plugins": [
+    {
+      "name": "cardiac-coordinates",
+      "source": "./plugins/cardiac-coordinates",
+      "description": "Compute ventricular coordinates and regions on dolfinx meshes with cardiac-coordinates"
+    }
+  ]
+}

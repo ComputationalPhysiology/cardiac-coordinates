@@ -77,9 +77,7 @@ DOSTE_MARKERS = ("lv", "rv", "epi", "mv", "av", "tv", "pv")
 
 def geometry_degree(mesh: dolfinx.mesh.Mesh) -> int:
     """The degree of the coordinate element of the mesh."""
-    domain = mesh.ufl_domain()
-    assert domain is not None
-    return int(domain.ufl_coordinate_element().degree)
+    return int(mesh.geometry.cmaps[0].degree)
 
 
 def laplace_space(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.FunctionSpace:

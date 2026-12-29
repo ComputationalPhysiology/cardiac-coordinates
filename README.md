@@ -53,6 +53,28 @@ solved on rank 0. The results agree with the PETSc solvers to their tolerance (1
 `cardiac_coordinates.linalg.BACKEND` names the backend in use. The environment variable
 `CARDIAC_COORDINATES_SOLVER` (`petsc`, `superlu_dist` or `scipy`) overrides it.
 
+### AI agent skill
+
+cardiac-coordinates ships an [agent skill](https://agentskills.io) that helps you compute
+ventricular coordinates and regions: it checks your environment, your facet markers and the mesh
+size, asks what the coordinates are for, proposes Cobiveco, CobivecoX or UVC, and computes, checks
+and saves the result. It also points to the skills of the related packages, e.g. for making the mesh.
+
+- **Claude Code:** `/plugin marketplace add ComputationalPhysiology/cardiac-coordinates` then
+  `/plugin install cardiac-coordinates@cardiac-coordinates`
+- **Other agents** (Codex, Gemini CLI, GitHub Copilot, Cursor, OpenCode, ...):
+  `npx skills add ComputationalPhysiology/cardiac-coordinates --skill ventricular-coordinates`
+- **Manually:** copy [`plugins/cardiac-coordinates/skills/ventricular-coordinates`](https://github.com/ComputationalPhysiology/cardiac-coordinates/tree/main/plugins/cardiac-coordinates/skills/ventricular-coordinates)
+  into your agent's skills directory (e.g. `~/.claude/skills/`).
+
+Then ask for what you want in plain words, for example
+
+> Tag the AHA segments on my biventricular mesh
+
+and the agent loads the skill on its own; or invoke it explicitly (`/cardiac-coordinates:ventricular-coordinates` in Claude Code,
+`/ventricular-coordinates` if you copied the folder). Update it with `/plugin marketplace update cardiac-coordinates` or
+`npx skills update`.
+
 ## Quick start
 
 The surfaces need facet tags named `LV_ENDO`, `RV_ENDO` and `EPI`, plus `BASE` for a flat base
