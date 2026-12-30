@@ -44,6 +44,22 @@ python3 -m pip install "cardiac-coordinates[cobiveco-files]"
 
 A conda-forge package is planned.
 
+### Docker
+
+Releases after 0.5.0 are also published as a Docker image (amd64 and arm64), based on the DOLFINx
+image and including `cobiveco-files` and an h5py with MPI support. Its entry point is the
+`cardiac-coordinates` command:
+
+```bash
+docker run --rm -v $PWD:/home/shared -w /home/shared ghcr.io/computationalphysiology/cardiac-coordinates:latest --help
+```
+
+To work in Python, start a shell instead:
+
+```bash
+docker run --rm -it -v $PWD:/home/shared -w /home/shared --entrypoint /bin/bash ghcr.io/computationalphysiology/cardiac-coordinates:latest
+```
+
 ### Without PETSc (Windows)
 
 petsc4py is optional. Where DOLFINx is built without PETSc (as on Windows), every linear solve
