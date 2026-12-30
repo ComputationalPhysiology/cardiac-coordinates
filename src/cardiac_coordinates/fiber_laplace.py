@@ -41,6 +41,7 @@ from mpi4py import MPI
 
 import basix.ufl
 import dolfinx
+import fenicsx_compat
 import numpy as np
 import ufl
 
@@ -77,7 +78,7 @@ DOSTE_MARKERS = ("lv", "rv", "epi", "mv", "av", "tv", "pv")
 
 def geometry_degree(mesh: dolfinx.mesh.Mesh) -> int:
     """The degree of the coordinate element of the mesh."""
-    return int(mesh.geometry.cmaps[0].degree)
+    return int(fenicsx_compat.cmap(mesh).degree)
 
 
 def laplace_space(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.FunctionSpace:
@@ -100,7 +101,7 @@ def _dof_coordinates(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
     n = num_dofs(V)
     tab = V.tabulate_dof_coordinates()[:n]
     cd = V.dofmap.list
-    gd = mesh.geometry.dofmaps[0]
+    gd = fenicsx_compat.dofmap(mesh)
     gx = mesh.geometry.x
     out = np.full((n, 3), np.nan)
     ok = gd.shape == cd.shape

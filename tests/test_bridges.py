@@ -4,6 +4,7 @@ from pathlib import Path
 from mpi4py import MPI
 
 import dolfinx
+import fenicsx_compat
 import numpy as np
 import pytest
 
@@ -276,7 +277,7 @@ def test_fit_surface_local_gradients():
 def _box(n=6):
     mesh = dolfinx.mesh.create_unit_cube(MPI.COMM_SELF, n, n, n)
     x = mesh.geometry.x
-    cells = mesh.geometry.dofmaps[0]
+    cells = fenicsx_compat.dofmap(mesh)
     return x, cells
 
 
@@ -399,7 +400,7 @@ def test_bridges_mpi(_reference_root):
     case_dir, (mesh, ffun, markers) = _case(_reference_root, case, comm)
     V, *_, br = _pipeline(mesh, ffun, markers)
     nc = mesh.topology.index_map(3).size_local
-    mid = mesh.geometry.x[mesh.geometry.dofmaps[0][:nc]].mean(axis=1)
+    mid = mesh.geometry.x[fenicsx_compat.dofmap(mesh)[:nc]].mean(axis=1)
     mids = comm.gather(mid, root=0)
     labs = comm.gather(br.cell_label[:nc], root=0)
 
@@ -407,7 +408,7 @@ def test_bridges_mpi(_reference_root):
     *_, br1 = _pipeline(mesh1, ffun1, markers1)
     if comm.rank != 0:
         return
-    mid1 = mesh1.geometry.x[mesh1.geometry.dofmaps[0]].mean(axis=1)
+    mid1 = mesh1.geometry.x[fenicsx_compat.dofmap(mesh1)].mean(axis=1)
     dist, idx = cKDTree(mid1).query(np.vstack(mids))
     assert dist.max() < 1e-8
     assert np.array_equal(np.concatenate(labs), br1.cell_label[idx])
@@ -662,7 +663,7 @@ def test_bridge_fallback_mpi(ukb_mean_geo, monkeypatch):
     *_, br = _pipeline(geo.mesh, geo.ffun, markers)
     mesh = geo.mesh
     nc = mesh.topology.index_map(3).size_local
-    mid = mesh.geometry.x[mesh.geometry.dofmaps[0][:nc]].mean(axis=1)
+    mid = mesh.geometry.x[fenicsx_compat.dofmap(mesh)[:nc]].mean(axis=1)
     mids = comm.gather(mid, root=0)
     labs = comm.gather(br.cell_label[:nc], root=0)
     recs = comm.allgather(br.fallbacks)
@@ -676,7 +677,7 @@ def test_bridge_fallback_mpi(ukb_mean_geo, monkeypatch):
     assert _same_records(br1.fallbacks, br.fallbacks)
     if comm.rank != 0:
         return
-    mid1 = geo1.mesh.geometry.x[geo1.mesh.geometry.dofmaps[0]].mean(axis=1)
+    mid1 = geo1.mesh.geometry.x[fenicsx_compat.dofmap(geo1.mesh)].mean(axis=1)
     dist, idx = cKDTree(mid1).query(np.vstack(mids))
     assert dist.max() < 1e-8
     assert np.array_equal(np.concatenate(labs), br1.cell_label[idx])

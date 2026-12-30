@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from mpi4py import MPI
 
 import dolfinx
+import fenicsx_compat
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -185,7 +186,7 @@ def dof_coordinates(V: dolfinx.fem.FunctionSpace) -> np.ndarray:
     """
     mesh = V.mesh
     cd = V.dofmap.list
-    gd = mesh.geometry.dofmaps[0][:, : cd.shape[1]]
+    gd = fenicsx_compat.dofmap(mesh)[:, : cd.shape[1]]
     out = np.full((num_dofs(V), 3), np.nan)
     gx = mesh.geometry.x
     out[cd.ravel(), : gx.shape[1]] = gx[gd.ravel(), :3]

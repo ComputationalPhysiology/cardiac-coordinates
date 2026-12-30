@@ -3,6 +3,7 @@ import os
 from mpi4py import MPI
 
 import dolfinx
+import fenicsx_compat
 import numpy as np
 import pytest
 
@@ -181,7 +182,7 @@ def test_compute_p2_mesh(biv_fine_pinned_pair):
     from cardiac_coordinates.result import _compute
 
     (mesh1, ffun1_in, markers), (mesh2, ffun2, _) = biv_fine_pinned_pair
-    assert mesh2.geometry.cmaps[0].degree == 2
+    assert fenicsx_compat.cmap(mesh2).degree == 2
     i1: dict = {}
     i2: dict = {}
     c1 = _compute(mesh1, ffun1_in, markers, info=i1)

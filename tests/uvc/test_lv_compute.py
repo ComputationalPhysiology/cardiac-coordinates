@@ -12,6 +12,7 @@ from importlib import import_module
 from mpi4py import MPI
 
 import dolfinx
+import fenicsx_compat
 import numpy as np
 import pytest
 
@@ -343,7 +344,7 @@ def test_compute_lv_p2_equals_p1(lv_ellipsoid, lv_ellipsoid_p2):
     apex band, rho 3.3e-2 (0, 2.0e-2), phi (circular) 4.9e-4 (8e-7, 1.6e-5), phi_sin 1.5e-4,
     phi_cos 4.7e-4, nu 0; the anchor and the centreline's levels are the same."""
     (m1, f1, markers), (m2, f2, _) = lv_ellipsoid, lv_ellipsoid_p2
-    assert m2.geometry.cmaps[0].degree == 2
+    assert fenicsx_compat.cmap(m2).degree == 2
     c1 = uvc_compute(m1, f1, markers, names=_ELLIPSOID)
     c2 = uvc_compute(m2, f2, markers, names=_ELLIPSOID)
     assert c1.info["centreline_levels"] == c2.info["centreline_levels"]
