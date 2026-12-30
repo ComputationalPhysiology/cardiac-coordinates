@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Works on DOLFINx 0.10 again, which the package has declared support for. The geometry's degree and
+  dofmap are read through fenicsx-compat, now a direct dependency, and CI also runs on 0.10.
 - UVC: φ in the RV no longer depends on the number of MPI ranks where the LV's second Laplace
   solution is 0 up to solver noise at the vertex an RV interface point takes its sign from (values
   within `rotational.LAP2_ZERO_RTOL` of its largest magnitude count as 0). On the CobivecoX patient

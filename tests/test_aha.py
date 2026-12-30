@@ -7,6 +7,7 @@ import textwrap
 
 from mpi4py import MPI
 
+import fenicsx_compat
 import integration_reference as ref
 import numpy as np
 import pytest
@@ -69,7 +70,7 @@ def _at_nodes(mesh, u):
     V = u.function_space
     tdim = mesh.topology.dim
     ncells = mesh.topology.index_map(tdim).size_local + mesh.topology.index_map(tdim).num_ghosts
-    geometry = mesh.geometry.dofmaps[0][:ncells]
+    geometry = fenicsx_compat.dofmap(mesh)[:ncells]
     dofs = np.stack([V.dofmap.cell_dofs(c) for c in range(ncells)])
     out = np.zeros(len(mesh.geometry.x))
     out[geometry.ravel()] = u.x.array[dofs.ravel()]

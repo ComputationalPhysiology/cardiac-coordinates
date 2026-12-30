@@ -36,6 +36,7 @@ from typing import Any, TypeVar
 from mpi4py import MPI
 
 import dolfinx
+import fenicsx_compat
 import numpy as np
 import ufl
 from scipy.spatial import cKDTree
@@ -297,7 +298,7 @@ def _trajectory_forms(
     W = dolfinx.fem.functionspace(mesh, ("DG", 0))
     w = dolfinx.fem.Function(W)
     if (
-        mesh.geometry.cmaps[0].degree == 1
+        fenicsx_compat.cmap(mesh).degree == 1
         and mesh.topology.cell_type == dolfinx.mesh.CellType.tetrahedron
     ):
         w.interpolate(dolfinx.fem.Expression(ufl.CellVolume(mesh), W.element.interpolation_points))

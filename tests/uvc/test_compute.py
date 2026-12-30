@@ -4,6 +4,7 @@ import sys
 
 from mpi4py import MPI
 
+import fenicsx_compat
 import numpy as np
 import pytest
 
@@ -345,7 +346,7 @@ def test_degree_2_mesh_equals_degree_1_on_the_vertices(biv_fine_pinned_pair):
     seam of phi is compared on the circle (one vertex has -pi on one mesh, +pi on the other).
     """
     (mesh1, ffun1, markers), (mesh2, ffun2, _) = biv_fine_pinned_pair
-    assert mesh2.geometry.cmaps[0].degree == 2
+    assert fenicsx_compat.cmap(mesh2).degree == 2
     c1 = compute(mesh1, ffun1, markers)
     c2 = compute(mesh2, ffun2, markers)
     for k, f in c2.fields().items():

@@ -8,6 +8,7 @@ import os
 from mpi4py import MPI
 
 import dolfinx
+import fenicsx_compat
 import integration_reference as ref
 import numpy as np
 import pytest
@@ -63,7 +64,7 @@ def _at_nodes(f):
     """The values of a P1 function at the geometry nodes of its mesh (ghosts included)."""
     V = f.function_space
     out = np.full(V.mesh.geometry.x.shape[0], np.nan)
-    out[V.mesh.geometry.dofmaps[0].ravel()] = f.x.array[V.dofmap.list.ravel()]
+    out[fenicsx_compat.dofmap(V.mesh).ravel()] = f.x.array[V.dofmap.list.ravel()]
     assert not np.isnan(out).any()
     return out
 
