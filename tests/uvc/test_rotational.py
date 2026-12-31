@@ -158,6 +158,28 @@ def test_two_pieces_needs_exactly_two_large_ones():
     assert rotational._two_pieces([np.arange(8), np.arange(4), np.arange(4)]) is None
 
 
+def test_main_surface_keeps_both_halves_only_if_they_reach_the_apex():
+    """The first zero surface is its largest piece (``@uvc``), or both large ones where the septal
+    and free-wall part do not touch but reach the apex, as the junction curve does. The sizes are
+    those of UKB mean-shape meshes at 3 mm."""
+
+    def pieces(*sizes):
+        return [np.arange(n) + 1000 * i for i, n in enumerate(sizes)]
+
+    junction = np.arange(3000, 3100)
+    ab = np.full(4000, 0.5)
+    ab[[0, 1000, 3000]] = 0.0  # the lowest point of each half and of the junction
+
+    one = pieces(466, 27)
+    assert rotational._main_surface(one, ab, junction).tolist() == one[0].tolist()
+    two = pieces(245, 214, 28)
+    assert rotational._main_surface(two, ab, junction).tolist() == [*two[0], *two[1]]
+    for lowest in (0, 1000, 3000):  # a mesh that is too coarse: one of them stops short
+        short = ab.copy()
+        short[lowest] = 0.24
+        assert rotational._main_surface(two, short, junction).tolist() == two[0].tolist()
+
+
 def test_geo1_junctions_split_by_the_threshold_loop(request):
     """As ``@uvc`` on the same inputs (point classes exported from our tags): both junction
     curves are one connected curve and the threshold loop splits them. (With geo1's shipped

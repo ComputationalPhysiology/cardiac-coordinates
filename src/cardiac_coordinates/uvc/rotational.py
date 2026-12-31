@@ -33,7 +33,8 @@ class 0 is the cut interface without its triangles that lie wholly on the mesh s
 3. **lap1**: +1 on the anterior, -1 on the posterior junction points (epicardial first, the
    later sets without the points of the earlier ones, ``setdiff``).
 4. **The first zero surface**: the LV cells where lap1 changes sign (``< 0``), its largest
-   point-connected component (``vtkConnectivityFilter``), cut at the apical line: the points of
+   point-connected component (``vtkConnectivityFilter``; both components if it is already in two
+   large ones that reach the apex, `_main_surface`), cut at the apical line: the points of
    its cells with z Laplace <= 0.4 give a PCA plane; the epicardial apex point and the LV apex
    direction (``lvApexVec``, from `apicobasal`) projected into it give a line, and the points
    within 1.5 mean edge lengths of it are removed with their cells. The two largest remaining
@@ -124,6 +125,12 @@ APEX_LINE_Z = 0.4
 #: wide). 0.4 is ``@uvc``'s `APEX_LINE_Z` for "apical" and keeps 0.12 above the highest measured;
 #: 0.1 would send biv_fine to the PCA plane.
 GAP_AT_APEX = 0.4
+#: a first zero surface in two halves is used only if both, and the whole epicardial junction curve,
+#: have a z Laplace at most this (`_main_surface`). Measured 2026-12-31 on the UKB mean shape: 0.0
+#: for all three on the 3 mm meshes with such a surface; the highest of the three is 0.24 or more on
+#: all such meshes of 4 mm and coarser, where φ is off by more than 0.5 on 16 to 50 % of the
+#: vertices.
+AT_APEX_Z = 0.02
 #: the apical line removes points within this many mean edge lengths (``@uvc``)
 APEX_LINE_BAND = 1.5
 #: the boundary values of φ in the LV, in ``@uvc``'s order: a point in several sets takes the
@@ -260,6 +267,19 @@ def _two_pieces(pieces: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | Non
     total = sum(p.size for p in pieces)
     large = [p for p in pieces if p.size > total / 4]
     return (large[0], large[1]) if len(large) == 2 else None
+
+
+def _main_surface(pieces: list[np.ndarray], ab: np.ndarray, junction: np.ndarray) -> np.ndarray:
+    """The points of the first zero surface in ``pieces`` (`_components`: the largest first): the
+    largest piece (``@uvc``), or both when exactly two are large (`_two_pieces`) and both, and the
+    epicardial ``junction`` curve, reach the apex (z Laplace ``ab`` at most `AT_APEX_Z`). On some
+    meshes the septal and the free-wall part do not touch at the apex, so the surface is in two
+    before the apical line cuts it. On a mesh that is too coarse it is in two because it stops short
+    of the apex; the largest piece alone then fails at the apical line, as in ``@uvc``."""
+    two = _two_pieces(pieces)
+    if two is None or max(ab[p].min() for p in (*two, junction)) > AT_APEX_Z:
+        return pieces[0]
+    return np.union1d(*two)
 
 
 def _gap_ends(
@@ -526,7 +546,9 @@ def _rotational_lv(
     pieces = _components(cells)
     if not pieces:
         raise ValueError("UVC rotational: the first Laplace solution does not change sign")
-    cells = _all_in(cells, _flags(n, pieces[0]))
+    # the whole curve: the split into its parts removes the points at the apex
+    epi_curve = np.unique(_all_in(junc, cls_g == 2))
+    cells = _all_in(cells, _flags(n, _main_surface(pieces, ab_g, epi_curve)))
     apical = np.unique(_all_in(cells, ab_g <= APEX_LINE_Z))
     normal = _pca_normal(x_g[apical])
     proj = np.outer(normal, normal)
