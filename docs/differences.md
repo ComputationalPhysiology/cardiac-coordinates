@@ -590,6 +590,11 @@ far our fields are from those of the original KCL/CARP pipeline on a published c
   epicardial face of the junction); the paper's "epicardial nodes between the junction boundaries" also
   admits free-wall nodes. The sets differ by 72 to 1783 nodes (5 to 50 % of a set), φ above 0.1 on 1 to
   12 % of the vertices; z and ρ are unchanged.
+- **A first zero surface that is already in two.** `@uvc` keeps the largest connected part of the
+  surface and cuts it at the apical line. On some meshes the septal and the free-wall part do not touch
+  at the apex, and the largest part is only one of them. When exactly two parts are large (each with more
+  than a quarter of the points) and both, and the epicardial junction curve, reach the apex, we keep both.
+  Otherwise the mesh is too coarse there and the step fails, as in `@uvc`.
 - **The septal/free-wall cut of the first zero surface is a PCA-projected apical line** (`@uvc`). The
   paper cuts "at the LV-RV apical boundary shown in Fig. 2A", the same band without the projection; the
   cut sets are 24 to 63 points and φ differs above 0.1 on 0 to 2.2 % of the vertices. The paper's band is

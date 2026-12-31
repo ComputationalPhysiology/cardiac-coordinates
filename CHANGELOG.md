@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- UVC: no more "the apical line does not cut the first zero surface in two" on meshes where the septal
+  and the free-wall part of that surface do not touch at the apex. Only the larger part was kept, now
+  both are. It happened on 3 of 632 gmsh meshes of the UKB mean shape at 3 mm. Meshes too coarse for
+  the surface to reach the apex still raise the error.
 - Works on DOLFINx 0.10 again, which the package has declared support for. The geometry's degree and
   dofmap are read through fenicsx-compat, now a direct dependency, and CI also runs on 0.10.
 - UVC: φ in the RV no longer depends on the number of MPI ranks where the LV's second Laplace
